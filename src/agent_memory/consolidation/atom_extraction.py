@@ -280,7 +280,8 @@ class AtomExtractionPipeline:
         return fingerprint
 
     async def prepare(
-        self, event: MemoryEvent, *, authority: SourceAuthority, policy: AdmissionPolicy
+        self, event: MemoryEvent, *, authority: SourceAuthority, policy: AdmissionPolicy,
+        before_dispatch=None,
     ) -> dict[str, Any]:
         """Run generation/review outside storage transactions; return serializable data."""
         event, authority, policy = deepcopy((event, authority, policy))
@@ -301,6 +302,8 @@ class AtomExtractionPipeline:
             if callable(snapshot):
                 async with asyncio.timeout(self.timeout_seconds):
                     processing_inputs[role] = await snapshot(event)
+        if before_dispatch is not None:
+            await before_dispatch(event.scope)
         try:
             async with asyncio.timeout(self.timeout_seconds):
                 raw = await self.generator.generate_atoms(deepcopy(event))
@@ -403,6 +406,8 @@ class AtomExtractionPipeline:
         if candidates:
             if source_audit is not None:
                 await self.source_audit.validate(event, authority, policy, source_audit)
+            if before_dispatch is not None:
+                await before_dispatch(event.scope)
             review_calls = 1
             try:
                 async with asyncio.timeout(self.timeout_seconds):
@@ -661,6 +666,7 @@ class AtomExtractionPipeline:
         *,
         authority: SourceAuthority,
         policy: AdmissionPolicy,
+        before_dispatch=None,
     ) -> AtomExtractionReceipt:
         event, authority, policy = deepcopy((event, authority, policy))
         fingerprint = self.input_fingerprint(event, authority=authority, policy=policy)
@@ -684,7 +690,8 @@ class AtomExtractionPipeline:
                 self.source_audit.require_current_approval()
                 self.source_audit.check_expiry(cached[1]["source_audit"])
             return extraction_receipt(*cached)
-        prepared = await self.prepare(event, authority=authority, policy=policy)
+        dispatch = {"before_dispatch": before_dispatch} if before_dispatch is not None else {}
+        prepared = await self.prepare(event, authority=authority, policy=policy, **dispatch)
         admitted = await self.publish_prepared(
             repository,
             event,

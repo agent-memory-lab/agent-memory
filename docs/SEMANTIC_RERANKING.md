@@ -22,6 +22,8 @@ memory = AgentMemory.local(
 )
 ```
 
-The reranker embeds the query and at most 48 candidates in one batch. It combines semantic cosine
+The reranker embeds the query and the distinct document texts of at most 48 candidates in one batch.
+Candidates with identical text retain separate identities and lexical ranks. A query that equals a
+document still gets its own query-role vector. Each request discards the vectors. It combines semantic cosine
 similarity with the existing rank order. Provider errors, invalid vector dimensions, non-finite
 values, and zero vectors fail open to the original ranking.

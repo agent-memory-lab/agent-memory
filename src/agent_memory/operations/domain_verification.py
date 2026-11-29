@@ -17,6 +17,7 @@ from ..derived.model import DerivedError
 from ..domain import MemoryEvent, SourceAuthority, utc_now
 from ..retrieval.model_contracts import ModelError, digest
 from .refresh_demand import observed_clock
+from .retention import RetentionError
 from .source_revisions import source_is_current
 
 KIND = "domain_verification_task"
@@ -550,11 +551,13 @@ class DomainVerificationQueue:
             ),
         }
 
-    async def run_once(self, worker_id, *, lease_seconds=30):
+    async def run_once(self, worker_id, *, lease_seconds=30, before_dispatch=None):
         lease = await self.claim(worker_id, lease_seconds=lease_seconds)
         if lease is None:
             return "idle"
         try:
+            if before_dispatch is not None:
+                await before_dispatch(self.scope)
             async with asyncio.timeout(self.timeout):
                 result = await self.tools[lease["task"]["tool_id"]].verify(
                     deepcopy(lease["candidate"])
@@ -579,7 +582,7 @@ class DomainVerificationQueue:
                     # Keep its deadline/token; pending recovery cannot become an
                     # immediate retry under a rolled-back wall clock.
                     await uow.derived_put(self.scope, KIND, lease["id"], task)
-            if isinstance(error, ModelError):
+            if isinstance(error, (ModelError, RetentionError)):
                 raise
             raise ModelError("verification_tool_failed") from None
 

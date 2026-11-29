@@ -234,7 +234,7 @@ class EvidenceResearchLoop:
                     return session.result("partial", "registered_view_unavailable", missing=missing)
                 # Registered questions never fall through to weaker general recall.
                 response = await session.call(
-                    "registered_view", lambda a: self.view.read(contract, a)
+                    "registered_view", lambda a: self._read_view(contract, a)
                 )
                 return session.result(
                     "view" if response.get("availability_status") == "valid" else "partial",
@@ -308,6 +308,7 @@ class EvidenceResearchLoop:
                 ):
                     raise _Stop("no_new_evidence")
                 await session.record("evidence", "acquired", records)
+                await self._guard_model_input(session, "reader", records, bundles, receipts)
                 assessment = await session.call(
                     "reader",
                     lambda a, records=records: self.reader(
@@ -404,6 +405,7 @@ class EvidenceResearchLoop:
                     raise _Stop("round_budget_exhausted")
                 gaps = assessment.gaps
                 if self.planner is not None:
+                    await self._guard_model_input(session, "planner", records, bundles, receipts)
                     plan = await session.call(
                         "planner",
                         lambda a, assessment=assessment, records=records: self.planner(
@@ -441,6 +443,26 @@ class EvidenceResearchLoop:
             # Retained evidence is diagnostic only and is not redelivered after
             # an interrupted run, because it has not passed the final boundary.
             return session.result("partial", str(stop), missing=missing)
+
+    async def _read_view(self, contract, allowance):
+        gate = getattr(self.backend, "serving_access", None)
+        if gate is None:
+            return await self.view.read(contract, allowance)
+        async with gate(contract.query.scope):
+            return await self.view.read(contract, allowance)
+
+    async def _guard_model_input(self, session, stage, records, bundles, receipts):
+        if not getattr(self.backend, "guard_reader_input", False):
+            return
+        checked = await session.call(
+            stage + "_input_guard",
+            lambda a: self.backend.finalize(session.contract, tuple(bundles), tuple(receipts), a),
+        )
+        if type(checked) is not FinalizedEvidence:
+            raise _Stop("invalid_" + stage + "_input_guard")
+        if (evidence_records(checked.bundles) != records
+                or checked.valid_receipts != tuple(receipts)):
+            raise _Stop("evidence_changed_before_" + stage)
 
     async def _resolve_temporal(self, session, requirements, records, support):
         contract = session.contract

@@ -7,7 +7,7 @@ closed. Inputs must already be authorized and carry their final ranking.
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from ..domain import Citation, Claim, MemoryItem, MemoryKind
+from ..domain import Citation, Claim, MemoryBundle, MemoryItem, MemoryKind
 from .candidate_identity import candidate_identity, citation_proof
 from .evidence import SourceEvidence
 from .packing import NativePackingResult, _indexed_event_span, pack_native_evidence, source_ids
@@ -19,13 +19,46 @@ _INDEX_LOCATORS = ("lexical_chunk_id", "retrieved_lexical_chunk_id", "retrieved_
 class LosslessBudget:
     count: Callable[[tuple[Claim, ...], tuple[MemoryItem, ...]], int]
     tokenizer: str
+    count_bundle: Callable[[MemoryBundle], int] | None = None
 
     def __post_init__(self):
         if not callable(self.count) or not isinstance(self.tokenizer, str) or not self.tokenizer:
             raise ValueError('lossless packing requires an explicit tokenizer and counter')
+        if self.count_bundle is not None and not callable(self.count_bundle):
+            raise ValueError('count_bundle must be a callable reader-input counter')
+
+    def measure_bundle(self, bundle):
+        if self.count_bundle is not None:
+            return self._tokens(self.count_bundle(bundle))
+        from .packing import ordered_bundle_evidence
+        return self.measure(bundle.current_state, ordered_bundle_evidence(bundle))
+
+    def finalize_bundle(self, bundle: MemoryBundle, limit: int) -> MemoryBundle:
+        final = replace(
+            bundle,
+            retrieval_metadata={
+                **bundle.retrieval_metadata,
+                "packing_final_delivery_recounted": True,
+            },
+        )
+        # A host may serialize token_estimate itself. Only deliver a fixed point
+        # of that wire representation, and bound work for a nonconvergent counter.
+        for _ in range(8):
+            tokens = self.measure_bundle(final)
+            if tokens > limit:
+                raise ValueError("final delivery payload exceeds token budget")
+            if tokens == final.token_estimate:
+                return final
+            final = replace(final, token_estimate=tokens)
+            if self.count_bundle is None:
+                return final
+        raise ValueError("final delivery payload token count did not stabilize")
 
     def measure(self, state, items):
-        value = self.count(tuple(state), tuple(items))
+        return self._tokens(self.count(tuple(state), tuple(items)))
+
+    @staticmethod
+    def _tokens(value):
         if type(value) is not int or value < 0:
             raise ValueError('token counter must return a nonnegative integer')
         return value

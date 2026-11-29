@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -17,6 +18,11 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Agent Memory MCP v2 server")
     result.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     result.add_argument("--database", type=Path, default=Path("agent-memory.db"))
+    result.add_argument(
+        "--restore-checkpoints",
+        type=Path,
+        help="externally maintained deletion checkpoint manifest for a restored instance",
+    )
     result.add_argument("--ontology-id")
     result.add_argument("--ontology-registry", type=Path, default=Path("ontology-registry.db"))
     result.add_argument("--ontology-backend", choices=("sqlite", "postgres"), default="sqlite")
@@ -59,7 +65,19 @@ def _static_resolver(args: argparse.Namespace) -> StaticIdentityResolver:
 
 def main() -> None:
     args = parser().parse_args()
-    provider = build_local_kernel(args.database)
+    readiness = None
+    if args.restore_checkpoints is not None:
+        from agent_memory.operations.restore_readiness import RestoreReadiness
+
+        def latest():
+            entries = json.loads(args.restore_checkpoints.read_bytes())["partitions"]
+            pins = {MemoryScope(**entry["scope"]): entry["checkpoint"] for entry in entries}
+            if len(pins) != len(entries):
+                raise ValueError("duplicate restore partition")
+            return pins
+
+        readiness = RestoreReadiness(latest)
+    provider = build_local_kernel(args.database, restore_readiness=readiness)
     asyncio.run(provider.initialize())
     if args.transport == "stdio":
         resolver = _static_resolver(args)

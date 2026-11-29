@@ -518,28 +518,34 @@ class EmbeddedMemoryClient(_Operations):
 
     async def _call(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         try:
-            if name == "memory_durable":
-                if self._durable_capture is None:
-                    raise MCPToolError("durable capture is not enabled", code="durable_disabled")
-                try:
-                    return await self._durable_capture.call(arguments["operation"],
-                        arguments["payload"], self._context)
-                except RetentionError as error:
-                    raise MCPToolError(error.code, code=error.code) from None
-            if name == "memory_recovery":
-                if self._recovery_tools is None:
-                    raise MCPToolError("recovery is not enabled", code="recovery_disabled")
-                return await self._recovery_tools.call(arguments["operation"],
-                    arguments.get("payload", {}), self._context)
-            if self._recovery_tools is not None:
-                return await self._recovery_tools.legacy(self._tools, name, arguments, self._context)
-            return await self._tools.call_tool(name, arguments, self._context)
+            if self._recovery_tools is None and name not in {"memory_durable", "memory_recovery"}:
+                return await self._tools.call_tool(name, arguments, self._context)
+            async with self._tools.serving_access(self._context):
+                return await self._call_authorized(name, arguments)
         except MCPToolError as error:
             raise MemoryClientError(
                 str(error),
                 code=error.code,
                 field=error.field,
             ) from error
+
+    async def _call_authorized(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        if name == "memory_durable":
+            if self._durable_capture is None:
+                raise MCPToolError("durable capture is not enabled", code="durable_disabled")
+            try:
+                return await self._durable_capture.call(arguments["operation"],
+                    arguments["payload"], self._context)
+            except RetentionError as error:
+                raise MCPToolError(error.code, code=error.code) from None
+        if name == "memory_recovery":
+            if self._recovery_tools is None:
+                raise MCPToolError("recovery is not enabled", code="recovery_disabled")
+            return await self._recovery_tools.call(arguments["operation"],
+                arguments.get("payload", {}), self._context)
+        if self._recovery_tools is not None:
+            return await self._recovery_tools.legacy(self._tools, name, arguments, self._context)
+        return await self._tools.call_tool(name, arguments, self._context)
 
     async def capture(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """Append a host-scoped lifecycle event; disabled unless explicitly configured.
@@ -551,17 +557,20 @@ class EmbeddedMemoryClient(_Operations):
         if self._capture_sink is None:
             return {"status": "disabled"}
         try:
-            return to_jsonable(
-                await asyncio.wait_for(
-                    submit_capture(
-                        event,
-                        sink=self._capture_sink,
-                        scope=self._context.scope,
-                        actor=self._context.actor,
-                    ),
-                    timeout=self._capture_timeout_seconds,
+            async with self._tools.serving_access(self._context):
+                return to_jsonable(
+                    await asyncio.wait_for(
+                        submit_capture(
+                            event,
+                            sink=self._capture_sink,
+                            scope=self._context.scope,
+                            actor=self._context.actor,
+                        ),
+                        timeout=self._capture_timeout_seconds,
+                    )
                 )
-            )
+        except MCPToolError as error:
+            raise MemoryClientError(str(error), code=error.code, field=error.field) from error
         except TimeoutError as error:
             raise MemoryClientError("capture deadline exceeded", code="capture_timeout") from error
         except LifecycleEventError as error:

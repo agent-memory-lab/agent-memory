@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 from agent_memory import MemoryCapabilities, MemoryKernel
+from agent_memory.operations.restore_readiness import RestoreReadiness
 from agent_memory.ports import ClaimExtractor, EmbeddingProvider, MemoryPolicy, Reranker
 from agent_memory.providers import (
     EmbeddingReranker,
@@ -11,6 +12,7 @@ from agent_memory.providers import (
     TrustedMemoryPolicy,
 )
 from agent_memory.retrieval.config import NativeRetrievalOptions
+from agent_memory.retrieval.fact_lookup import FactGroup
 from agent_memory.retrieval.lossless_packing import LosslessBudget
 
 from .jobs import PostgresConsolidationQueue
@@ -31,6 +33,8 @@ def build_postgres_kernel(
     passage_reranker: Reranker | None = None,
     enable_source_context: bool | None = None,
     lossless_packing_budget: LosslessBudget | None = None,
+    fact_questions: Mapping[str, FactGroup] | None = None,
+    restore_readiness: RestoreReadiness | None = None,
     require_delivery_guard: bool = False,
 ) -> MemoryKernel:
     # Omitted keeps the legacy "unsupported" diagnostic. Explicit activation
@@ -69,5 +73,7 @@ def build_postgres_kernel(
         passage_reranker=passage_reranker,
         enable_source_context=source_context,
         lossless_packing_budget=lossless_packing_budget,
+        fact_questions=fact_questions,
+        restore_readiness=restore_readiness,
         require_delivery_guard=require_delivery_guard,
     )

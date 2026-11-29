@@ -151,6 +151,9 @@ class SQLiteClaimHistory:
             );
             CREATE INDEX IF NOT EXISTS claim_versions_lookup_idx
             ON claim_versions(partition_key, system_from, system_to, valid_from);
+            CREATE INDEX IF NOT EXISTS claim_versions_fact_idx
+            ON claim_versions(partition_key, claim_key, system_from, valid_from);
+            CREATE INDEX IF NOT EXISTS claims_fact_idx ON claims(partition_key, claim_key, id);
         """)
         # Migration publishes only the surviving state; previous overwritten
         # interpretations are unknowable and must not be represented as history.
@@ -267,13 +270,16 @@ class SQLiteClaimHistory:
 
     def read(
         self, connection, scope, valid_at, known_at, *, limit=None,
-        legacy_only=False, protected_sources=(), claim_ids=None,
+        legacy_only=False, protected_sources=(), claim_ids=None, fact_key=None,
     ):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("state limit must be a positive integer")
         valid_at, known_at = aware(valid_at, "valid_at"), aware(known_at, "known_at")
         where, params = self.repository._visible_scope_clause(scope)
         authorized = f"SELECT id FROM claims WHERE {where} AND archived_at IS NULL"
+        if fact_key is not None:
+            authorized += " AND partition_key = ? AND claim_key = ?"
+            params = (*params, *fact_key)
         legacy = connection.execute(
             "SELECT MIN(observed_at) AS floor FROM claim_observations "
             f"WHERE legacy = 1 AND claim_id IN ({authorized})",
@@ -303,6 +309,9 @@ class SQLiteClaimHistory:
         if claim_ids is not None:
             eligibility += "AND v.claim_id IN (SELECT value FROM json_each(?)) "
             extra += (json.dumps(tuple(claim_ids)),)
+        if fact_key is not None:
+            eligibility += "AND v.partition_key = ? AND v.claim_key = ? "
+            extra += tuple(fact_key)
         bound = " LIMIT ?" if limit is not None else ""
         rows = connection.execute(
             f"""

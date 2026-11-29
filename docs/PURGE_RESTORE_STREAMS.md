@@ -57,7 +57,7 @@ They do not truncate, compact, expire, or evict deletion records.
 5. Verify the committed receipt and recheck the latest authority checkpoint and
    deployment gates before promotion. If more deletions happened during
    recovery, keep the backup offline and replay the newer complete stream with
-   its independently pinned checkpoint. This API does not install a serving gate.
+   its independently pinned checkpoint. Native deployments can enable the serving gate below.
 
 HMAC authenticates origin and integrity, not freshness. A correctly signed old
 stream is rejected when it does not match the independently supplied current pin.
@@ -118,3 +118,25 @@ scope/authority/key/pin checks, late tampering and truncation, exact-prefix epoc
 scheduler floors, transactional failure injection and real process SIGKILL around
 commit. Backend-neutral cases also run against the opt-in isolated PostgreSQL test
 fixture when configured; a skipped PostgreSQL case is not live-backend validation.
+
+## Serving a restored native database
+
+Configure `RestoreReadiness` on the native kernel and on each `MemoryHost` that dispatches restored work. Its synchronous `latest` function must read one fresh, atomically published manifest from trusted storage outside the content backup. Map each exact writer scope to its latest stream checkpoint. Include every partition that can contribute evidence to the serving instance, including parent scopes and originating sessions. The manifest is deployment authority and must be complete.
+
+```python
+from agent_memory.operations.restore_readiness import RestoreReadiness
+
+gate = RestoreReadiness(latest)
+# Pass a PurgeRestore operator bound to the restored database and the writer scope.
+with journal_path.open("rb") as source:
+    receipt = await gate.replay(operator, source, reason="recover backup")
+await gate.verify(restored_repository)
+```
+
+Replay each manifest entry. The gate derives a stable restore ID per checkpoint and verifies the durable replay receipt, local journal position and digest, and scheduler clock floor. It reads the pin again before returning. A newer pin requires its matching replay. Repeating a replay with the same reason and checkpoint is idempotent.
+
+Both native kernel factories accept `restore_readiness=gate`. Initialization checks readiness before draining the consolidation queue. Queries check before serving and confirm the external pin on return. The MCP and embedded SDK entry points also guard tool calls. Supply the same gate to `MemoryHost(..., restore_readiness=gate)` for extraction, verification and refresh work. A custom service that uses a repository directly can wrap its serving operation in `async with gate.access(repository, authorized_scope)`. Recheck at the dispatch boundary of any additional queue owned by the application.
+
+The SQLite MCP executable accepts `--restore-checkpoints /path/to/trusted-manifest.json`. The file contains a JSON object with a `partitions` array, each entry containing `scope` (the full MemoryScope fields) and `checkpoint` (the exact object from the signed stream export). Missing pins, missing replay receipts, unreadable manifests and mismatched journal positions keep the instance out of service. The host owns atomic file replacement and publication of new deletion checkpoints.
+
+The first verification reads each complete journal. Both native databases change its per-partition revision transactionally on writes, including updates at an existing cursor. A gate can reuse a previously computed digest for the same repository, partition, local revision, position and external digest. The gate still checks every replay receipt, head, epoch, scheduler floor and external manifest. A new gate or a changed revision requires a fresh hash. Providers without revision support always get the full check. Native block reads and searches, admission and extraction status, and feedback reads use the same barrier as retrieval.

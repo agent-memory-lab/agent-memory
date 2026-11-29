@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from inspect import isawaitable
@@ -40,6 +41,7 @@ from .domain import (
 from .extensions.loader import LoadedPlugin
 from .extensions.protocol import RetrievalCandidate
 from .extensions.registry import PluginKind, PluginRegistry
+from .operations.restore_readiness import RestoreReadiness
 from .ports import (
     ClaimExtractor,
     ConsolidationScheduler,
@@ -49,6 +51,7 @@ from .ports import (
     Reranker,
     supports_pipeline_guard,
 )
+from .retrieval.fact_lookup import FactAnswer, FactGroup
 from .retrieval.governed import RecallPipeline
 from .retrieval.lossless_packing import LosslessBudget
 
@@ -125,6 +128,8 @@ class AgentMemory:
         packing_version: str = "v2",
         passage_reranker: Reranker | None = None,
         lossless_packing_budget: LosslessBudget | None = None,
+        fact_questions: Mapping[str, FactGroup] | None = None,
+        restore_readiness: RestoreReadiness | None = None,
         require_delivery_guard: bool = False,
     ) -> AgentMemory:
         return cls(
@@ -142,6 +147,8 @@ class AgentMemory:
                 packing_version=packing_version,
                 passage_reranker=passage_reranker,
                 lossless_packing_budget=lossless_packing_budget,
+                fact_questions=fact_questions,
+                restore_readiness=restore_readiness,
                 require_delivery_guard=require_delivery_guard,
             ),
             scope or MemoryScope(tenant_id="local", session_id="default"),
@@ -256,23 +263,43 @@ class AgentMemory:
             valid_at=valid_at,
             known_at=known_at,
         )
-        if self._recall_pipeline is None or valid_at is not None or known_at is not None:
+        handles_fact = getattr(self._provider, "handles_fact_question", None)
+        if (self._recall_pipeline is None or valid_at is not None or known_at is not None
+                or (callable(handles_fact) and handles_fact(text))):
             bundle = await self._provider.retrieve(query)
         else:
-            current_state = await self.state()
-            bundle = await self._recall_pipeline.retrieve(query, current_state)
-            if supports_pipeline_guard(self._provider):
-                bundle = await self._provider.guard_pipeline_delivery(query, bundle)
-            elif self._require_delivery_guard:
-                raise RuntimeError("required final delivery guard is unavailable")
-            else:
-                guard = getattr(self._provider, "guard_admission_bundle", None)
-                if callable(guard):
-                    bundle = await guard(self.scope, bundle)
+            async with self._serving_access():
+                current_state = await self.state()
+                bundle = await self._recall_pipeline.retrieve(query, current_state)
+                if supports_pipeline_guard(self._provider):
+                    bundle = await self._provider.guard_pipeline_delivery(query, bundle)
+                elif self._require_delivery_guard:
+                    raise RuntimeError("required final delivery guard is unavailable")
+                else:
+                    guard = getattr(self._provider, "guard_admission_bundle", None)
+                    if callable(guard):
+                        bundle = await guard(self.scope, bundle)
         if self._require_delivery_guard:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
         return bundle
+
+    async def recall_fact(
+        self, text: str, *, token_budget: int | None = None,
+        valid_at: datetime | None = None, known_at: datetime | None = None,
+    ) -> FactAnswer:
+        """Return the registered value or its explicit unknown/conflict status."""
+        self._require_initialized()
+        handles = getattr(self._provider, "handles_fact_question", None)
+        if not callable(handles) or not handles(text):
+            raise ValueError("registered fact question required")
+        bundle = await self.recall(text, limit=1, token_budget=token_budget,
+                                   valid_at=valid_at, known_at=known_at)
+        return FactAnswer.from_bundle(bundle)
+
+    def _serving_access(self):
+        access = getattr(self._provider, "serving_access", None)
+        return access(self.scope) if access is not None else nullcontext()
 
     async def extract_atoms(
         self, content: str, *, pipeline: AtomExtractionPipeline,
@@ -405,10 +432,11 @@ class AgentMemory:
             limit=bounded_limit,
             token_budget=self.limits.max_context_tokens,
         )
-        candidates = await asyncio.wait_for(
-            plugin.instance.retrieve(query, plugin.context),
-            timeout=limits.timeout_ms / 1_000,
-        )
+        async with self._serving_access():
+            candidates = await asyncio.wait_for(
+                plugin.instance.retrieve(query, plugin.context),
+                timeout=limits.timeout_ms / 1_000,
+            )
         if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes)):
             raise ValueError("retriever must return a sequence of candidates")
         if len(candidates) > bounded_limit or any(

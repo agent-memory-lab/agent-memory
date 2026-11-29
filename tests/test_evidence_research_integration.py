@@ -241,7 +241,11 @@ def test_shared_decision_journal_is_metadata_only_and_precedes_final_guard(tmp_p
                     MemoryQuery(scope, "orchid"), (EvidenceRequirement("owner", "orchid"),)
                 )
             )
-            assert result.status == "answered" and result.calls == 5
+            assert result.status == "answered" and result.calls == 6
+            assert [e.stage for e in result.events if e.outcome == "reserved"] == [
+                "retrieve_native", "decision_journal", "reader_input_guard", "reader",
+                "decision_journal", "final_guard",
+            ]
             assert written[-1].action == "research_delivery_candidate"
             assert written[-1].memory_ids == (stored.event_id,)
             assert all("Lina" not in repr(record) for record in written)

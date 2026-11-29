@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import entry_points
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any
 
 from ..composition import build_local_kernel
+from ..operations.restore_readiness import RestoreReadiness
 from ..ports import (
     ClaimExtractor,
     ConsolidationScheduler,
@@ -19,6 +20,7 @@ from ..ports import (
     MemoryProvider,
     Reranker,
 )
+from ..retrieval.fact_lookup import FactGroup
 from ..retrieval.lossless_packing import LosslessBudget
 from .provider_contract import validate_provider
 
@@ -351,6 +353,8 @@ def build_sqlite_plugin(
     packing_version: str = "v2",
     passage_reranker: Reranker | None = None,
     lossless_packing_budget: LosslessBudget | None = None,
+    fact_questions: Mapping[str, FactGroup] | None = None,
+    restore_readiness: RestoreReadiness | None = None,
     require_delivery_guard: bool = False,
 ) -> MemoryProvider:
     return build_local_kernel(
@@ -366,6 +370,8 @@ def build_sqlite_plugin(
         packing_version=packing_version,
         passage_reranker=passage_reranker,
         lossless_packing_budget=lossless_packing_budget,
+        fact_questions=fact_questions,
+        restore_readiness=restore_readiness,
         require_delivery_guard=require_delivery_guard,
     )
 

@@ -72,6 +72,21 @@ def test_existing_embed_only_provider_keeps_legacy_batch_contract():
     asyncio.run(exercise())
 
 
+def test_duplicate_candidate_text_is_embedded_once_with_independent_ids_and_query_role():
+    from dataclasses import replace
+
+    async def exercise():
+        provider = TypedProvider()
+        items = (ITEMS[0], ITEMS[1], replace(ITEMS[1], id="another"))
+        query = replace(QUERY, text=ITEMS[1].text)
+        ranked = await EmbeddingReranker(provider).rerank(query, items)
+        assert provider.calls == [(query.text, (ITEMS[0].text, ITEMS[1].text))]
+        scores = {item.id: item.metadata["semantic_score"] for item in ranked}
+        assert len(scores) == 3 and scores["another"] == scores["meaning"]
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("error", ("count", "dimensions", "exception"))
 @pytest.mark.parametrize("fail_open", (True, False))
 def test_typed_invalid_batch_and_exception_follow_configured_failure_policy(error, fail_open):

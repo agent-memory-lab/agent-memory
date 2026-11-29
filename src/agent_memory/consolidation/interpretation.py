@@ -22,7 +22,9 @@ def signature(draft):
     return canonical_json(draft_to_payload(draft))
 
 
-async def prepare_reconciliation(pipeline, source, prepared, records, contract, policy, authority):
+async def prepare_reconciliation(
+    pipeline, source, prepared, records, contract, policy, authority, *, before_dispatch=None
+):
     if any(report["draft_index"] is None for report in prepared["audit"]["reports"]):
         raise RetentionError("reprocessing_incomplete")
     dispositions = []
@@ -49,6 +51,8 @@ async def prepare_reconciliation(pipeline, source, prepared, records, contract, 
                     start + len(draft.source_quote) if unique else None,
                 )
             )
+        if before_dispatch is not None:
+            await before_dispatch(source.scope)
         try:
             async with asyncio.timeout(pipeline.timeout_seconds):
                 reviews = await pipeline.reviewer.review_atoms(source, tuple(candidates))

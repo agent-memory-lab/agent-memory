@@ -7,7 +7,9 @@ queues, ledgers and deletion fences remain the durable owners.
 
 import asyncio
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict
+from functools import partial
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
@@ -15,7 +17,7 @@ from ..domain import utc_now
 from ..retrieval.model_contracts import ModelError
 from .extraction_worker import DurableAtomHandler, ExtractionQueue, processing_configuration_sha256
 from .refresh_host import RefreshHost
-from .retention import DurableReceiver
+from .retention import DurableReceiver, RetentionError
 from .worker_runtime import BoundedWorker
 from .worker_tasks import WorkerLimits
 
@@ -34,6 +36,7 @@ class MemoryHost:
         questions=None,
         project_bridge=None,
         evolutions=(),
+        restore_readiness=None,
         clock=utc_now,
         worker_id="memory-host",
         limits=None,
@@ -43,6 +46,7 @@ class MemoryHost:
         self.repository, self.scope, self.clock = repository, scope, clock
         self.pipeline, self.policy, self.source_authority = pipeline, policy, source_authority
         self.on_accept, self.verification, self.questions = on_accept, verification, questions
+        self.restore_readiness = restore_readiness
         self.worker_id = worker_id
         self.limits = limits or WorkerLimits(
             max_concurrency=1, lease_seconds=120, task_timeout_seconds=90
@@ -120,12 +124,16 @@ class MemoryHost:
             source_authority,
             local_only=True,
             project_bridge=project_bridge,
+            restore_readiness=restore_readiness,
         )
         self.worker = BoundedWorker(
             self.queue, {"memory.extract": handler}, worker_id=worker_id, limits=self.limits
         )
         self.refresh = (
-            RefreshHost(refresh_queue, worker_id=worker_id + ":refresh") if refresh_queue else None
+            RefreshHost(
+                refresh_queue, worker_id=worker_id + ":refresh", restore_readiness=restore_readiness
+            )
+            if refresh_queue else None
         )
         self._stop = asyncio.Event()
         self._initialized = False
@@ -138,6 +146,8 @@ class MemoryHost:
         if not self._initialized:
             await self.repository.initialize()
             self._initialized = True
+        if self.restore_readiness is not None:
+            await self.restore_readiness.verify(self.repository, self.scope)
         return self
 
     async def submit(self, event, *, request_id, producer_id):
@@ -190,12 +200,21 @@ class MemoryHost:
     async def preview(self, event_id):
         """Model preview may incur audited calls; it does not publish candidates."""
         await self.initialize()
+        if self.restore_readiness is not None:
+            async with self.restore_readiness.access(self.repository, self.scope):
+                return await self._preview(
+                    event_id,
+                    before_dispatch=partial(self.restore_readiness.verify, self.repository),
+                )
+        return await self._preview(event_id)
+
+    async def _preview(self, event_id, **dispatch):
         async with self.repository.unit_of_work() as uow:
             source = await uow.get_source_event(self.scope, event_id)
         if source is None:
             raise ValueError("preview source unavailable")
         return await self.pipeline.prepare(
-            source, authority=self.source_authority, policy=self.policy
+            source, authority=self.source_authority, policy=self.policy, **dispatch
         )
 
     async def _schedule_verification(self):
@@ -269,8 +288,12 @@ class MemoryHost:
 
         async def stage(name, call, fallback=None):
             try:
-                return await call()
-            except Exception:
+                async with self._serving_access():
+                    return await call()
+            except Exception as error:
+                if (self.restore_readiness and isinstance(error, RetentionError)
+                        and error.code.startswith("purge_restore_")):
+                    raise
                 # Detailed provider exceptions may repeat private source bodies.
                 self._stage_errors[name] = f"memory_host_{name}_failed"
                 return fallback
@@ -289,6 +312,8 @@ class MemoryHost:
                 lambda: self.verification.run_once(
                     self.worker_id + ":verify",
                     lease_seconds=max(30, self.verification.timeout + 10),
+                    **({"before_dispatch": partial(self.restore_readiness.verify, self.repository)}
+                       if self.restore_readiness else {}),
                 ),
                 "failed",
             )
@@ -324,6 +349,15 @@ class MemoryHost:
     async def metrics(self):
         """Aggregate scope-local lifecycle state; no source IDs, quotes or model bodies."""
         await self.initialize()
+        async with self._serving_access():
+            return await self._metrics()
+
+    def _serving_access(self):
+        if self.restore_readiness is None:
+            return nullcontext()
+        return self.restore_readiness.access(self.repository, self.scope)
+
+    async def _metrics(self):
         backlog = await self.verification.backlog() if self.verification else None
         async with self.repository.unit_of_work() as uow:
             requests = await uow.retention_active(self.scope)

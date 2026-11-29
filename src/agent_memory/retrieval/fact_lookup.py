@@ -1,0 +1,225 @@
+"""Host-registered point reads of a single native fact group."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from types import MappingProxyType
+from typing import Protocol
+
+from ..consolidation.admission import fact_slot_key
+from ..domain import Citation, Claim, MemoryBundle, MemoryScope, ScopeLevel, canonical_json
+
+
+@dataclass(frozen=True, slots=True)
+class FactGroup:
+    """Use the same scope level and identity as the writer of this attribute."""
+
+    scope_level: ScopeLevel
+    subject_id: str = ""
+    predicate: str = ""
+    claim_key: str = ""
+    value_template: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.scope_level, ScopeLevel):
+            raise ValueError("fact group requires a scope level")
+        if self.value_template is not None and (
+            not self.claim_key
+            or not isinstance(self.value_template, str)
+            or self.value_template.count("{value}") != 1
+        ):
+            raise ValueError("a claim value template must contain one {value} field")
+        for value in (self.subject_id, self.predicate, self.claim_key):
+            if not isinstance(value, str) or (value and not value.strip()):
+                raise ValueError("invalid fact group identity")
+        if self.claim_key:
+            if self.subject_id or self.predicate or self.claim_key.startswith("atom:"):
+                raise ValueError("ordinary claim group requires a non-reserved key")
+        elif not (self.subject_id and self.predicate):
+            raise ValueError("admitted fact group requires a subject and predicate")
+
+    def key(self, scope: MemoryScope) -> str:
+        return self.claim_key or fact_slot_key(
+            scope.project(self.scope_level), self.subject_id, self.predicate
+        )
+
+
+def registered_questions(questions: Mapping[str, FactGroup] | None):
+    routes = {}
+    for alias, group in (questions or {}).items():
+        if not isinstance(alias, str) or not alias.strip() or not isinstance(group, FactGroup):
+            raise ValueError("invalid registered fact question")
+        key = alias.strip()
+        if key in routes:
+            raise ValueError("duplicate registered fact question")
+        routes[key] = group
+    return MappingProxyType(routes)
+
+
+class FactGroupOverflow(ValueError):
+    """All members are required to determine the state of this group."""
+
+
+@dataclass(frozen=True, slots=True)
+class FactSnapshot:
+    claims: tuple[Claim, ...]
+    info: dict = field(default_factory=lambda: {"conflicts": [], "atom_support": {}})
+    records_read: int = 0
+    history_rows_read: int = 0
+    partial_reason: str | None = None
+    source_quote: dict | None = None
+
+
+class FactGroupReader(Protocol):
+    async def save_fact_lookup_trace(self, trace): ...
+
+    async def read_fact_group(
+        self,
+        scope: MemoryScope,
+        group: FactGroup,
+        *,
+        valid_at: datetime,
+        known_at: datetime,
+    ) -> FactSnapshot: ...
+
+
+def visible_partitions(scope):
+    from itertools import product
+
+    choices = [
+        (None, value) if value is not None else (None,)
+        for value in (scope.user_id, scope.agent_id, scope.workspace_id, scope.session_id)
+    ]
+    return [
+        MemoryScope(scope.tenant_id, scope.namespace, *ids).partition_key()
+        for ids in product(*choices)
+    ]
+
+
+def authorized_snapshot(group, claims, info, records, history_rows, live_ids, allowed_sources):
+    visible = tuple(
+        c
+        for c in claims
+        if c.id in live_ids
+        and c.provenance.source_event_ids
+        and set(c.provenance.source_event_ids) <= allowed_sources
+    )
+    # Ordinary keys are single-valued too. Overlapping published versions cannot
+    # be resolved by the order of the packer.
+    if group.claim_key and len(visible) > 1:
+        info = {
+            **info,
+            "conflicts": [{"claim_key": group.claim_key, "claim_ids": [c.id for c in visible]}],
+        }
+        visible = ()
+    return FactSnapshot(visible, info, records, history_rows)
+
+
+def project_group(records, valid_at, known_at):
+    from .atom_state import current_snapshot_versions, project_records, select_record_snapshots
+
+    current = current_snapshot_versions(records, known_at)
+    versions_read = sum(len(r["versions"]) for r in records if r["id"] not in current)
+    claims, info = project_records(select_record_snapshots(records, known_at), valid_at)
+    return claims, info, len(records), versions_read
+
+
+@dataclass(frozen=True, slots=True)
+class FactAnswer:
+    """Structured answer for a single-valued registered property, with current citations."""
+
+    status: str
+    value: object
+    citations: tuple[Citation, ...]
+    reason: str
+
+    @classmethod
+    def from_bundle(cls, bundle: MemoryBundle):
+        from .delivery_guard import require_validated_delivery
+
+        require_validated_delivery(bundle)
+        lookup = bundle.retrieval_metadata.get("fact_lookup")
+        if not isinstance(lookup, Mapping):
+            raise ValueError("registered fact result required")
+        status, reason = lookup["status"], lookup["reason"]
+        if status in {"unknown", "conflict", "context_required", "partial"}:
+            return cls(status, None, (), reason)
+        if status != "supported":
+            raise ValueError("unrecognized fact status")
+        if len(bundle.current_state) != 1:
+            return cls("partial", None, (), "structured_assertion_not_delivered")
+        claim = bundle.current_state[0]
+        if lookup.get("representation") == "claim":
+            quote = lookup.get("source_quote")
+            if (
+                not isinstance(quote, Mapping)
+                or quote.get("value_binding")
+                not in ("literal_value", "source_template", "json_field")
+                or quote.get("text") != claim.text
+                or quote.get("source_event_id") not in claim.provenance.source_event_ids
+            ):
+                return cls("partial", None, (), "source_value_unverified")
+        proofs = tuple(
+            c
+            for c in bundle.citations
+            if c.memory_id == claim.id and c.source_event_ids == claim.provenance.source_event_ids
+        )
+        if not proofs:
+            return cls("partial", None, (), "citation_not_delivered")
+        return cls(status, claim.value, proofs, reason)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous JSON field")
+    return fields
+
+
+def _reject_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def _value_binding(group, claim):
+    if group.value_template is not None:
+        if isinstance(claim.value, str) and (
+            group.value_template.replace("{value}", claim.value) == claim.text
+        ):
+            return "source_template"
+        return None
+    if isinstance(claim.value, str) and claim.value == claim.text:
+        return "literal_value"
+    if claim.text.lstrip().startswith("{"):
+        try:
+            fields = json.loads(
+                claim.text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+            )
+        except (ValueError, RecursionError):
+            return None
+        if group.claim_key in fields and (
+            canonical_json(fields[group.claim_key]) == canonical_json(claim.value)
+        ):
+            return "json_field"
+    return None
+
+
+def attach_source_quote(group, snapshot, row):
+    from dataclasses import replace
+
+    if row is None:
+        return snapshot
+    claim = snapshot.claims[0]
+    start = row["position"] - 1
+    return replace(
+        snapshot,
+        source_quote={
+            "source_event_id": row["id"],
+            "event_content_hash": row["content_hash"],
+            "text": claim.text,
+            "start": start,
+            "end": start + len(claim.text),
+            "unit": "characters",
+            "value_binding": _value_binding(group, claim) if row["whole_source"] else None,
+        },
+    )

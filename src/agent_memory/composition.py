@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from .domain import MemoryCapabilities
 from .kernel import MemoryKernel
+from .operations.restore_readiness import RestoreReadiness
 from .ports import (
     ClaimExtractor,
     ConsolidationScheduler,
@@ -18,6 +19,7 @@ from .providers import (
     ReciprocalRankFusionReranker,
     TrustedMemoryPolicy,
 )
+from .retrieval.fact_lookup import FactGroup
 from .retrieval.lossless_packing import LosslessBudget
 from .sqlite import SQLiteMemoryRepository
 
@@ -36,6 +38,8 @@ def build_local_kernel(
     passage_reranker: Reranker | None = None,
     enable_source_context: bool = True,
     lossless_packing_budget: LosslessBudget | None = None,
+    fact_questions: Mapping[str, FactGroup] | None = None,
+    restore_readiness: RestoreReadiness | None = None,
     require_delivery_guard: bool = False,
 ) -> MemoryKernel:
     """Build the native kernel; source-context expansion is independently switchable."""
@@ -56,6 +60,8 @@ def build_local_kernel(
         passage_reranker=passage_reranker,
         enable_source_context=enable_source_context,
         lossless_packing_budget=lossless_packing_budget,
+        fact_questions=fact_questions,
+        restore_readiness=restore_readiness,
         require_delivery_guard=require_delivery_guard,
         capabilities=MemoryCapabilities(
             automatic_extraction=extractor is not None,

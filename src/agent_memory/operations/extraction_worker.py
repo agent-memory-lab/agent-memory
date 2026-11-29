@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from secrets import token_urlsafe
 
@@ -308,7 +309,9 @@ class DurableAtomHandler:
         index_channel=None,
         publication_policy=None,
         project_bridge=None,
+        restore_readiness=None,
     ):
+        self.restore_readiness = restore_readiness
         if local_only is not True:
             raise NotImplementedError("external dispatch authorization is not enabled")
         if queue.scope.project(pipeline.scope_level) != queue.scope:
@@ -372,6 +375,12 @@ class DurableAtomHandler:
     async def __call__(self, task, checkpoint):
         if task.scope != self.queue.scope:
             raise stale()
+        if self.restore_readiness is not None:
+            async with self.restore_readiness.access(self.queue.repository, task.scope):
+                return await self._process(task, checkpoint)
+        return await self._process(task, checkpoint)
+
+    async def _process(self, task, checkpoint):
         self._check_config()
         async with self.queue.repository.unit_of_work() as uow:
             row = await self.queue.checked(uow, task.id, task.payload["fence"])
@@ -417,8 +426,13 @@ class DurableAtomHandler:
             if prepared is not None and row.get("input_manifest") != manifest:
                 raise ValueError("saved stage input changed")
         if prepared is None:
+            dispatch = {}
+            if self.restore_readiness is not None:
+                dispatch["before_dispatch"] = partial(
+                    self.restore_readiness.verify, self.queue.repository
+                )
             prepared = await self.pipeline.prepare(
-                source, authority=self.authority, policy=self.policy
+                source, authority=self.authority, policy=self.policy, **dispatch
             )
             if prepared["audit"]["processing_state"] != "completed":
                 raise ValueError("extraction stage failed")
@@ -433,6 +447,7 @@ class DurableAtomHandler:
                     reprocessing,
                     self.policy,
                     self.authority,
+                    **dispatch,
                 )
             await checkpoint({"prepared": prepared, "input_manifest": manifest})
         self._check_config()

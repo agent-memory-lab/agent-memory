@@ -34,10 +34,11 @@ def request(**kwargs):
     return MemoryQuery(SCOPE, QUERY, include_current_state=False, token_budget=2042, **kwargs)
 
 
-async def seed(kernel, count=1, *, middle=False):
+async def seed(kernel, count=1, *, middle=False, distinct=False):
     for number in range(count):
+        prefix = f"Record {number}. " if distinct else ""
         await kernel.ingest_event(MemoryEvent(
-            SCOPE, "user.message", source_text(middle=middle), id=f"source-{number}",
+            SCOPE, "user.message", prefix + source_text(middle=middle), id=f"source-{number}",
         ))
     rows = await kernel._repository.search(request(), 96)
     return tuple(row for row in rows if row.metadata.get("context_reason") == "matched")
@@ -223,7 +224,10 @@ def test_kernel_adds_context_after_fixed_embedding_batch_and_reguards_it(tmp_pat
     asyncio.run(exercise())
 
 
-def test_full_48_document_embedding_budget_is_unchanged_by_context_expansion(tmp_path):
+@pytest.mark.parametrize("distinct,expected_inputs", [(True, 49), (False, 2)])
+def test_full_48_document_embedding_budget_is_unchanged_by_context_expansion(
+    tmp_path, distinct, expected_inputs
+):
     async def exercise():
         class Embeddings:
             def __init__(self):
@@ -237,7 +241,7 @@ def test_full_48_document_embedding_budget_is_unchanged_by_context_expansion(tmp
         kernel = build_local_kernel(tmp_path / "memory.db", embedding_provider=embeddings)
         await kernel.initialize()
         try:
-            anchors = await seed(kernel, 48)
+            anchors = await seed(kernel, 48, distinct=distinct)
             assert len(anchors) == 48
 
             async def first_source_windows(query, limit):
@@ -245,7 +249,7 @@ def test_full_48_document_embedding_budget_is_unchanged_by_context_expansion(tmp
 
             kernel._repository.search = first_source_windows
             bundle = await kernel.retrieve(request())
-            assert embeddings.batch_sizes == [49]
+            assert embeddings.batch_sizes == [expected_inputs]
             stages = bundle.retrieval_metadata["retrieval_stages"]
             assert stages["reranked"]["count"] == 48
             assert stages["source_context"]["count"] == 4

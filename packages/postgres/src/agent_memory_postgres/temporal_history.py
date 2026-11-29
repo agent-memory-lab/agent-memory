@@ -143,13 +143,16 @@ class PostgresClaimHistory:
 
     async def read(
         self, connection, scope, valid_at, known_at, *, limit=None,
-        legacy_only=False, protected_sources=(), claim_ids=None,
+        legacy_only=False, protected_sources=(), claim_ids=None, fact_key=None,
     ):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("state limit must be a positive integer")
         valid_at, known_at = aware(valid_at, "valid_at"), aware(known_at, "known_at")
         where, params = self.repository._visible_scope_clause(scope)
         authorized = f"SELECT id FROM agent_memory_claims WHERE {where} AND archived_at IS NULL"
+        if fact_key is not None:
+            authorized += " AND partition_key = %s AND claim_key = %s"
+            params = (*params, *fact_key)
         cursor = await connection.execute(
             "SELECT MIN(observed_at) AS floor FROM agent_memory_claim_observations "
             f"WHERE legacy AND claim_id IN ({authorized})",
@@ -178,6 +181,9 @@ class PostgresClaimHistory:
         if claim_ids is not None:
             eligibility += "AND v.claim_id = ANY(%s) "
             extra += (list(claim_ids),)
+        if fact_key is not None:
+            eligibility += "AND v.partition_key = %s AND v.claim_key = %s "
+            extra += tuple(fact_key)
         bound = " LIMIT %s" if limit is not None else ""
         cursor = await connection.execute(
             f"""

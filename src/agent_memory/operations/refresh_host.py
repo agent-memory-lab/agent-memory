@@ -28,8 +28,10 @@ class RefreshHost:
         heartbeat_seconds=None,
         monotonic=time.monotonic,
         clock_tolerance_seconds=5.0,
+        restore_readiness=None,
     ):
         self.queue = queue
+        self.restore_readiness = restore_readiness
         self.limits = limits or WorkerLimits()
         if not 0.01 <= poll_seconds <= 300 or not 0 <= clock_tolerance_seconds <= 300:
             raise ValueError("invalid refresh host timings")
@@ -83,7 +85,14 @@ class RefreshHost:
 
     async def _apply(self, task, checkpoint):
         lease = WorkerLease(task, task.payload["fence"])
-        work = asyncio.create_task(self.queue.apply(task, checkpoint))
+
+        async def apply():
+            if self.restore_readiness is None:
+                return await self.queue.apply(task, checkpoint)
+            async with self.restore_readiness.access(self.queue.repository, task.scope):
+                return await self.queue.apply(task, checkpoint)
+
+        work = asyncio.create_task(apply())
 
         async def renew():
             while True:

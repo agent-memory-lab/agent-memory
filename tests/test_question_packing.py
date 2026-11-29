@@ -1,0 +1,183 @@
+import asyncio
+from dataclasses import replace
+
+import pytest
+import test_atom_admission as admission_tests
+from test_atom_admission import at, source
+
+from agent_memory.domain import MemoryQuery
+from agent_memory.retrieval.evidence_research_contracts import EvidenceRequirement, QueryContract
+from agent_memory.retrieval.lossless_packing import LosslessBudget
+
+store = admission_tests.store
+
+
+@pytest.mark.parametrize("kind", ["enumeration", "absence"])
+def test_mixed_temporal_collection_requires_both_axes_and_keeps_historical_state(store, kind):
+    async def run():
+        async with store() as (_, kernel, scope, clock):
+            for day, value in ((1, "Ada"), (3, "Eve")):
+                clock[0] = at(day)
+                await kernel.ingest_event(
+                    replace(
+                        source(scope, value, day=day),
+                        metadata={"claims": [{"key": "owner", "value": value, "text": value}]},
+                    )
+                )
+            reqs = (
+                EvidenceRequirement("when", "last month", "temporal", precision="day"),
+                EvidenceRequirement("set", "owners", kind, ("native", "census"), "projects"),
+            )
+            query = MemoryQuery(scope, "owners last month", trace_enabled=False)
+            budget = LosslessBudget(lambda *_: 32, "test")
+            for coords in ({}, {"valid_at": at(2)}, {"known_at": at(2)}):
+                with pytest.raises(ValueError, match="both time coordinates"):
+                    await kernel.retrieve_for_contract(
+                        QueryContract(replace(query, **coords), reqs), reader_budget=budget
+                    )
+            history = replace(query, valid_at=at(2), known_at=at(2))
+            bundle = await kernel.retrieve_for_contract(
+                QueryContract(history, reqs), reader_budget=budget
+            )
+            assert [c.value for c in bundle.current_state] == ["Ada"]
+            assert bundle.retrieval_metadata["question_packing"]["coverage"] == "partial"
+            assert (await kernel.retrieve(replace(query, known_at=at(2)))).current_state
+
+    asyncio.run(run())
+
+
+def test_runtime_question_policy_measures_final_reader_and_retains_authority(store):
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            for value in (
+                "Compare Alpha and Beta. Alpha needs maintenance.",
+                "Compare Alpha and Beta. Beta costs less.",
+            ):
+                await kernel.ingest_event(source(scope, value))
+            q = MemoryQuery(scope, "Compare Alpha and Beta", token_budget=128)
+            terms = tuple(EvidenceRequirement(t, t) for t in ("Alpha", "Beta"))
+            budget = LosslessBudget(
+                lambda state, items: 32 + sum(5 + len(v.text) for v in (*state, *items)),
+                "test-reader-characters",
+            )
+            contract = QueryContract(q, terms)
+            result = await kernel.retrieve_for_contract(contract, reader_budget=budget)
+            assert result.retrieval_metadata["question_packing"]["version"] == "v5"
+            assert result.retrieval_metadata["delivery_guard"]["status"] == "validated"
+            assert result.token_estimate == budget.measure(
+                result.current_state, result.relevant_memories
+            )
+            assert 32 < result.token_estimate <= q.token_budget, result.retrieval_metadata
+
+            def count_wire_bundle(bundle):
+                marked = bundle.retrieval_metadata.get("packing_final_delivery_recounted")
+                marker_cost = 100 if marked else 0
+                return 10 + marker_cost + len(str(bundle.token_estimate))
+
+            wire_budget = LosslessBudget(budget.count, "framed-test-reader", count_wire_bundle)
+            second = QueryContract(MemoryQuery(scope, q.text, token_budget=128), terms)
+            framed = await kernel.retrieve_for_contract(second, reader_budget=wire_budget)
+            assert framed.token_estimate == wire_budget.measure_bundle(framed) == 113
+            alternating = LosslessBudget(
+                budget.count, "test", lambda bundle: 21 if bundle.token_estimate == 20 else 20
+            )
+            with pytest.raises(ValueError, match="did not stabilize"):
+                alternating.finalize_bundle(framed, 128)
+            collection = QueryContract(
+                MemoryQuery(scope, "List all projects"),
+                (
+                    EvidenceRequirement(
+                        "all", "projects", "enumeration", ("native", "census"), "projects"
+                    ),
+                ),
+            )
+            subset = await kernel.retrieve_for_contract(collection, reader_budget=budget)
+            assert subset.retrieval_metadata["question_packing"]["coverage"] == "partial"
+            with pytest.raises(ValueError, match="authoritative research view"):
+                await kernel.retrieve_for_contract(
+                    QueryContract(q, terms, registered_question="project:lead"),
+                    reader_budget=budget,
+                )
+            with pytest.raises(ValueError, match="overhead"):
+                await kernel.retrieve_for_contract(
+                    contract, reader_budget=LosslessBudget(lambda *_: 1000, "test")
+                )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wire_budget", [False, True])
+def test_research_rechecks_accumulated_evidence_before_reader(tmp_path, wire_budget):
+    from agent_memory import AgentMemory, MemoryScope
+    from agent_memory.retrieval.evidence_research_adapters import sqlite_research
+
+    async def run():
+        path, scope = tmp_path / "research.db", MemoryScope("held", session_id="a")
+        async with AgentMemory.local(path, scope=scope) as memory:
+            event = await memory.remember("Orchid lead is Eve.")
+            called = []
+
+            async def reader(*args):
+                called.append(True)
+                raise AssertionError("withdrawn source reached reader")
+
+            async def sink(entry):
+                if entry.action == "research_evidence":
+                    await memory.forget(memory_ids=(event.event_id,), erase=True)
+
+            async with sqlite_research(
+                path,
+                reader,
+                reader_budget=LosslessBudget(
+                    lambda state, items: 10 + sum(len(i.text) for i in (*state, *items)), "test"
+                )
+                if wire_budget
+                else None,
+                decision_sink=sink,
+            ) as loop:
+                result = await loop.answer(
+                    QueryContract(
+                        MemoryQuery(scope, "orchid"), (EvidenceRequirement("lead", "orchid"),)
+                    )
+                )
+            assert result.status == "partial" and result.reason == "evidence_changed_before_reader"
+            assert not called
+
+    asyncio.run(run())
+
+
+def test_json_research_reader_counts_actual_serialized_prompt(tmp_path):
+    from agent_memory import AgentMemory, MemoryScope
+    from agent_memory.retrieval.evidence_research_adapters import sqlite_research
+    from agent_memory.retrieval.evidence_research_reader import BoundedJsonResearchReader
+
+    async def run():
+        path, scope = tmp_path / "count.db", MemoryScope("framing", session_id="x")
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Orchid lead is Eve.")
+        calls, prompts = [], []
+
+        async def transport(*args):
+            calls.append(True)
+
+        def counter(prompt):
+            prompts.append(prompt)
+            return 1025
+
+        async with sqlite_research(
+            path, BoundedJsonResearchReader(transport, count_prompt_tokens=counter)
+        ) as loop:
+            result = await loop.answer(
+                QueryContract(
+                    MemoryQuery(scope, "orchid", token_budget=1024),
+                    (EvidenceRequirement("lead", "orchid"),),
+                )
+            )
+        assert result.status == "partial" and not calls
+        assert (
+            len(prompts) == 1
+            and "Orchid lead is Eve." in prompts[0]
+            and "INPUT_JSON=" in prompts[0]
+        )
+
+    asyncio.run(run())

@@ -63,9 +63,10 @@ class JournalCheck:
         return complete.hexdigest()
 
 
-async def journal_pages(uow, scope, head, epoch):
+async def journal_pages(uow, scope, head, epoch, *, check=None):
     check_position(head, epoch)
-    check = JournalCheck()
+    if check is None:
+        check = JournalCheck()
     while check.cursor < head:
         count = min(PAGE_ENTRIES, head - check.cursor)
         page = await uow.purge_page(scope, check.cursor, count)

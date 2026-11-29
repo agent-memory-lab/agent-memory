@@ -480,21 +480,23 @@ class EmbeddingReranker:
             return baseline
 
         try:
-            documents = tuple(candidate.text for candidate in selected)
+            documents = tuple(dict.fromkeys(candidate.text for candidate in selected))
             retrieval_embed = getattr(self._embedding_provider, "embed_for_retrieval", None)
             vectors = (
                 await retrieval_embed(query.text, documents)
                 if callable(retrieval_embed)
                 else await self._embedding_provider.embed((query.text, *documents))
             )
-            if len(vectors) != len(selected) + 1:
+            if len(vectors) != len(documents) + 1:
                 raise ValueError("embedding provider returned an unexpected vector count")
             query_vector = vectors[0]
             reranked: list[MemoryItem] = []
             total_weight = self._lexical_weight + self._semantic_weight
-            similarities = tuple(
-                self._cosine_similarity(query_vector, vector) for vector in vectors[1:]
-            )
+            by_text = {
+                text: self._cosine_similarity(query_vector, vector)
+                for text, vector in zip(documents, vectors[1:], strict=True)
+            }
+            similarities = tuple(by_text[item.text] for item in selected)
             # Fuse ranks, not uncalibrated cosine values and a linear rank scale.
             # Equal similarities share a rank and do not acquire arbitrary gaps.
             semantic_ranks = {}

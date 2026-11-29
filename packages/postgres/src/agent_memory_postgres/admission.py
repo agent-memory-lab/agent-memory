@@ -104,7 +104,8 @@ async def read_records(
     )
     rows = await cursor.fetchall()
     if len(rows) > 1024:
-        raise ValueError("admission record limit exceeded")
+        from agent_memory.retrieval.fact_lookup import FactGroupOverflow
+        raise FactGroupOverflow("admission record limit exceeded")
     return tuple(_record(row) for row in rows)
 
 
@@ -131,12 +132,13 @@ async def read_versions(connection: Any, scope: MemoryScope, record_id: str):
 
 
 async def read_snapshot(
-    connection: Any, scope: MemoryScope, *, known_at=None,
+    connection: Any, scope: MemoryScope, *, known_at=None, slot_key=None,
 ) -> tuple[dict[str, Any], ...]:
     """Caller holds a REPEATABLE READ transaction for all current and historical rows."""
     from agent_memory.retrieval.atom_state import current_snapshot_versions
 
-    records = await read_records(connection, scope, visible=True, barriers=True)
+    records = await read_records(connection, scope, visible=slot_key is None, barriers=True,
+                                 slot_key=slot_key)
     if not records:
         return ()
     by_id = current_snapshot_versions(records, known_at)
