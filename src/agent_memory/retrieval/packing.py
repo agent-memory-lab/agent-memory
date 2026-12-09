@@ -36,6 +36,24 @@ def source_ids(value: Claim | MemoryItem) -> tuple[str, ...]:
     return tuple(dict.fromkeys(source for source in sources if isinstance(source, str) and source))
 
 
+_CURRENT = re.compile(r"\b(?:current(?:ly)?|right now|at present)\b|现在|目前|当前|如今", re.I)
+
+
+def _current_revision(query, ranked):
+    """Keep one small, relevant revision in an explicit present-state question."""
+    if query.valid_at or query.known_at or not _CURRENT.search(query.text):
+        return None
+    anchors = set(query_content_anchors(_CURRENT.sub(" ", query.text)))
+    for item in ranked[:query.limit]:
+        version = item.metadata.get("version")
+        if (item.kind == MemoryKind.CLAIM and type(version) is int and version > 1
+                and item.metadata.get("valid_to") is None and item.metadata.get("system_to") is None
+                and token_estimate(item.text) <= query.token_budget // min(4, query.limit)
+                and anchors.intersection(lexical_terms(item.text))):
+            return item.id
+    return None
+
+
 def ordered_bundle_evidence(bundle) -> tuple[MemoryItem, ...]:
     """Restore the packer's cross-kind order without re-ranking its selections.
 
@@ -483,6 +501,7 @@ def pack_native_evidence(
     heuristics, not answer-completeness or truth judgments.
     """
     policy = _packing_policy(version)
+    revision_id = _current_revision(query, ranked) if version == "v2" else None
     if passages is not None and (version != "v5" or passages.query_binding != query_key(query)):
         raise ValueError("passage ranking must bind the same v5 query")
     plan = coverage_plan(query.text, ranked) if policy.coverage_reservations else None
@@ -938,7 +957,7 @@ def pack_native_evidence(
             chosen = [max(
                 (row for row in feasible if policy.relevance_frontier is None
                  or row[2].relevance >= best_relevance - policy.relevance_frontier),
-                key=lambda row: (row[0], row[1]),
+                key=lambda row: (row[2].value.id == revision_id, row[0], row[1]),
             )]
         group = dependency_group([row[2].value for row in chosen]) if len(chosen) > 1 else None
         if group is not None:

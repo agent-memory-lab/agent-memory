@@ -12,6 +12,21 @@ from agent_memory.retrieval.lossless_packing import LosslessBudget
 store = admission_tests.store
 
 
+def test_present_query_keeps_a_short_ranked_revision_under_pressure():
+    from agent_memory.domain import MemoryItem, MemoryKind, MemoryScope
+    from agent_memory.retrieval.packing import pack_native_evidence
+
+    query = MemoryQuery(MemoryScope("revision"), "Where is the router currently?", token_budget=64, limit=2)
+    long = MemoryItem("history", MemoryKind.EVENT, "Router history. " + "x" * 235, 1, at(1),
+                      {"source_event_ids": ["history"]})
+    new = MemoryItem("now", MemoryKind.CLAIM, "Router in cupboard.", 0.9, at(2),
+                     {"version": 2, "source_event_ids": ["moved"]})
+    assert pack_native_evidence(query, (), (long, new)).items[0] == new
+    for other in (replace(query, text="Where was the router?"),
+                  replace(query, valid_at=at(1), known_at=at(1))):
+        assert pack_native_evidence(other, (), (long, new)).items[0] == long
+
+
 @pytest.mark.parametrize("kind", ["enumeration", "absence"])
 def test_mixed_temporal_collection_requires_both_axes_and_keeps_historical_state(store, kind):
     async def run():
