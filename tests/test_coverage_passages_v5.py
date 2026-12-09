@@ -146,6 +146,9 @@ def test_erasure_during_passage_reranking_is_enforced_and_coverage_recomputed(tm
             assert "violet" not in " ".join(v.text for v in result.relevant_memories)
             assert result.retrieval_metadata["packing_coverage_plan"]["covered_groups"]==1
             assert result.retrieval_metadata["packing_coverage_plan"]["status"]=="partial"
+            groups = result.retrieval_metadata["packing_coverage_plan"]["groups"]
+            assert all(bool(g["evidence"]) == g["covered"] for g in groups)
+            assert all(p in result.retrieval_metadata["citation_spans"] for g in groups for p in g["evidence"])
             assert result.retrieval_metadata["delivery_guard"]["removed_count"]>0
         finally:
             await kernel.close()

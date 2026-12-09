@@ -1,6 +1,7 @@
 """Per-operation connections require a persistent SQLite database."""
 
 import asyncio
+import os
 import sqlite3
 from pathlib import Path
 
@@ -35,7 +36,8 @@ def test_connection_local_uris_are_rejected_before_initialization(path, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
-def test_rejected_uri_connection_is_closed(monkeypatch):
+def test_rejected_uri_connection_is_closed(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     connect = sqlite3.connect
     connections = []
 
@@ -46,25 +48,42 @@ def test_rejected_uri_connection_is_closed(monkeypatch):
 
     monkeypatch.setattr(sqlite3, "connect", tracked_connect)
     repository = SQLiteMemoryRepository("file::memory:?cache=shared")
-    with pytest.raises(ValueError, match="persistent file-backed database"):
-        repository._connect()
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-        connections[0].execute("SELECT 1")
+    try:
+        with pytest.raises(ValueError, match="persistent file-backed database"):
+            repository._connect()
+        assert len(connections) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connections[0].execute("SELECT 1")
+    finally:
+        for connection in connections:
+            connection.close()
 
 
-@pytest.mark.parametrize("path_kind", [
-    "relative", "absolute", "path", "memory_filename", "whitespace", "uri",
+posix_filename = pytest.mark.skipif(
+    os.name == "nt", reason="Invalid filename in a standard Windows path"
+)
+
+
+@pytest.mark.parametrize(("path_kind", "filename"), [
+    pytest.param("relative", "memory.db", id="relative"),
+    pytest.param("absolute", "memory.db", id="absolute"),
+    pytest.param("path", "memory.db", id="path"),
+    pytest.param("relative", "./:memory:", marks=posix_filename, id="memory_filename"),
+    pytest.param("relative", " ", marks=posix_filename, id="whitespace"),
+    pytest.param("relative", "memory with spaces.db", id="spaces_in_filename"),
+    pytest.param("uri", "memory.db", id="uri"),
+    pytest.param("uri", "memory %# 中文.db", id="escaped_uri"),
+    pytest.param("uri", "memory ?# 中文.db", marks=posix_filename, id="escaped_question_mark"),
 ])
-def test_persistent_paths_preserve_remember_across_reopen(path_kind, tmp_path, monkeypatch):
+def test_persistent_paths_preserve_remember_across_reopen(
+    path_kind, filename, tmp_path, monkeypatch
+):
     monkeypatch.chdir(tmp_path)
-    database = tmp_path / "memory.db"
+    database = tmp_path / filename
     path = {
-        "relative": "memory.db",
+        "relative": filename,
         "absolute": str(database),
         "path": database,
-        "memory_filename": "./:memory:",
-        "whitespace": " ",
         "uri": database.as_uri() + "?mode=rwc",
     }[path_kind]
 
@@ -78,3 +97,4 @@ def test_persistent_paths_preserve_remember_across_reopen(path_kind, tmp_path, m
             assert second.event_id == first.event_id
 
     asyncio.run(run())
+    assert database.is_file()

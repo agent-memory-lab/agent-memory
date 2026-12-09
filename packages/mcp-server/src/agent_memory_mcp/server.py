@@ -101,7 +101,8 @@ def create_server(
         identity = await identity_resolver.resolve(ctx)
         try:
             if recovery_tools is not None:
-                return await recovery_tools.legacy(tools, name, arguments, identity)
+                async with tools.serving_access(identity):
+                    return await recovery_tools.legacy(tools, name, arguments, identity)
             return await tools.call_tool(name, arguments, identity)
         except MCPToolError as error:
             raise ToolError(error.to_transport()) from None
@@ -427,8 +428,9 @@ def create_server(
             """Append/revise sources or query status/cursors with a host-issued producer session."""
             identity = await identity_resolver.resolve(ctx)
             try:
-                return await durable_capture.call(operation, payload, identity)
-            except RetentionError as error:
+                async with tools.serving_access(identity):
+                    return await durable_capture.call(operation, payload, identity)
+            except (RetentionError, MCPToolError) as error:
                 raise ToolError(MCPToolError(error.code, code=error.code).to_transport()) from None
 
     if capture_sink is not None:
@@ -438,13 +440,13 @@ def create_server(
 
             identity = await identity_resolver.resolve(ctx)
             try:
-                submission = await submit_capture(
-                    event,
-                    sink=capture_sink,
-                    scope=identity.scope,
-                    actor=identity.actor,
-                )
-                return to_jsonable(submission)
+                async with tools.serving_access(identity):
+                    submission = await submit_capture(
+                        event, sink=capture_sink, scope=identity.scope, actor=identity.actor,
+                    )
+                    return to_jsonable(submission)
+            except MCPToolError as error:
+                raise ToolError(error.to_transport()) from None
             except (CaptureError, LifecycleEventError) as error:
                 code = error.code if isinstance(error, CaptureError) else "capture_invalid_event"
                 raise ToolError(
@@ -471,7 +473,8 @@ def create_server(
             """
             identity = await identity_resolver.resolve(ctx)
             try:
-                return await recovery_tools.call(operation, payload or {}, identity)
+                async with tools.serving_access(identity):
+                    return await recovery_tools.call(operation, payload or {}, identity)
             except MCPToolError as error:
                 raise ToolError(error.to_transport()) from None
 

@@ -140,6 +140,27 @@ def test_duplicate_identity_without_distinct_span_is_rejected():
         core_reader_context(selected_bundle(values), source_map(values))
 
 
+def test_structured_reader_preserves_state_value_date_order_and_citation():
+    from agent_memory.domain import Claim, ClaimStatus, Provenance
+
+    state = Claim('city', SCOPE, 'residence', 'Oslo', 'I now live in Oslo.', .9, .5,
+                  ClaimStatus.ACTIVE, Provenance(('event-city',)), NOW, NOW, version=2)
+    record = item('raw', 'The move is complete.', kind=MemoryKind.EVENT)
+    standin = item(state.id, state.text)
+    bundle = selected_bundle([standin, record])
+    bundle.relevant_memories = (record,)
+    bundle.current_state = (state,)
+    sources = source_map([standin, record])
+    packed = core_reader_context(bundle, sources, version='v3')
+    current, raw = loads(packed.context)
+    assert current['derived_state'] == dict(key='residence', value='Oslo', version=2,
+                                            valid_from=NOW.isoformat(), valid_to=None)
+    assert current['source_event_ids'] == ['event-city']
+    assert current['text'] == state.text and raw['text'] == record.text
+    with pytest.raises(ReaderContextError, match='outside_captured_history'):
+        core_reader_context(bundle, source_map([record]), version='v3')
+
+
 @pytest.mark.parametrize('mutation,code', [
     ('tokens', 'core_token_estimate_mismatch'), ('token_bool', 'core_token_estimate_mismatch'),
     ('proof_missing', 'native_citation_proofs_missing_or_extra'), ('proof_extra', 'native_citation_proofs_missing_or_extra'),

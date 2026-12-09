@@ -110,8 +110,9 @@ class SQLiteMemoryUnitOfWork:
     question_page_contract = "project-question-scenario/1"
     derived_qualified_contract = "qualified-current-route/1"
 
-    def __init__(self, repository: SQLiteMemoryRepository) -> None:
+    def __init__(self, repository: SQLiteMemoryRepository, *, sync_lexical: bool = True) -> None:
         self._repository = repository
+        self._sync_lexical = sync_lexical
         self._connection: sqlite3.Connection | None = None
         self._worker: SQLiteTransactionWorker | None = None
         self._state = "inactive"
@@ -169,7 +170,8 @@ class SQLiteMemoryUnitOfWork:
             if commit and not self._worker.cancelled.is_set():
                 from .retrieval import sqlite_lexical_index
 
-                sqlite_lexical_index.synchronize(connection)
+                if self._sync_lexical:
+                    sqlite_lexical_index.synchronize(connection)
                 # Cancellation before COMMIT poisons the whole transaction. Once
                 # COMMIT has started, drain its outcome rather than racing rollback.
                 if self._worker.cancelled.is_set():
@@ -817,6 +819,13 @@ class SQLiteMemoryUnitOfWork:
 
         return sqlite_purge.page(self.connection, scope, after, limit)
 
+    async def purge_journal_revision(self, scope):
+        row = self.connection.execute(
+            "SELECT revision FROM retention_purge_revisions WHERE partition_key=?",
+            (scope.partition_key(),),
+        ).fetchone()
+        return row[0] if row else None
+
     async def source_erased(self, scope, identity):
         from .operations import sqlite_purge
 
@@ -1300,9 +1309,11 @@ class SQLiteMemoryRepository:
         self._write_lock = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._path, timeout=30)
-        # Some SQLite builds interpret file: URIs even without uri=True. Let
-        # SQLite resolve them rather than attempting to duplicate its URI parser.
+        connection = sqlite3.connect(
+            self._path, timeout=30, uri=self._path.startswith("file:")
+        )
+        # Explicit URI parsing must not depend on SQLite's compile-time defaults.
+        # Let SQLite resolve paths rather than duplicating its URI parser.
         # A connection-local database disappears when our per-operation connection closes.
         if self._path.startswith("file:"):
             try:
@@ -1577,6 +1588,9 @@ class SQLiteMemoryRepository:
             self._migrate_claim_sources(connection)
             self._migrate_evolution_records(connection)
             self._ensure_current_claim_index(connection)
+            from .retrieval.sqlite_fact_lookup import initialize_source_references
+
+            initialize_source_references(connection)
             SQLiteClaimHistory(self).initialize(connection)
             for row in connection.execute(
                 "SELECT r.* FROM admission_records r LEFT JOIN derived_atom_headers h "
@@ -1958,7 +1972,8 @@ class SQLiteMemoryRepository:
             params,
         ).fetchall()
         if len(rows) > 1024:
-            raise ValueError("admission record limit exceeded; narrow the requested slot")
+            from .retrieval.fact_lookup import FactGroupOverflow
+            raise FactGroupOverflow("admission record limit exceeded; narrow the requested slot")
         return tuple(
             self._admission_from_row(row) or {
                 "id": row["record_id"], "event_id": row["event_id"],
@@ -1996,10 +2011,12 @@ class SQLiteMemoryRepository:
                 return select_record_snapshots(rows, known_at)
         return await asyncio.to_thread(read)
 
-    def _admission_snapshot(self, connection, scope, *, known_at=None):
+    def _admission_snapshot(self, connection, scope, *, known_at=None, slot_key=None):
         from .retrieval.atom_state import current_snapshot_versions
 
-        records = self._read_admission_records(connection, scope, barriers=True)
+        records = self._read_admission_records(
+            connection, scope, barriers=True, slot_key=slot_key, exact=slot_key is not None,
+        )
         if not records:
             return ()
         by_id = current_snapshot_versions(records, known_at)
@@ -2166,6 +2183,17 @@ class SQLiteMemoryRepository:
         with self._connection() as connection:
             connection.execute("BEGIN")
             return SQLiteClaimHistory(self).read(connection, scope, valid_at, known_at)
+
+    async def save_fact_lookup_trace(self, trace):
+        from .retrieval.trace import persist_trace
+
+        async with SQLiteMemoryUnitOfWork(self, sync_lexical=False) as uow:
+            return await persist_trace(uow, trace)
+
+    async def read_fact_group(self, scope, group, *, valid_at, known_at):
+        from .retrieval.sqlite_fact_lookup import read_fact_group
+
+        return await asyncio.to_thread(read_fact_group, self, scope, group, valid_at, known_at)
 
     async def bounded_legacy_claims(
         self, scope, *, limit, valid_at, known_at,

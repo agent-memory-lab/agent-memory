@@ -265,11 +265,24 @@ class GeneratedTrajectoryClaimExtractor:
         max_claims: int = 8,
         event_types: Sequence[str] | None = None,
         fail_open: bool = True,
+        claim_key_aliases: Mapping[str, str] | None = None,
+        require_source_quote: bool = False,
     ) -> None:
         if type(minimum_confidence) not in (int, float) or not 0.0 <= minimum_confidence <= 1.0:
             raise ValueError("minimum_confidence must be between 0 and 1")
         if type(max_claims) is not int or max_claims < 1:
             raise ValueError("max_claims must be positive")
+        if claim_key_aliases is not None and not isinstance(claim_key_aliases, Mapping):
+            raise ValueError("claim_key_aliases must map aliases directly to canonical claim keys")
+        aliases = dict(claim_key_aliases or {})
+        if (any(type(key) is not str or not key.strip() or key.startswith("atom:")
+                for pair in aliases.items() for key in pair)
+                or any(target in aliases for target in aliases.values())):
+            raise ValueError("claim_key_aliases must map aliases directly to ordinary canonical keys")
+        if type(require_source_quote) is not bool:
+            raise ValueError("require_source_quote must be a boolean")
+        self._claim_key_aliases = aliases
+        self._require_source_quote = require_source_quote
         self._generator = generator
         self._provider = provider
         self._model = model
@@ -316,12 +329,28 @@ class GeneratedTrajectoryClaimExtractor:
         accepted: list[ClaimDraft] = []
         rejected = []
         malformed = False
+        alias_slots = defaultdict(list)
         for index, raw in enumerate(generated[: self._max_claims]):
+            modality = None
+            if self._require_source_quote and isinstance(raw, Mapping):
+                raw = dict(raw)
+                modality = raw.pop("modality", None)
+                if modality not in ("asserted", "planned", "hypothetical", "inferred"):
+                    rejected.append(ExtractionRejection(index, "invalid_modality"))
+                    malformed = True
+                    continue
             draft, reason = _parse_claim(raw, generated=True)
             if reason is not None:
                 rejected.append(ExtractionRejection(index, reason))
                 malformed = True
                 continue
+            if self._require_source_quote:
+                if modality != "asserted":
+                    rejected.append(ExtractionRejection(index, "non_asserted_modality"))
+                    continue
+                if draft.text not in event.content:
+                    rejected.append(ExtractionRejection(index, "source_quote_unavailable"))
+                    continue
             if draft.confidence < self._minimum_confidence:
                 rejected.append(ExtractionRejection(index, "low_confidence"))
                 continue
@@ -330,9 +359,13 @@ class GeneratedTrajectoryClaimExtractor:
             except ValueError:
                 rejected.append(ExtractionRejection(index, "scope_unavailable"))
                 continue
+            canonical_key = self._claim_key_aliases.get(draft.key, draft.key)
+            if canonical_key in self._claim_key_aliases.values():
+                alias_slots[draft.scope_level, canonical_key].append((index, draft.value))
             accepted.append(
                 replace(
                     draft,
+                    key=canonical_key,
                     provenance=Provenance(
                         source_event_ids=(event.id,),
                         extractor=type(self).__name__,
@@ -343,6 +376,17 @@ class GeneratedTrajectoryClaimExtractor:
                     ),
                 )
             )
+        ambiguous = {
+            slot for slot, values in alias_slots.items()
+            if any(type(value) is not type(values[0][1]) or value != values[0][1]
+                   for _, value in values[1:])
+        }
+        if ambiguous:
+            # One source can mention a former and a current value. Do not let
+            # generator order choose the winner for a host-declared single slot.
+            accepted = [draft for draft in accepted if (draft.scope_level, draft.key) not in ambiguous]
+            rejected.extend(ExtractionRejection(index, "ambiguous_claim_key")
+                            for slot in sorted(ambiguous) for index, _ in alias_slots[slot])
         if len(generated) > self._max_claims:
             rejected.append(
                 ExtractionRejection(
@@ -480,21 +524,23 @@ class EmbeddingReranker:
             return baseline
 
         try:
-            documents = tuple(candidate.text for candidate in selected)
+            documents = tuple(dict.fromkeys(candidate.text for candidate in selected))
             retrieval_embed = getattr(self._embedding_provider, "embed_for_retrieval", None)
             vectors = (
                 await retrieval_embed(query.text, documents)
                 if callable(retrieval_embed)
                 else await self._embedding_provider.embed((query.text, *documents))
             )
-            if len(vectors) != len(selected) + 1:
+            if len(vectors) != len(documents) + 1:
                 raise ValueError("embedding provider returned an unexpected vector count")
             query_vector = vectors[0]
             reranked: list[MemoryItem] = []
             total_weight = self._lexical_weight + self._semantic_weight
-            similarities = tuple(
-                self._cosine_similarity(query_vector, vector) for vector in vectors[1:]
-            )
+            by_text = {
+                text: self._cosine_similarity(query_vector, vector)
+                for text, vector in zip(documents, vectors[1:], strict=True)
+            }
+            similarities = tuple(by_text[item.text] for item in selected)
             # Fuse ranks, not uncalibrated cosine values and a linear rank scale.
             # Equal similarities share a rank and do not acquire arbitrary gaps.
             semantic_ranks = {}

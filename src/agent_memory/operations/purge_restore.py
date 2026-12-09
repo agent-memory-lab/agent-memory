@@ -97,7 +97,7 @@ class PurgeRestore:
     remain usable only when no scheduler clock has yet been observed locally.
     For growing journals, export_stream/replay_stream use bounded JSONL pages
     and a signed /3 checkpoint without the legacy aggregate capacity limits.
-    No MCP tool, background task or automatic serving gate is installed here.
+    RestoreReadiness binds a replay receipt to the serving and worker entry points.
     """
 
     def __init__(self, repository, scope, *, authority_id, secret, actor, clock=utc_now):

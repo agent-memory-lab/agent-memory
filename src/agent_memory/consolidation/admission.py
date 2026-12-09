@@ -60,11 +60,11 @@ def authority_from_payload(payload: Mapping[str, Any]) -> SourceAuthority:
 
 def slot_key(scope: MemoryScope, draft: AtomDraft) -> str:
     """Identify an attribute, independent of value and evidence event."""
-    payload = {
-        "scope": asdict(scope.project(draft.scope_level)),
-        "subject_id": draft.subject_id,
-        "predicate": draft.predicate,
-    }
+    return fact_slot_key(scope.project(draft.scope_level), draft.subject_id, draft.predicate)
+
+
+def fact_slot_key(projected_scope: MemoryScope, subject_id: str, predicate: str) -> str:
+    payload = {"scope": asdict(projected_scope), "subject_id": subject_id, "predicate": predicate}
     return "atom:" + sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 

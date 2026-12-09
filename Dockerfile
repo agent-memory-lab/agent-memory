@@ -1,4 +1,15 @@
-FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8 AS builder
+FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8 AS base
+
+# These Alpine security updates apply to both builds and the shipped runtime.
+RUN apk add --no-cache \
+    busybox=1.37.0-r32 \
+    busybox-binsh=1.37.0-r32 \
+    ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 \
+    libssl3=3.5.10-r0 \
+    sqlite-libs=3.54.1-r0
+
+FROM base AS builder
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
@@ -21,7 +32,7 @@ RUN python -m pip install --require-hashes -r /requirements/container-build.lock
     && /opt/venv/bin/python -m pip check \
     && /opt/venv/bin/python -m pip uninstall --yes pip
 
-FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8 AS runtime
+FROM base AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/agent-memory-lab/agent-memory" \
       org.opencontainers.image.licenses="Apache-2.0" \

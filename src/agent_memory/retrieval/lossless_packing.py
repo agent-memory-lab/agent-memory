@@ -4,27 +4,85 @@ The application supplies a deterministic counter for the *complete* reader
 payload (including dates/provenance/prompt overhead). Missing counters fail
 closed. Inputs must already be authorized and carry their final ranking.
 """
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Callable
-from .candidate_identity import candidate_identity
-from .packing import NativePackingResult, source_ids, _indexed_event_span, pack_native_evidence
-from ..domain import Citation, Claim, MemoryItem, MemoryKind
+
+from ..domain import Citation, Claim, MemoryBundle, MemoryItem, MemoryKind
+from .candidate_identity import candidate_identity, citation_proof
+from .evidence import SourceEvidence
+from .packing import NativePackingResult, _indexed_event_span, pack_native_evidence, source_ids
+
+_INDEX_LOCATORS = ("lexical_chunk_id", "retrieved_lexical_chunk_id", "retrieved_source_span")
 
 
 @dataclass(frozen=True)
 class LosslessBudget:
     count: Callable[[tuple[Claim, ...], tuple[MemoryItem, ...]], int]
     tokenizer: str
+    count_bundle: Callable[[MemoryBundle], int] | None = None
 
     def __post_init__(self):
         if not callable(self.count) or not isinstance(self.tokenizer, str) or not self.tokenizer:
             raise ValueError('lossless packing requires an explicit tokenizer and counter')
+        if self.count_bundle is not None and not callable(self.count_bundle):
+            raise ValueError('count_bundle must be a callable reader-input counter')
+
+    def measure_bundle(self, bundle):
+        if self.count_bundle is not None:
+            return self._tokens(self.count_bundle(bundle))
+        from .packing import ordered_bundle_evidence
+        return self.measure(bundle.current_state, ordered_bundle_evidence(bundle))
+
+    def finalize_bundle(self, bundle: MemoryBundle, limit: int) -> MemoryBundle:
+        final = replace(
+            bundle,
+            retrieval_metadata={
+                **bundle.retrieval_metadata,
+                "packing_final_delivery_recounted": True,
+            },
+        )
+        # A host may serialize token_estimate itself. Only deliver a fixed point
+        # of that wire representation, and bound work for a nonconvergent counter.
+        for _ in range(8):
+            tokens = self.measure_bundle(final)
+            if tokens > limit:
+                raise ValueError("final delivery payload exceeds token budget")
+            if tokens == final.token_estimate:
+                return final
+            final = replace(final, token_estimate=tokens)
+            if self.count_bundle is None:
+                return final
+        raise ValueError("final delivery payload token count did not stabilize")
 
     def measure(self, state, items):
-        value = self.count(tuple(state), tuple(items))
+        return self._tokens(self.count(tuple(state), tuple(items)))
+
+    @staticmethod
+    def _tokens(value):
         if type(value) is not int or value < 0:
             raise ValueError('token counter must return a nonnegative integer')
         return value
+
+
+def _complete_legacy_event(item):
+    return item.kind == MemoryKind.EVENT and not any(
+        key in item.metadata for key in ("source_span", "excerpt", *_INDEX_LOCATORS)
+    )
+
+
+def _preserves_legacy_excerpt(old, full):
+    """Bind a v2 legacy excerpt to complete source bytes and absolute offsets."""
+    evidence = SourceEvidence.from_item(old, require_revision=True)
+    if evidence is None or not evidence.matches_source(old.text, full.text):
+        return False
+    size = len(full.text)
+    if (type(full.metadata.get("source_chars", size)) is not int
+            or full.metadata.get("source_chars", size) != size
+            or full.metadata.get("source_revision", evidence.revision) != evidence.revision):
+        return False
+    if any(key in old.metadata for key in _INDEX_LOCATORS) and candidate_identity(old) == old.id:
+        return False
+    return True
 
 
 def _preserves_event(old, selected):
@@ -36,6 +94,12 @@ def _preserves_event(old, selected):
     for new in selected:
         if new.kind != MemoryKind.EVENT or new.id != old.id or old.text not in new.text:
             continue
+        if "source_span" in old.metadata and _complete_legacy_event(new):
+            # Legacy full sources have no index locator. Prove the v2 excerpt
+            # directly without changing the source or trusting metadata alone.
+            if _preserves_legacy_excerpt(old, new):
+                return True
+            continue
         if old.metadata.get('source_revision') and new.metadata.get('source_revision') != old.metadata['source_revision']:
             continue
         if 'source_span' in old.metadata:
@@ -43,12 +107,16 @@ def _preserves_event(old, selected):
             # source occurrence. Native excerpts use retrieved_* locators, so
             # validate with candidate_identity rather than the original-chunk
             # validator, then require aligned interval containment.
-            if candidate_identity(old) == old.id or candidate_identity(new) == new.id:
+            old_evidence = SourceEvidence.from_item(old, require_revision=True)
+            new_evidence = SourceEvidence.from_item(new, require_revision=True)
+            if (old_evidence is None or old_evidence.indexed_identity(old.metadata) is None
+                    or new_evidence is None or new_evidence.indexed_identity(new.metadata) is None):
                 continue
-            lo, hi = old.metadata['source_span'], new.metadata['source_span']
-            if not hi['start'] <= lo['start'] < lo['end'] <= hi['end']:
+            old_span, new_span = old_evidence.span, new_evidence.span
+            if not new_span.contains(old_span):
                 continue
-            if new.text[lo['start']-hi['start']:lo['end']-hi['start']] != old.text:
+            start = old_span.start - new_span.start
+            if new.text[start:start + len(old.text)] != old.text:
                 continue
         return True
     return False
@@ -95,7 +163,7 @@ def pack_lossless_evidence(query, current, ranked, *, budget):
             span = _indexed_event_span(item)
             if span is not None and span['start'] == 0 and span['end'] == item.metadata['source_chars']:
                 result.add(item.id)
-            elif not any(k in item.metadata for k in ('source_span', 'lexical_chunk_id', 'excerpt')):
+            elif _complete_legacy_event(item):
                 result.add(item.id)
         return result
 
@@ -103,13 +171,25 @@ def pack_lossless_evidence(query, current, ranked, *, budget):
         ids = source_ids(item)
         return item.kind == MemoryKind.CLAIM and bool(ids) and set(ids) <= sources
 
-    # Preserve upstream rank among retained records. A full original source
-    # supersedes derived renderings of that same source, never distinct sources.
-    # Current-state claims are not coalesced: validity/status have separate meaning.
+    def logical_identity(value):
+        if isinstance(value, Claim) or value.kind == MemoryKind.CLAIM:
+            return ("claim", value.id)
+        return ("item", candidate_identity(value))
+
+    # Ranked hits allocate budget before unmatched state. Use a Claim's
+    # authoritative state at its ranked position when it fits; otherwise keep
+    # the already-retrieved representation eligible, without rewriting it.
+    current_by_id = {value.id: value for value in current}
+    ordered = (*enumerate(ranked, start=len(current)), *enumerate(current))
     input_positions = {}
-    for input_index, value in enumerate((*current, *ranked)):
+    for input_index, value in ordered:
+        key = logical_identity(value)
+        if not isinstance(value, Claim) and value.kind == MemoryKind.CLAIM and key not in seen:
+            canonical = current_by_id.get(value.id)
+            if (canonical is not None and len(state) < 64
+                    and budget.measure((*state, canonical), items) <= query.token_budget):
+                value = canonical
         is_state = isinstance(value, Claim)
-        key = ('state:' + value.id) if is_state else candidate_identity(value)
         input_positions.setdefault(key, input_index)
         reason = None
         sources = whole_sources(items)
@@ -138,19 +218,17 @@ def pack_lossless_evidence(query, current, ranked, *, budget):
             continue
         seen.add(key)
         if not is_state and len(replacement_items) != len(items):
-            removed = {candidate_identity(v) for v in items if v not in replacement_items}
-            omitted.extend({'input_index': input_positions[k], 'reason': 'covered_by_complete_source'} for k in sorted(removed))
+            removed_items = [v for v in items if v not in replacement_items]
+            removed = {candidate_identity(v) for v in removed_items}
+            omitted.extend({'input_index': input_positions[logical_identity(v)],
+                            'reason': 'covered_by_complete_source'} for v in removed_items)
             proofs = [p for p in proofs if p['candidate_id'] not in removed
                       or any(p is state_proof for state_proof in state_proofs)]
             items = replacement_items
         (state if is_state else items).append(value)
-        # Internal state deduplication is namespaced; public proof identity must
+        # Internal logical deduplication is namespaced; public proof identity must
         # match the native delivery guard's Claim identity contract.
-        proof = {'memory_id': value.id, 'candidate_id': value.id if is_state else key,
-                 'source_event_ids': source_ids(value)}
-        if not is_state:
-            proof.update({k: value.metadata[k] for k in
-                          ('source_span', 'source_revision', 'source_chars') if k in value.metadata})
+        proof = citation_proof(value, source_ids(value))
         proofs.append(proof)
         if is_state:
             state_proofs.append(proof)

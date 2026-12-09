@@ -56,17 +56,24 @@ def _constant(value):
 class BoundedJsonResearchReader:
     input_overhead_bytes = len(PROMPT.encode()) + 128
 
-    def __init__(self, transport):
+    def __init__(self, transport, *, count_prompt_tokens=None):
+        if count_prompt_tokens is not None and not callable(count_prompt_tokens):
+            raise ValueError("reader requires a callable complete-input counter")
         self.transport = transport
+        self.count_prompt_tokens = count_prompt_tokens
 
     async def __call__(self, contract, records, allowance):
         if allowance.max_model_calls != 1:
             raise ValueError("single_reader_call_allowance_required")
         prompt = PROMPT + canonical_json(
-            {"contract": asdict(contract), "evidence": tuple(asdict(r) for r in records)}
+            {"contract": contract.reader_view(), "evidence": tuple(asdict(r) for r in records)}
         )
         if len(prompt.encode()) > allowance.input_tokens:
             raise ValueError("reader_prompt_exceeds_reservation")
+        if self.count_prompt_tokens is not None:
+            tokens = self.count_prompt_tokens(prompt)
+            if type(tokens) is not int or not 0 <= tokens <= contract.query.token_budget:
+                raise ValueError("reader_full_input_budget_exceeded")
         reply = await self.transport(prompt, allowance)
         if type(reply) is not ResearchModelReply:
             raise ValueError("typed_host_model_reply_required")

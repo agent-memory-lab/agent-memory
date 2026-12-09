@@ -20,6 +20,25 @@ CREATE TABLE IF NOT EXISTS retention_purge_restores (
 );
 CREATE INDEX IF NOT EXISTS retention_purge_source_idx
 ON retention_purges(partition_key,source_event_id);
+CREATE TABLE IF NOT EXISTS retention_purge_revisions (
+    partition_key TEXT PRIMARY KEY, revision TEXT NOT NULL
+);
+INSERT OR IGNORE INTO retention_purge_revisions
+    SELECT partition_key, hex(randomblob(16)) FROM retention_purge_heads;
+CREATE TRIGGER IF NOT EXISTS purge_revision_insert AFTER INSERT ON retention_purges BEGIN
+    INSERT INTO retention_purge_revisions VALUES (NEW.partition_key, hex(randomblob(16)))
+    ON CONFLICT(partition_key) DO UPDATE SET revision=excluded.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_revision_update AFTER UPDATE ON retention_purges BEGIN
+    INSERT INTO retention_purge_revisions VALUES (NEW.partition_key, hex(randomblob(16)))
+    ON CONFLICT(partition_key) DO UPDATE SET revision=excluded.revision;
+    UPDATE retention_purge_revisions SET revision=hex(randomblob(16))
+    WHERE partition_key=OLD.partition_key AND OLD.partition_key<>NEW.partition_key;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_revision_delete AFTER DELETE ON retention_purges BEGIN
+    UPDATE retention_purge_revisions SET revision=hex(randomblob(16))
+    WHERE partition_key=OLD.partition_key;
+END;
 """
 
 

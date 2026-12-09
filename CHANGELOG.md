@@ -23,6 +23,29 @@ the first stable release.
 
 ### Fixed
 
+- Forward native retrieval options through the SQLite plugin and local facade.
+  PostgreSQL accepts lossless packing and rejects explicit source expansion before
+  connecting. Native factories reject unknown options and verify passage rerankers.
+  Provider registration checks the full base protocol and advertised capabilities.
+- Share final delivery authorization and synchronous payload recounting between
+  native and custom recall paths. Hosts can require a validated delivery receipt.
+- Centralize typed source coordinates and evidence validation while retaining
+  existing wire metadata. Isolate budget operations behind a narrow transaction
+  view and give Claim writers and proposals their own ports in the same transaction.
+- Share portable ontology SQL operations independently of SQLite adapters.
+  PostgreSQL readers share a namespace lock and writers take it exclusively.
+  SQLite writers start their transaction before reading rows they may modify.
+- Load public exports and legacy module aliases on demand, preserving module
+  identity, canonical reload targets and historical pickle references.
+- Preserve ranked Claim priority in opt-in lossless packing and deduplicate its
+  state and retrieved representations. Keep a feasible retrieved representation
+  when the full state cannot fit. Validate complete legacy sources by their
+  text hash and excerpt offsets instead of requiring index locators, avoiding
+  false fallback and truncation when the complete source fits the reader budget.
+- Serialize SQLite ontology projection and source invalidation from the first
+  read through commit, preventing lost alias/provenance updates and live index
+  records whose source links were concurrently deleted. The PostgreSQL adapter
+  preserves its existing namespace transaction lock for these shared operations.
 - Preserve terminal host admission decisions when composing extraction review
   gates: a hold cannot promote `REJECT` or `L0_ONLY` to pending verification, and
   unsupported evidence can still reject an L0-only candidate. This correction
@@ -58,6 +81,13 @@ the first stable release.
   real graph minimum/latest compatibility tests and an optional SDK `langgraph` extra.
 - Correct the MCP PostgreSQL example to initialize, serve, and close its provider
   on one event loop; generate a valid gateway secret and clarify SDK transport extras.
+- Parse SQLite file URIs explicitly across builds with different URI defaults;
+  retain ephemeral-database rejection and test paths on every CI platform.
+- Share retriever concurrency capacity across requests using the same loaded
+  plugin, including different orchestrators. Queueing and execution share one
+  timeout bounded by the host deadline; cancellation releases capacity.
+- Finish normal plugin shutdown despite host cancellation or individual plugin
+  close failures, preserving the original cancellation and retryable failed handles.
 - Isolate SQLite async Unit of Work transactions on one owner thread, including
   outbox operations, forget, index synchronization and cancellation-safe cleanup.
   Keep legacy synchronous maintenance access as a blocking proxy and add async

@@ -84,9 +84,16 @@ class SQLiteCensusPolicy:
 
 class SQLiteResearchBackend:
     supports_history = False  # Raw-event research cannot reconstruct both axes.
+    guard_reader_input = True
 
     def __init__(
-        self, kernel, repository: SQLiteMemoryRepository, *, census_policies=(), semantic_route=None
+        self,
+        kernel,
+        repository: SQLiteMemoryRepository,
+        *,
+        census_policies=(),
+        semantic_route=None,
+        reader_budget=None,
     ):
         if (
             type(repository) is not SQLiteMemoryRepository
@@ -95,7 +102,7 @@ class SQLiteResearchBackend:
             raise ValueError("kernel_and_sqlite_repository_must_share_authority")
         if (
             type(getattr(kernel, "_reranker", None)) is not ReciprocalRankFusionReranker
-            or getattr(kernel, "_passage_reranker", None) is not None
+            or kernel.retrieval_options.passage_reranker is not None
         ):
             raise ValueError(
                 "research_requires_model_free_native_ranking_use_bounded_semantic_route"
@@ -109,6 +116,7 @@ class SQLiteResearchBackend:
             raise ValueError("invalid_census_policies")
         self.kernel, self.repository = kernel, repository
         self.policies = {p.domain: p for p in census_policies}
+        self.reader_budget = reader_budget
         self.semantic_route = semantic_route
         self.semantic_model_calls = getattr(semantic_route, "model_calls_per_search", 0)
         if self.semantic_model_calls not in (0, 1):
@@ -127,7 +135,14 @@ class SQLiteResearchBackend:
         result.bound_scope = memory.scope
         return result
 
+    def serving_access(self, scope):
+        return self.kernel.serving_access(scope)
+
     async def search(self, contract, requirement, route, allowance):
+        async with self.kernel.serving_access(contract.query.scope):
+            return await self._search(contract, requirement, route, allowance)
+
+    async def _search(self, contract, requirement, route, allowance):
         if hasattr(self, "bound_scope") and contract.query.scope != self.bound_scope:
             raise ValueError("research_scope_outside_memory")
         query = replace(
@@ -141,6 +156,11 @@ class SQLiteResearchBackend:
         if route in ("semantic", "census") and MemoryChannel.SEMANTIC not in query.channels:
             return RetrievalBatch(_bundle(), partial_reason="semantic_channel_disabled")
         if route == "native":
+            if self.reader_budget is not None:
+                bundle = await self.kernel.retrieve_for_contract(
+                    replace(contract, query=query), reader_budget=self.reader_budget,
+                )
+                return RetrievalBatch(bundle)
             return RetrievalBatch(await self.kernel.retrieve(query))
         if route == "semantic":
             if self.semantic_route is None:
@@ -216,7 +236,8 @@ class SQLiteResearchBackend:
             return RetrievalBatch(bundle, (self._receipt(contract, requirement, rows, bundle),))
 
     async def finalize(self, contract, bundles, receipts, allowance):
-        return await asyncio.to_thread(self._finalize, contract, bundles, receipts)
+        async with self.kernel.serving_access(contract.query.scope):
+            return await asyncio.to_thread(self._finalize, contract, bundles, receipts)
 
     def _finalize(self, contract, bundles, receipts):
         with self.repository._connection() as connection:
@@ -431,20 +452,26 @@ async def sqlite_research(
     reader,
     *,
     census_policies=(),
+    reader_budget=None,
     semantic_factory=None,
+    restore_readiness=None,
     planner=None,
     temporal_resolver=None,
     view=None,
     decision_sink=None,
 ):
     """Ready-to-run local host factory; existing packing defaults stay unchanged."""
-    kernel = build_local_kernel(database_path)
+    kernel = build_local_kernel(database_path, restore_readiness=restore_readiness)
     try:
         await kernel.initialize()
         repository = kernel._repository
         semantic_route = semantic_factory(repository) if semantic_factory is not None else None
         backend = SQLiteResearchBackend(
-            kernel, repository, census_policies=census_policies, semantic_route=semantic_route
+            kernel,
+            repository,
+            census_policies=census_policies,
+            reader_budget=reader_budget,
+            semantic_route=semantic_route,
         )
         yield EvidenceResearchLoop(
             backend,

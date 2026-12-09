@@ -87,7 +87,14 @@ async def drain_consolidation_cancellations(repository, scheduler, *, scope=None
 
 
 async def drain_consolidation_outbox(
-    repository, scheduler, *, scope=None, event_id=None, limit=64, lease_seconds=60
+    repository,
+    scheduler,
+    *,
+    scope=None,
+    event_id=None,
+    limit=64,
+    lease_seconds=60,
+    before_dispatch=None,
 ):
     """Deliver a bounded batch; failures retain durable intents for later retry.
 
@@ -124,6 +131,8 @@ async def drain_consolidation_outbox(
             if not await repository.consolidation_delivery_is_current(delivery):
                 totals["skipped"] += 1
                 continue
+            if before_dispatch is not None:
+                await before_dispatch(delivery.event.scope)
             await scheduler.enqueue_event(delivery.event, delivery.result)
             completed = await repository.complete_consolidation_intent(delivery)
         except Exception as error:

@@ -4,7 +4,6 @@ No live PostgreSQL server is used: connection/BEGIN failures are controlled.
 """
 
 import asyncio
-from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -51,17 +50,14 @@ class FakeConnection:
         return FakeTransaction(self.pool)
 
 
-class FakePool:
-    # Exercise the installed pool's real context and its finally: putconn.
-    connection = AsyncConnectionPool.connection
-    _USAGE_MS = AsyncConnectionPool._USAGE_MS
-
+class FakePool(AsyncConnectionPool):
     def __init__(self, mode):
+        # Keep the driver's connection context and bookkeeping, without opening any sockets.
+        super().__init__(open=False)
         self.mode = mode
         self.borrowed = self.returned = 0
         self.connection_exits = []
         self.transaction_exits = []
-        self._stats = Counter()
         self.started = asyncio.Event()
         self.cleanup_started = asyncio.Event()
         self.allow_cleanup = asyncio.Event()

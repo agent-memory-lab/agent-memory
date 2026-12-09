@@ -62,7 +62,7 @@ def test_real_sqlite_missing_fact_is_acquired_on_second_wave(tmp_path):
             result = await loop.answer(contract())
         assert result.status == "answered" and result.answer == "Mei."
         assert len(seen) == 2 and all("Mei" not in text for text in seen[0])
-        assert result.calls == 5  # Initial search, read, refill, read, final guard.
+        assert result.calls == 7  # Two searches, two input guards, two reads and final validation.
         assert result.model_calls == 0 and result.model_call_reservations == 2
         assert result.entailment_verified is False
         assert result.events[-1].stage == "delivery"
@@ -81,7 +81,7 @@ def test_no_new_evidence_stops_without_reader_or_planner_retry(tmp_path):
         async with sqlite_research(tmp_path / "memory.db", reader) as loop:
             result = await loop.answer(contract())
         assert result.reason == "no_new_evidence" and result.answer is None
-        assert result.calls == 3 and calls == ["reader"] and result.evidence == ()
+        assert result.calls == 4 and calls == ["reader"] and result.evidence == ()
 
     asyncio.run(run())
 
@@ -100,7 +100,7 @@ def test_reader_cannot_inject_requirement_route_or_evidence(tmp_path, attack):
             result = await loop.answer(contract())
         assert result.status == "partial" and result.answer is None
         assert result.reason in ("invalid_gap_plan", "invalid_reader_support")
-        assert result.calls == 2
+        assert result.calls == 3
 
     asyncio.run(run())
 
@@ -163,9 +163,9 @@ def test_reader_and_planner_calls_share_budget_and_leave_final_slot(tmp_path):
             return ResearchPlan((EvidenceGap("owner"),))
 
         async with sqlite_research(tmp_path / "memory.db", reader, planner=planner) as loop:
-            result = await loop.answer(contract(limits=ResearchLimits(max_calls=4)))
+            result = await loop.answer(contract(limits=ResearchLimits(max_calls=6)))
         assert result.reason == "call_budget_exhausted"
-        assert result.calls == 3 and seen == ["reader", "planner"]
+        assert result.calls == 5 and seen == ["reader", "planner"]
         assert result.reserved_tokens > 0 and result.model_call_reservations == 2
 
     asyncio.run(run())
@@ -188,7 +188,7 @@ def test_final_round_does_not_call_planner_for_an_unusable_plan(tmp_path):
 
         assert seen == ["reader"]
         assert result.reason == "round_budget_exhausted"
-        assert result.calls == 2 and result.model_call_reservations == 1
+        assert result.calls == 3 and result.model_call_reservations == 1
         assert result.answer is None and result.evidence == ()
         assert result.missing_requirements == ("owner",)
 
@@ -211,7 +211,7 @@ def test_planner_can_acquire_missing_evidence_before_the_final_round(tmp_path):
 
         assert result.status == "answered" and result.answer == "Mei."
         assert len(seen) == 2 and len(plans) == 1
-        assert result.calls == 6 and result.model_calls == 1
+        assert result.calls == 9 and result.model_calls == 1
         assert result.events[-1].stage == "delivery"
 
     asyncio.run(run())
@@ -277,7 +277,7 @@ def test_token_limit_and_timeout_do_not_retry_or_disclose_unvalidated_evidence(t
             assert result.reason == "token_budget_exhausted" and result.calls == 0
             result = await loop.answer(contract(limits=ResearchLimits(max_elapsed_ms=50)))
             assert result.reason == "deadline_exceeded" and result.answer is None
-        assert len(calls) == 1 and result.calls == 2
+        assert len(calls) == 1 and result.calls == 3
 
     asyncio.run(run())
 
@@ -407,6 +407,7 @@ def test_census_receipt_cannot_survive_changed_snapshot_or_request(tmp_path, cha
         assert result.reason in (
             "coverage_changed_before_delivery",
             "evidence_changed_before_delivery",
+            "evidence_changed_before_reader",
         )
 
     asyncio.run(run())

@@ -9,6 +9,12 @@ answers, saved live results or private account history are included.
 
 ## Offline checks (Python 3.13+)
 
+The HTTPS CLI defaults to source-bound extraction. It asks for a verbatim quotation
+and an assertion modality for each candidate. Use `--no-source-bound-claims` to
+reproduce a legacy extraction run. With the default packer, the v3/v4 structured
+reader includes dated current claims and their source IDs in the same eight-record
+budget. Reader v2 retains its original text-only format.
+
 From a development checkout with the core and test dependencies installed, without contacting a model:
 
 ```sh

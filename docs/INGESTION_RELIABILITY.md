@@ -32,6 +32,20 @@ conditions, exceptions and source quotations must use the typed admission path;
 the flat claim parser rejects them instead of silently dropping qualifiers. Trusted
 SDK metadata keeps its documented default score for backwards compatibility.
 
+For personal attributes, a host can configure a generated extractor or
+`UnifiedMemory.local` with `claim_key_aliases={"current_residence": "user_residence"}`.
+Both spellings then update one version chain in the projected scope. Choose an existing
+canonical key when adopting aliases. Historical rows already written under different
+keys retain their original identities. Rebuilding them requires replay of their sources
+into a separate store. Conflicting values for a configured slot within one extraction
+stay in the source and receive an `ambiguous_claim_key` diagnostic.
+
+With `require_source_quote=True`, each generated candidate supplies its supporting
+utterance verbatim in `text` and a `modality` field. Only `asserted` candidates
+whose text occurs in the saved event can update state. The event retains plans,
+hypotheses, inferences and unmatched quotations. The extractor records the rejection
+reason. The strict fact reader still checks its own source-to-value binding.
+
 With `fail_open=False`, both the generated extractor and the public composite
 builder propagate failures. Direct capture returns `capture_extraction_failed`,
 and does not commit a new source or its claims. The same capture identity can be

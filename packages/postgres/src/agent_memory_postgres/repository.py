@@ -778,6 +778,14 @@ class PostgresMemoryUnitOfWork:
 
         return await purge.page(self.connection, scope, after, limit)
 
+    async def purge_journal_revision(self, scope):
+        cursor = await self.connection.execute(
+            "SELECT revision FROM agent_memory_retention_purge_revisions WHERE partition_key=%s",
+            (scope.partition_key(),),
+        )
+        row = await cursor.fetchone()
+        return row["revision"] if row else None
+
     async def source_erased(self, scope, identity):
         from . import purge
 
@@ -1371,6 +1379,17 @@ class PostgresMemoryRepository:
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
                 )
                 return await PostgresClaimHistory(self).read(connection, scope, valid_at, known_at)
+
+    async def save_fact_lookup_trace(self, trace):
+        from agent_memory.retrieval.trace import persist_trace
+
+        async with self.unit_of_work() as uow:
+            return await persist_trace(uow, trace)
+
+    async def read_fact_group(self, scope, group, *, valid_at, known_at):
+        from .fact_lookup import read_fact_group
+
+        return await read_fact_group(self, scope, group, valid_at, known_at)
 
     async def bounded_legacy_claims(
         self, scope, *, limit, valid_at, known_at,

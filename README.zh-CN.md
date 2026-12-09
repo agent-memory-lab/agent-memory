@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="README.md">English</a> ·
+  <a href="#与其他记忆框架相比">框架对比</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#从原始证据到可用知识">架构</a> ·
   <a href="#可运行示例">可运行示例</a> ·
@@ -41,6 +42,22 @@ Agent Memory 为 Agent 保存来源、组织当前事实与历史，并返回带
 | **“忘掉这条来源，恢复备份后也一样。”** | 向隔离的旧数据库副本回放权威删除日志。保留其他来源，阻止已经擦除的内容重新出现。[运行示例 →](examples/purge_restore.py) |
 
 这些示例使用可检查的本地规则和合成输入。它们展示记忆如何变化，以及变化后哪些内容仍可使用。
+
+## 与其他记忆框架相比
+
+**如果应用需要解释“为什么能采用这条事实”，并在更正、删除及恢复备份后保持一致，Agent Memory 值得优先评估。** 可直接验证的优势包括：显式的接纳与冲突状态、条件不明时返回未知、按来源更正和撤回，以及从 Python + SQLite 开始的嵌入式运行方式。
+
+| 框架 | 官方文档中的侧重点 | 何时优先选择 Agent Memory |
+| --- | --- | --- |
+| [Mem0 OSS](https://docs.mem0.ai/open-source/overview) | 为应用提供记忆，可配置模型、嵌入和存储 | 需要明确区分已接纳、待核验与有争议的事实，并检查每次来源更正的依据。 |
+| [Graphiti](https://github.com/getzep/graphiti) | 时序关系图、来源追踪与混合检索 | 希望使用 SQL 存储获得更正和删除恢复规则，基础运行无需图后端。 |
+| [Hindsight](https://hindsight.vectorize.io/developer/retain) | Retain/Recall/Reflect、时间信息与有证据支撑的 Observation | 希望由宿主明确设置条件、来源权限和发布规则，并在无法确定时返回未知。 |
+| [Letta](https://docs.letta.com/concepts/stateful-agents) | 带记忆、工具和会话的持久化 Agent | 已有 Agent 运行框架，需要独立受控、返回证据包的记忆库。 |
+| [LangMem](https://langchain-ai.github.io/langmem/) | 记忆抽取、后台更新、提示优化与原生 LangGraph 集成 | 希望直接采用具有更正、交付检查和恢复规则的 SQLite/PostgreSQL 记忆实现。 |
+
+这是架构与适用场景的比较。Graphiti 已有双时态历史，Hindsight 已有时间和证据关联，LangMem 也提供不绑定存储的基础组件。Agent Memory 的差异在于**把明确的证据规则贯穿记忆的完整生命周期**。准确率、延迟和成本优势需要受控实验；本项目测试通过所证明的是自身行为。
+
+详见[完整对比、可运行证据与评测标准](docs/FRAMEWORK_COMPARISON.zh-CN.md)，其中也说明其他框架的优势和本项目的当前边界。官方资料核对日期：**2026-11-04**；Mem0 OSS、Graphiti 与各自托管产品分别看待。
 
 ## 快速开始
 
@@ -301,6 +318,7 @@ B2 的[独立生命周期证据](docs/design/v7.0.0/validation-b2.json)覆盖固
 
 | 想了解什么 | 阅读入口 |
 | --- | --- |
+| 对比记忆框架 | [框架对比与验证依据](docs/FRAMEWORK_COMPARISON.zh-CN.md) |
 | 设计与模块边界 | [v7 架构](docs/design/AGENT_MEMORY_DESIGN_V7.0.0.md) · [代码架构](docs/ARCHITECTURE.md) |
 | 事实接纳与自动抽取 | [Atom 接纳](docs/ATOM_ADMISSION.md) · [自动抽取](docs/ATOM_EXTRACTION.md) |
 | 历史事实查询 | [双时态记忆](docs/BITEMPORAL_MEMORY.md) |

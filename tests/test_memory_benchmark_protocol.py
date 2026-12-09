@@ -34,6 +34,14 @@ def test_current_fact_containing_both_obsolete_and_new_value_is_rejected():
     assert protocol.grade_answer(spec, {"status": "answered", "answer": "成都"})["passed"]
 
 
+def test_date_spacing_preserves_required_and_forbidden_values():
+    spec = {"required_aliases": [["2026年10月21日"], ["陈雨"]], "forbidden_aliases": ["10月22日"]}
+    answer = "2026 年 10 月 21 日，陈雨"
+    assert protocol.grade_answer(spec, {"status": "answered", "answer": answer})["passed"]
+    for wrong in [answer.replace("陈雨", "陈宇"), answer.replace("21", "20"), answer + "或10 月22 日"]:
+        assert not protocol.grade_answer(spec, {"status": "answered", "answer": wrong})["passed"]
+
+
 @pytest.mark.parametrize(
     "response",
     [

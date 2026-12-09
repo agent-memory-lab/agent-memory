@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from hashlib import sha256
 from time import perf_counter
 
@@ -94,9 +95,16 @@ def bounded_evidence(items, *, limit=8, byte_budget=8192):
     return "".join(parts)
 
 
+_CHINESE_DATE_SPACE = re.compile(r"(?<=[0-9])[^\S\r\n]+(?=[年月日])|(?<=[年月])[^\S\r\n]+(?=[0-9])")
+
+
+def _comparison_text(text):
+    return _CHINESE_DATE_SPACE.sub("", text.casefold())
+
+
 def alias_hit(text, groups):
-    normalized = text.casefold()
-    return all(any(alias.casefold() in normalized for alias in group) for group in groups)
+    normalized = _comparison_text(text)
+    return all(any(_comparison_text(alias) in normalized for alias in group) for group in groups)
 
 
 def grade_answer(spec, response):
@@ -122,7 +130,8 @@ def grade_answer(spec, response):
         return {"passed": passed, "reason": "abstention" if passed else "unsupported_answer"}
     if status != "answered" or not alias_hit(text, spec["required_aliases"]):
         return {"passed": False, "reason": "missing_required_answer"}
-    if any(alias.casefold() in text.casefold() for alias in spec.get("forbidden_aliases", ())):
+    normalized = _comparison_text(text)
+    if any(_comparison_text(alias) in normalized for alias in spec.get("forbidden_aliases", ())):
         return {"passed": False, "reason": "obsolete_value_in_current_only_answer"}
     return {"passed": True, "reason": "required_aliases_present"}
 

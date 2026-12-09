@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -487,7 +488,36 @@ class MCPMemoryTools:
             for index, item in enumerate(value):
                 cls._validate_json_value(item, rule["items"], f"{field}[{index}]")
 
+    @asynccontextmanager
+    async def serving_access(self, context, *, native_read=False):
+        from .operations.retention import RetentionError
+
+        gate = getattr(self._provider, "serving_access", None)
+        if native_read:
+            gate = getattr(self._provider, "forwarding_read", gate)
+        if gate is None:
+            yield
+            return
+        try:
+            async with gate(context.scope):
+                yield
+        except RetentionError as error:
+            raise MCPToolError(error.code, code=error.code) from None
+
     async def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        context: MCPRequestContext,
+    ) -> dict[str, Any]:
+        native_read = name in {
+            "memory_retrieve", "memory_get_state", "memory_block_read",
+            "memory_block_search", "memory_feedback_status",
+        }
+        async with self.serving_access(context, native_read=native_read):
+            return await self._validate_and_dispatch(name, arguments, context)
+
+    async def _validate_and_dispatch(
         self,
         name: str,
         arguments: Mapping[str, Any],
