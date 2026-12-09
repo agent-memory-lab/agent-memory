@@ -74,7 +74,9 @@ builds a candidate once, verifies its fixed digest on both architectures, and on
 then promotes that same digest to release tags. Candidate tags are not releases.
 It uses the repository's `GITHUB_TOKEN` with `packages: write` only in this job.
 
-The base image is pinned by digest. Build and runtime dependencies are separately
+The base image is pinned by digest. Both stages install the same Alpine security
+updates pinned in the Dockerfile. When refreshing those pins, check package availability
+on both x86_64 and aarch64. Python build and runtime dependencies are separately
 locked with hashes in `requirements/container-build.lock` and `container.lock`.
 Update these deliberately using the `uv pip compile` commands recorded in their
 headers, and review the resulting versions. Trivy scans OS and Python packages;
