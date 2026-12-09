@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent
 ARMS = ('no-memory', 'bm25-raw-chunk', 'recent-raw-chunk', 'agent-memory')
 CONTEXT_BYTES = LEGACY_CONTEXT_BYTES  # Legacy raw-baseline cap only.
 
-def verify(reader_version='v2', packing_version='v2'):
+def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=False):
     if sys.version_info < (3,13):
         raise RuntimeError('Requires installed Python 3.13+; nothing is installed automatically')
     if any(not (ROOT/"smoke"/name).is_file() for name in ("corpus.json", "query.json", "gold.evaluator-only.json")):
@@ -46,15 +46,15 @@ def verify(reader_version='v2', packing_version='v2'):
     return record,query,{'sessions':len(record['sessions']),'turns':sum(len(s['turns']) for s in record['sessions']),
                         'extraction_calls':parts,'answer_calls':answer_calls,'max_calls_needed':parts+answer_calls,'core_identity':identity,'input_artifacts':inputs,
                         'dataset_revision':manifest['dataset_revision'],'reader_contract':reader_contract(reader_version),
-                        'packing_contract':packing}
+                        'packing_contract':packing,'source_bound_claims':source_bound_claims}
 
 def pack(memories):
     """Compatibility alias for the legacy raw baseline; native delivery uses v2."""
     return legacy_pack(memories)
 
-async def experiment(client, output, *, reader_version='v2', packing_version='v2'):
+async def experiment(client, output, *, reader_version='v2', packing_version='v2', source_bound_claims=False):
     from experiments.public_longmemeval.transport import atomic_write_json
-    record,query,plan=verify(reader_version, packing_version)
+    record,query,plan=verify(reader_version, packing_version, source_bound_claims=source_bound_claims)
     output.mkdir(parents=True,exist_ok=False)
     from agent_memory import MemoryScope
     from agent_memory.capture.policy import CaptureSanitizer
@@ -62,10 +62,11 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
     from agent_memory.evaluation.comparison import AgentMemoryComparisonAdapter, RawInteraction
     from agent_memory.providers import GeneratedTrajectoryClaimExtractor
     from agent_memory.unified_memory import SQLiteDeletionJournal, UnifiedMemory
-    database=output/'agent-memory.sqlite3'; generator=ClaimGenerator(client)
+    database=output/'agent-memory.sqlite3'; generator=ClaimGenerator(client, source_bound=source_bound_claims)
     memory=UnifiedMemory(build_local_kernel(database,packing_version=packing_version,extractor=GeneratedTrajectoryClaimExtractor(generator,
         provider='openai-compatible-user-selected',model=client.model,
-        event_types=('user.message','agent.model.completed','agent.tool.completed'),fail_open=False)),
+        event_types=('user.message','agent.model.completed','agent.tool.completed'),fail_open=False,
+        require_source_quote=source_bound_claims)),
         MemoryScope('public-longmemeval-real',user_id=record['case_id'],session_id='one-question'),
         journal=SQLiteDeletionJournal(str(database)+'.deletions.db'),sanitizer=CaptureSanitizer(redact_builtin=False))
     result={'status':'running','evidence_class':'real_public_dataset_user_run','official_score_equivalent':False,
@@ -174,7 +175,9 @@ def main():
                    help='v3 default; opt-in v4 adds an accounted support audit; v2 preserves legacy answering')
     p.add_argument('--packing-version', choices=('v2','v3','v4','v5'), default='v2',
                    help='v2 is stable; experimental v3/v4/v5 are independent of the reader version')
-    args=p.parse_args();_,_,plan=verify(args.reader_version, args.packing_version)
+    p.add_argument('--source-bound-claims', action=argparse.BooleanOptionalAction, default=True,
+                   help='require verbatim evidence and asserted modality before publishing extracted state')
+    args=p.parse_args();_,_,plan=verify(args.reader_version, args.packing_version, source_bound_claims=args.source_bound_claims)
     print(json.dumps(plan,ensure_ascii=False,indent=2))
     if args.command=='preflight': return
     from experiments.public_longmemeval.transport import Config, Client, prompt_api_key
@@ -191,7 +194,7 @@ def main():
     with Client(config,key,ROOT/'state') as client:
         client.accept_budget()
         asyncio.run(experiment(client,ROOT/'runs'/('run-'+datetime.now().strftime('%Y%m%d-%H%M%S')),
-            reader_version=args.reader_version, packing_version=args.packing_version))
+            reader_version=args.reader_version, packing_version=args.packing_version, source_bound_claims=args.source_bound_claims))
     print('Saved answers and receipts. Run evaluate.py on the saved run directory for independent manual review.')
 if __name__=='__main__':
     try: main()
