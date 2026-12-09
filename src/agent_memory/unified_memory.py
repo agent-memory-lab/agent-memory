@@ -22,8 +22,11 @@ class PendingMemoryDeletion(RuntimeError):
 
 
 class _ExactExtractor:
-    def __init__(self, generator):
-        self.extractor = GeneratedTrajectoryClaimExtractor(generator, fail_open=False)
+    def __init__(self, generator, *, claim_key_aliases=None, require_source_quote=False):
+        self.extractor = GeneratedTrajectoryClaimExtractor(
+            generator, fail_open=False, claim_key_aliases=claim_key_aliases,
+            require_source_quote=require_source_quote,
+        )
 
     async def extract(self, event):
         return (await self.extract_with_report(event)).drafts
@@ -147,10 +150,16 @@ class UnifiedMemory(RecoveryOperations):
     def local(cls, path, scope, *, generator=None, targets=None, journal_path=None,
               recovery_path=None, retrieval_probe=None, compressor=None,
               compression_validator=None, token_counter=None, recovery_store=None,
-              strategy_registry=None, recoverable_compression=False):
+              strategy_registry=None, recoverable_compression=False,
+              claim_key_aliases=None, require_source_quote=False):
         if type(recoverable_compression) is not bool:
             raise ValueError("recoverable_compression must be boolean")
-        kernel = build_local_kernel(path, extractor=_ExactExtractor(generator) if generator else None)
+        if generator is None and (claim_key_aliases is not None or require_source_quote):
+            raise ValueError("claim extraction settings require a generator")
+        extractor = (_ExactExtractor(generator, claim_key_aliases=claim_key_aliases,
+                                     require_source_quote=require_source_quote)
+                     if generator is not None else None)
+        kernel = build_local_kernel(path, extractor=extractor)
         recovery = source_recovery = None
         if recovery_path is not None and recovery_store is not None:
             raise ValueError("choose recovery_path or recovery_store, not both")
