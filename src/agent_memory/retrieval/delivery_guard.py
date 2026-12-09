@@ -97,6 +97,17 @@ def selected_artifact_ids(bundle):
             and value.kind in kinds} | diagnostic_ids(bundle, kinds)
 
 
+def refresh_packing_evidence(metadata, current, items):
+    if "packing_coverage_plan" in metadata:
+        from .coverage_plan import refresh_coverage_metadata
+        metadata["packing_coverage_plan"] = refresh_coverage_metadata(
+            metadata["packing_coverage_plan"], (*current, *items),
+        )
+    if "packing_matched_windows" in metadata:
+        from .packing import retained_matched_windows
+        metadata["packing_matched_windows"] = retained_matched_windows(items)
+
+
 def filter_delivery(bundle, *, query, valid_at, known_at, claims, atoms, atom_info,
                     protected_sources, events, artifacts, claim_source_ids_live,
                     external_evidence_keys=(), pipeline=False):
@@ -192,9 +203,7 @@ def filter_delivery(bundle, *, query, valid_at, known_at, claims, atoms, atom_in
         metadata["packing_dependency_groups"] = groups
         metadata["packing_dependency_delivery_dropped"] = len(before_dependencies)-len(retained)
     values = (*current, *relevant, *episodes, *procedures)
-    if "packing_coverage_plan" in metadata:
-        from .coverage_plan import refresh_coverage_metadata
-        metadata["packing_coverage_plan"] = refresh_coverage_metadata(metadata["packing_coverage_plan"], values)
+    refresh_packing_evidence(metadata, current, (*relevant, *episodes, *procedures))
     ids = {value.id for value in values}
     candidate_ids = {value.id if isinstance(value, Claim) else candidate_identity(value)
                      for value in values}

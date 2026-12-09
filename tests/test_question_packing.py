@@ -12,6 +12,46 @@ from agent_memory.retrieval.lossless_packing import LosslessBudget
 store = admission_tests.store
 
 
+def test_fact_packing_uses_space_between_failed_and_successful_allowances():
+    from agent_memory.domain import MemoryItem, MemoryKind, MemoryScope
+    from agent_memory.retrieval.question_packing import QuestionPacking, pack_for_question
+
+    query = MemoryQuery(MemoryScope("packing"), "record", token_budget=128, limit=8)
+    items = tuple(
+        MemoryItem(str(i), MemoryKind.CLAIM, f"record {i} " + "x" * 55, 1, at(1),
+                   {"source_event_ids": [str(i)]})
+        for i in range(8)
+    )
+    budget = LosslessBudget(lambda state, rows: 20 + 20 * len(rows), "framed-records")
+    result = pack_for_question(query, (), items, QuestionPacking("fact", "v2"), budget)
+    assert len(result.items) == 5
+    assert result.tokens == budget.measure((), result.items) == 120
+
+
+def test_scored_substrings_survive_packing_under_one_reader_budget():
+    from test_indexed_event_packing import SCOPE, assert_source_lineage, indexed_item
+    from agent_memory.retrieval.question_packing import QuestionPacking, pack_for_question
+
+    parents, originals, sentences = [], [], ("Kiln opened on Monday.", "Lease signed on Friday.")
+    for index, sentence in enumerate(sentences):
+        lead = "Archived paperwork. " * 50
+        text = lead + sentence + " Other notes." * 50
+        item = indexed_item(text, 0, len(text), identity=f"record-{index}")
+        parents.append(replace(item, metadata={**item.metadata, "context_reason": "matched",
+            "lexical_ranker": "scoped-bm25/1", "matched_source_span": {
+                "start": len(lead), "end": len(lead) + len(sentence), "unit": "characters"}}))
+        originals.append(text)
+    q = MemoryQuery(SCOPE, "kiln lease", token_budget=128, limit=2)
+    budget = LosslessBudget(lambda state, items: 24 + sum(len(v.text) + 6 for v in items), "characters")
+    packed = pack_for_question(q, (), parents, QuestionPacking("fact", "v2"), budget)
+    assert packed.tokens <= 128 and packed.metadata["packing_matched_windows"] == 2
+    assert len(packed.items) == 2
+    for item in packed.items:
+        i = int(item.id[-1])
+        assert sentences[i] in item.text
+        assert_source_lineage(item, parents[i], originals[i])
+
+
 def test_present_query_keeps_a_short_ranked_revision_under_pressure():
     from agent_memory.domain import MemoryItem, MemoryKind, MemoryScope
     from agent_memory.retrieval.packing import pack_native_evidence

@@ -634,10 +634,14 @@ class MemoryKernel:
         episodes = await self._guard_atom_candidates(scope, bundle.episodes)
         procedures = await self._guard_atom_candidates(scope, bundle.procedures)
         ids = {c.id for c in [*current, *memories, *episodes, *procedures]}
+        from .retrieval.delivery_guard import refresh_packing_evidence
+
+        metadata = dict(bundle.retrieval_metadata)
+        refresh_packing_evidence(metadata, current, (*memories, *episodes, *procedures))
         return replace(bundle, current_state=current, relevant_memories=memories,
                        episodes=episodes, procedures=procedures,
                        citations=tuple(c for c in bundle.citations if c.memory_id in ids),
-                       retrieval_metadata={**bundle.retrieval_metadata, **info,
+                       retrieval_metadata={**metadata, **info,
                                            "atom_support": {key: value for key, value in
                                                             info["atom_support"].items()
                                                             if key in ids}},
@@ -849,9 +853,16 @@ class MemoryKernel:
             from .retrieval.question_packing import pack_for_question
             packed = pack_for_question(query, current, packing_input, plan, reader_budget)
         elif options.lossless_packing_budget is None:
-            packed = pack_native_evidence(
-                query, current, packing_input, version=options.packing_version, **passage_options,
-            )
+            from .retrieval.packing import protect_first_match
+
+            version = options.packing_version
+            def select_raw(*, preserve_matches=False):
+                return pack_native_evidence(query, current, packing_input, version=version,
+                    preserve_matches=preserve_matches, **passage_options)
+
+            packed = select_raw()
+            if version == "v2" and not current and not historical:
+                packed = protect_first_match(packing_input, packed, lambda: select_raw(preserve_matches=True))
         else:
             from .retrieval.lossless_packing import pack_preserving_evidence
             packed = pack_preserving_evidence(

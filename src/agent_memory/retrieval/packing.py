@@ -250,6 +250,80 @@ def _unbroken_excerpt(text: str, query: str, width: int) -> tuple[str, int, int]
     return text[start:end], start, end
 
 
+def _narrow_event(item, original_span, start, end, boundary, chunk_hash):
+    metadata = dict(item.metadata)
+    chunk_id = metadata.pop("lexical_chunk_id")
+    metadata.update(
+        excerpt=True, passage_boundary=boundary, retrieved_lexical_chunk_id=chunk_id,
+        retrieved_source_span=original_span, retrieved_chunk_text_sha256=chunk_hash,
+        source_span=SourceSpan(original_span["start"] + start, original_span["start"] + end).to_metadata(),
+    )
+    return replace(item, text=item.text[start:end], metadata=metadata)
+
+
+def _matched_passage(item):
+    """Return the exact independently scored child of a visible parent window."""
+    if (item.metadata.get("context_reason") not in ("matched", "additional_match")
+            or item.metadata.get("lexical_ranker") != "scoped-bm25/1"
+            or "semantic_score" in item.metadata):
+        return None
+    parent = _indexed_event_span(item)
+    if parent is None:
+        return None
+    try:
+        hit = SourceSpan.parse(item.metadata.get("matched_source_span"))
+    except ValueError:
+        return None
+    if not SourceSpan.parse(parent).contains(hit):
+        return None
+    if hit.to_metadata() == parent:
+        return item
+    return _narrow_event(item, parent, hit.start - parent["start"], hit.end - parent["start"],
+                         "indexed_match", sha256(item.text.encode()).hexdigest())
+
+
+def retained_matched_windows(items):
+    retained = set()
+    for item in items:
+        if item.kind != MemoryKind.EVENT or item.metadata.get("context_reason") not in ("matched", "additional_match"):
+            continue
+        try:
+            hit = SourceSpan.parse(item.metadata.get("matched_source_span"))
+            delivered = SourceSpan.parse(item.metadata.get("source_span"))
+        except ValueError:
+            continue
+        revision = item.metadata.get("source_revision")
+        if isinstance(revision, str) and delivered.contains(hit):
+            retained.add((item.id, revision, hit.start, hit.end))
+    return len(retained)
+
+
+def protect_first_match(candidates, packed, repack):
+    """Keep an ordinary raw selection unless an alternative restores its leading indexed hit."""
+    if packed.state or not candidates or any(item.kind != MemoryKind.EVENT for item in candidates):
+        return packed
+    hit = next((value for item in candidates if (value := _matched_passage(item)) is not None), None)
+    if hit is None:
+        return packed
+    target = SourceEvidence.from_item(hit, require_revision=True)
+
+    def contains_hit(items):
+        cursor = target.span.start
+        sources = (SourceEvidence.from_item(item, require_revision=True) for item in items
+                   if item.id == target.source_id and item.metadata.get("source_revision") == target.revision)
+        spans = sorted((s.span.start, s.span.end) for s in sources if s is not None)
+        for start, end in spans:
+            if start > cursor:
+                break
+            cursor = max(cursor, end)
+        return cursor >= target.span.end
+
+    if contains_hit(packed.items):
+        return packed
+    alternative = repack()
+    return alternative if contains_hit(alternative.items) else packed
+
+
 def _indexed_event_variants(item: MemoryItem, query: str) -> tuple[MemoryItem, ...]:
     """At most thirteen exact, boundary-aware variants of a <=4096-char window.
 
@@ -304,24 +378,9 @@ def _indexed_event_variants(item: MemoryItem, query: str) -> tuple[MemoryItem, .
             # source remains valid as the original representation above.
             continue
         seen.add((start, end))
-        metadata = dict(item.metadata)
-        chunk_id = metadata.pop("lexical_chunk_id")
-        metadata.update(
-            {
-                "excerpt": True,
-                "passage_boundary": (
-                    "dialogue_turn_prefix" if turn_starts else
-                    "sentence_or_line" if structural else "unbroken_min64"
-                ),
-                "retrieved_lexical_chunk_id": chunk_id,
-                "retrieved_source_span": original_span,
-                "retrieved_chunk_text_sha256": chunk_text_hash,
-                "source_span": SourceSpan(
-                    original_span["start"] + start, original_span["start"] + end,
-                ).to_metadata(),
-            }
-        )
-        result.append(replace(item, text=text, metadata=metadata))
+        boundary = ("dialogue_turn_prefix" if turn_starts else
+                    "sentence_or_line" if structural else "unbroken_min64")
+        result.append(_narrow_event(item, original_span, start, end, boundary, chunk_text_hash))
     return tuple(result)
 
 
@@ -478,6 +537,8 @@ def pack_native_evidence(
     *,
     version: str = "v2",
     passages=None,
+    preserve_matches: bool = False,
+    grow_matched_context: bool = True,
 ) -> NativePackingResult:
     """Select native evidence using a frozen, explicitly selected policy.
 
@@ -626,6 +687,10 @@ def pack_native_evidence(
     ordered_items = ranked
     prepared_items = []
     item_variants: dict[str, tuple[_PreparedEvidence, ...]] = {}
+    # Claim/state and model-ranked passages retain their own selection contracts.
+    raw_matches = (preserve_matches and version == "v2" and not current and bool(ranked)
+                   and all(item.kind == MemoryKind.EVENT for item in ranked))
+    matched_entries = {}
     infeasible = 0
 
     def feasible_variant(
@@ -637,6 +702,14 @@ def pack_native_evidence(
             if entry.support_retention > 0
             and (not exclude_covered or not _event_fully_covered(entry, selected_entries))
         )
+        hit = matched_entries.get(identity)
+        if hit is not None:
+            if hit.cost <= available and (not exclude_covered or not _event_fully_covered(hit, selected_entries)):
+                return hit
+            start, end = _event_interval(hit)
+            variants = tuple(entry for entry in variants if (
+                (interval := _event_interval(entry)) is not None and start <= interval[0] < interval[1] <= end
+            ))
         if score_variants:
             return max(
                 (entry for entry in variants if entry.cost <= available),
@@ -684,6 +757,9 @@ def pack_native_evidence(
                 parent if variant is item else prepare(variant, parent)
                 for variant in variants
             )
+            if raw_matches and (matched := _matched_passage(item)) is not None:
+                hit = parent if matched is item else prepare(matched, parent)
+                matched_entries[key] = hit
         else:
             item_variants[key] = ()
         primary = feasible_variant(key, query.token_budget)
@@ -1058,7 +1134,7 @@ def pack_native_evidence(
                     groups.setdefault(previous.value.id, []).append((position, grown, delta))
         return groups
 
-    while policy.expand_selected_context and used_tokens < query.token_budget:
+    while (policy.expand_selected_context or (matched_entries and grow_matched_context)) and used_tokens < query.token_budget:
         groups = expansion_options()
         if not groups:
             break
@@ -1129,6 +1205,7 @@ def pack_native_evidence(
         {
             "strategy": policy.strategy,
             "packing_contract": packing_contract(version),
+            **({"packing_matched_windows": retained_matched_windows(selected)} if matched_entries else {}),
             "coverage": "partial",
             "world_negative": False,
             "packing_query_terms_covered": len(covered_terms),
