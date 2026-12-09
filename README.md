@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="#how-agent-memory-compares">Framework comparison</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#from-source-evidence-to-usable-knowledge">Architecture</a> ·
   <a href="#examples">Examples</a> ·
@@ -41,6 +42,22 @@ Agent Memory gives your agent **current facts, evidence, and a history of what c
 | **“Forget this source—even after restoring a backup.”** | Replay an authoritative deletion log over an isolated old database copy. Keep unrelated sources while preventing erased content from returning. [Run it →](examples/purge_restore.py) |
 
 These examples use explicit host policies and deterministic adapters. They demonstrate inspectable behavior without a model API key. Source identity, time, and permission remain attached as memory is corrected, combined, retrieved, or erased.
+
+## How Agent Memory compares
+
+**Choose Agent Memory when your application must explain why a fact is usable, correct its supporting evidence, and preserve deletion decisions through recovery.** Its practical strengths are explicit admission and conflict states, conditions that can return unknown, source-level correction, and an embedded Python + SQLite starting point.
+
+| Framework | Documented emphasis | When to choose Agent Memory |
+| --- | --- | --- |
+| [Mem0 OSS](https://docs.mem0.ai/open-source/overview) | Application memory with configurable models, embeddings and storage | You need explicit accepted/pending/contested decisions and inspectable source-level corrections. |
+| [Graphiti](https://github.com/getzep/graphiti) | Temporal relationship graphs, source provenance and hybrid retrieval | You need SQL-backed memory with correction and deletion-recovery contracts, without requiring a graph backend. |
+| [Hindsight](https://hindsight.vectorize.io/developer/retain) | Retain/recall/reflect, temporal facts and evidence-linked observations | You need host-defined conditions, authority and publication rules, including an explicit unknown outcome. |
+| [Letta](https://docs.letta.com/concepts/stateful-agents) | Persistent agents with memory, tools and conversations | Your existing agent runtime needs a separately controlled memory library that returns evidence bundles. |
+| [LangMem](https://langchain-ai.github.io/langmem/) | Memory extraction, background updates and prompt optimization, with native LangGraph integration | You want a supplied SQLite/PostgreSQL memory implementation with governed correction, delivery and restore behavior. |
+
+These are architectural choices. Graphiti already supports bitemporal history, Hindsight tracks time and supporting facts, and LangMem also offers storage-independent primitives. Agent Memory's distinction is the **combination of explicit evidence rules across the memory lifecycle**. Accuracy, latency and cost advantages require a controlled comparison; passing this project's tests establishes its own behavior.
+
+See the [detailed comparison, executable evidence and evaluation criteria](docs/FRAMEWORK_COMPARISON.md), including each framework's strengths and Agent Memory's current limits. Official sources checked **2026-11-04**; Mem0 OSS and Graphiti are evaluated separately from their hosted products.
 
 ## Quickstart
 
@@ -295,6 +312,7 @@ Explicit model explanations are available through the host-bound [B5 runtime](do
 
 | You want to… | Start here |
 | --- | --- |
+| Compare memory frameworks | [Framework comparison and evidence](docs/FRAMEWORK_COMPARISON.md) |
 | Understand the design | [v7 architecture](docs/design/AGENT_MEMORY_DESIGN_V7.0.0.md) · [Module boundaries](docs/ARCHITECTURE.md) |
 | Admit or extract facts | [Atom admission](docs/ATOM_ADMISSION.md) · [Automatic extraction](docs/ATOM_EXTRACTION.md) |
 | Read facts across time | [Bitemporal memory](docs/BITEMPORAL_MEMORY.md) |
