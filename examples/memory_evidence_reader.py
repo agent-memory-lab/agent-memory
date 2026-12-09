@@ -605,6 +605,8 @@ def labeled_evidence_v3(records, *, framing_byte_budget=MAX_FRAMING_BYTES_V3):
                  "source_revision": record.get("source_revision", "unknown"),
                  "source_chars": record.get("source_chars", "unknown"),
                  "partial": record.get("partial", False)}
+        if "state" in record:
+            block["derived_state"] = record["state"]
         blocks.append(block)
     if body_bytes > MAX_EVIDENCE_BYTES:
         raise ValueError("evidence text byte budget exceeded; no clipping performed")

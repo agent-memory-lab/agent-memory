@@ -112,9 +112,10 @@ def core_reader_context(
         raise ReaderContextError('invalid_core_token_budget')
     if type(item_limit) is not int or not 1 <= item_limit <= 100:
         raise ReaderContextError('invalid_core_item_limit')
-    if bundle.current_state:
+    if bundle.current_state and version == 'v2':
         raise ReaderContextError('current_state_not_supported_request_include_current_state_false')
-    items = ordered_bundle_evidence(bundle)
+    items = ordered_bundle_evidence(bundle, include_state=version != 'v2')
+    current = {claim.id: claim for claim in bundle.current_state}
     if len(items) > item_limit:
         raise ReaderContextError('core_item_limit_exceeded')
     if any(not isinstance(item.text, str) or not item.text for item in items):
@@ -160,6 +161,11 @@ def core_reader_context(
             'source_event_ids': list(sources),
             'source_ids': sorted({source_event_map[sid] for sid in sources}),
         }
+        if item.id in current:
+            claim = current[item.id]
+            candidate['state'] = {'key': claim.key, 'value': claim.value, 'version': claim.version,
+                                  'valid_from': claim.valid_from.isoformat(),
+                                  'valid_to': claim.valid_to.isoformat() if claim.valid_to else None}
         candidate.update({name: dict(proof[name]) if name == 'source_span' else proof[name]
                           for name in ('source_span', 'source_revision', 'source_chars') if name in proof})
         candidates.append(candidate)

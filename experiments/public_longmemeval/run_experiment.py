@@ -145,8 +145,22 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
             result['persisted_claims']=conn.execute('SELECT COUNT(*) FROM claims').fetchone()[0]
         if not result['persisted_claims']: raise RuntimeError('No facts persisted; write path is not validated')
         started=time.monotonic()
+        # Structured readers can carry dated state and source records together.
+        # The explicit experimental packing versions retain their configured policy.
+        structured_state = reader_version in ('v3', 'v4') and packing_version == 'v2'
+        budget = None
+        if structured_state:
+            from agent_memory.retrieval.lossless_packing import LosslessBudget
+            from agent_memory.retrieval.packing import token_estimate
+
+            def evidence_cost(state, items):
+                if len(state) + len(items) > CORE_ITEM_LIMIT:
+                    return CORE_TOKEN_BUDGET + 1
+                return sum(token_estimate(item.text) for item in (*state, *items))
+
+            budget = LosslessBudget(evidence_cost, 'public-reader-content-and-item-limit')
         bundle=await memory.recall(query['question'],limit=CORE_ITEM_LIMIT,
-          token_budget=CORE_TOKEN_BUDGET,include_current_state=False)
+          token_budget=CORE_TOKEN_BUDGET,include_current_state=structured_state,reader_budget=budget)
         reader_input=core_reader_context(bundle,result['provider_event_source_map'],
           token_budget=CORE_TOKEN_BUDGET,item_limit=CORE_ITEM_LIMIT,version=reader_version,
           source_metadata=result['provider_event_metadata'])

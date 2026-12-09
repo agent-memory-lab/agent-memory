@@ -43,7 +43,7 @@ def _current_revision(query, ranked):
     return None
 
 
-def ordered_bundle_evidence(bundle) -> tuple[MemoryItem, ...]:
+def ordered_bundle_evidence(bundle, *, include_state=False) -> tuple[MemoryItem, ...]:
     """Restore the packer's cross-kind order without re-ranking its selections.
 
     Bundle fields group evidence by kind; citation spans retain the selection
@@ -52,6 +52,12 @@ def ordered_bundle_evidence(bundle) -> tuple[MemoryItem, ...]:
     can order returned evidence only, never add evidence to the bundle.
     """
     items = (*bundle.relevant_memories, *bundle.episodes, *bundle.procedures)
+    if include_state:
+        items += tuple(
+            MemoryItem(claim.id, MemoryKind.CLAIM, claim.text, claim.confidence, claim.valid_from,
+                       {"source_event_ids": claim.provenance.source_event_ids})
+            for claim in bundle.current_state
+        )
     proofs = bundle.retrieval_metadata.get("citation_spans", ())
     if not isinstance(proofs, (list, tuple)) or not proofs:
         return tuple(sorted(items, key=lambda item: (-item.score, item.id)))
