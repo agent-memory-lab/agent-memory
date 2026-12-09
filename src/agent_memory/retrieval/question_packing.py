@@ -2,15 +2,37 @@
 
 from dataclasses import dataclass, replace
 
-from .evidence_research_contracts import QueryContract
+from .coverage_plan import MAX_GROUPS
+from .evidence_research_contracts import EvidenceRequirement, QueryContract
 from .lossless_packing import LosslessBudget
 from .packing import pack_native_evidence, protect_first_match
+
+
+def covered_requirements(packed):
+    coverage = packed.metadata.get("packing_coverage_plan", {})
+    return {group["id"] for group in coverage.get("groups", ()) if group["covered"]}
+
+
+async def search_requirements(repository, query, primary, requirements):
+    """Acquire only outstanding requirements, sharing the original discovery limit."""
+    per_search = min(4, query.limit)
+    supplemental = []
+    searches = tuple(dict.fromkeys(r.search_text for r in requirements if r.search_text != query.text))[:MAX_GROUPS]
+    for index, text in enumerate(searches):
+        hits = await repository.search(replace(query, text=text), per_search)
+        for hit in hits[:per_search]:
+            branch = hit.metadata.get("retrieval_branch") or hit.metadata.get("channel", "semantic")
+            supplemental.append(replace(
+                hit, metadata={**hit.metadata, "retrieval_branch": f"requirement:{index}:{branch}"}
+            ))
+    return (*primary[:query.limit * 6 - len(supplemental)], *supplemental) if supplemental else ()
 
 
 @dataclass(frozen=True, slots=True)
 class QuestionPacking:
     kind: str
     version: str
+    requirements: tuple[EvidenceRequirement, ...] = ()
 
     @classmethod
     def for_contract(cls, contract: QueryContract):
@@ -29,7 +51,9 @@ class QuestionPacking:
         if temporal:
             return cls("temporal", "v2")
         if len(contract.requirements) > 1:
-            return cls("comparison", "v5")
+            return cls("comparison", "v5", tuple(
+                r for r in contract.requirements if "native" in r.allowed_routes
+            ))
         return cls("fact", "v2")
 
 
@@ -57,7 +81,7 @@ def _fit(query, current, candidates, plan, budget, *, preserve_matches=False):
         selection = pack_native_evidence(
             replace(query, token_budget=allowance, limit=limit),
             current, candidates, version=plan.version,
-            preserve_matches=preserve_matches,
+            requirements=plan.requirements, preserve_matches=preserve_matches,
             grow_matched_context=grow_matched_context,
         )
         return selection, budget.measure(selection.state, selection.items)
@@ -82,7 +106,7 @@ def _fit(query, current, candidates, plan, budget, *, preserve_matches=False):
         elif packed.state:
             current = packed.state[: len(packed.state) // 2]
         else:
-            packed = pack_native_evidence(query, (), (), version=plan.version)
+            packed = pack_native_evidence(query, (), (), version=plan.version, requirements=plan.requirements)
             tokens = empty
             break
     if rejected_allowance is not None:

@@ -16,6 +16,17 @@ def candidate_identity(item):
 SOURCE_PROOF_FIELDS = ("source_span", "source_revision", "source_chars")
 
 
+def source_ids(value: Claim | MemoryItem) -> tuple[str, ...]:
+    sources = (
+        value.provenance.source_event_ids
+        if isinstance(value, Claim)
+        else value.metadata.get("source_event_ids", ())
+    )
+    if not isinstance(sources, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(source for source in sources if isinstance(source, str) and source))
+
+
 def citation_proof(value: Claim | MemoryItem, sources: tuple[str, ...]) -> dict:
     """Encode the same evidence reference at selection and final authorization."""
     proof = {"memory_id": value.id, "candidate_id": value.id, "source_event_ids": sources}

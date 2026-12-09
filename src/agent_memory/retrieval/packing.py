@@ -12,8 +12,8 @@ from math import isfinite, log1p
 
 from ..domain import Citation, Claim, MemoryItem, MemoryKind, MemoryQuery
 from .analyzer import lexical_terms, query_content_anchors
-from .candidate_identity import MAX_SOURCE_WINDOW_CHARS, candidate_identity, citation_proof
-from .coverage_plan import coverage_plan
+from .candidate_identity import MAX_SOURCE_WINDOW_CHARS, candidate_identity, citation_proof, source_ids
+from .coverage_plan import MAX_GROUPS, coverage_plan
 from .evidence import SourceEvidence, SourceSpan
 from .evidence_units import context_relations, dependency_group
 from .packing_policy import _packing_policy, packing_contract
@@ -23,17 +23,6 @@ from .passage_reranking import passage_key, query_key
 def token_estimate(text: str) -> int:
     ascii_chars = sum(ord(char) < 128 for char in text)
     return max(1, (ascii_chars + 3) // 4 + len(text) - ascii_chars)
-
-
-def source_ids(value: Claim | MemoryItem) -> tuple[str, ...]:
-    sources = (
-        value.provenance.source_event_ids
-        if isinstance(value, Claim)
-        else value.metadata.get("source_event_ids", ())
-    )
-    if not isinstance(sources, (list, tuple)):
-        return ()
-    return tuple(dict.fromkeys(source for source in sources if isinstance(source, str) and source))
 
 
 _CURRENT = re.compile(r"\b(?:current(?:ly)?|right now|at present)\b|现在|目前|当前|如今", re.I)
@@ -324,8 +313,8 @@ def protect_first_match(candidates, packed, repack):
     return alternative if contains_hit(alternative.items) else packed
 
 
-def _indexed_event_variants(item: MemoryItem, query: str) -> tuple[MemoryItem, ...]:
-    """At most thirteen exact, boundary-aware variants of a <=4096-char window.
+def _indexed_event_variants(item: MemoryItem, query: str, *, searches=()) -> tuple[MemoryItem, ...]:
+    """Bounded exact variants of a parent, with optional requirement-specific excerpts.
 
     Tiny fragments do not become valid evidence just because they fit remaining
     tokens. Whole short sources remain valid; only narrowed unpunctuated windows
@@ -364,11 +353,15 @@ def _indexed_event_variants(item: MemoryItem, query: str) -> tuple[MemoryItem, .
     # Reserve one slot for the smallest complete query-bearing unit. Geometric
     # widths otherwise can jump past a sentence that fits the remaining budget.
     variant_widths = (*widths[:11], None) if structural else widths[:12]
-    for width in variant_widths:
+    probes = [(query, width) for width in variant_widths]
+    for search in searches:
+        probes.append((search, None if structural else _MIN_UNBROKEN_PASSAGE_CHARS))
+        probes.append((search, min(1024, len(item.text))))
+    for search, width in probes:
         if structural:
-            text, start, end = _passage_excerpt(item.text, query, width, starts, ends)
+            text, start, end = _passage_excerpt(item.text, search, width, starts, ends)
         else:
-            text, start, end = _unbroken_excerpt(item.text, query, width)
+            text, start, end = _unbroken_excerpt(item.text, search, width)
         if (
             not text or (start, end) in seen
             or re.fullmatch(r"\s*[0-9]+[.)、]\s*", text)
@@ -447,6 +440,7 @@ class _PreparedEvidence:
     parent_relevance: float
     support_retention: float
     context_score_factor: float
+    covered_requirements: frozenset[str] = frozenset()
 
 
 def _event_interval(entry: _PreparedEvidence) -> tuple[int, int] | None:
@@ -537,6 +531,7 @@ def pack_native_evidence(
     *,
     version: str = "v2",
     passages=None,
+    requirements=(),
     preserve_matches: bool = False,
     grow_matched_context: bool = True,
 ) -> NativePackingResult:
@@ -565,7 +560,8 @@ def pack_native_evidence(
     revision_id = _current_revision(query, ranked) if version == "v2" else None
     if passages is not None and (version != "v5" or passages.query_binding != query_key(query)):
         raise ValueError("passage ranking must bind the same v5 query")
-    plan = coverage_plan(query.text, ranked) if policy.coverage_reservations else None
+    plan = coverage_plan(query.text, ranked, requirements) if policy.coverage_reservations else None
+    searches = tuple(dict.fromkeys(r if isinstance(r, str) else r.search_text for r in requirements))[:MAX_GROUPS] if plan else ()
     covered_groups: set[str] = set()
     relations = context_relations(ranked) if policy.dependency_units else None
     terms = set(lexical_terms(query.text))
@@ -670,6 +666,7 @@ def pack_native_evidence(
             parent_relevance,
             retention,
             context_score_factor,
+            plan.matches(lexical_terms(value.text)) if plan and plan.groups else frozenset(),
         )
 
     prepared_state = [prepare(claim) for claim in current] if query.include_current_state else []
@@ -710,6 +707,11 @@ def pack_native_evidence(
             variants = tuple(entry for entry in variants if (
                 (interval := _event_interval(entry)) is not None and start <= interval[0] < interval[1] <= end
             ))
+        if searches:
+            fitting = [entry for entry in variants if entry.cost <= available]
+            best = max((len(entry.covered_requirements - covered_groups) for entry in fitting), default=0)
+            if best:
+                variants = tuple(entry for entry in fitting if len(entry.covered_requirements - covered_groups) == best)
         if score_variants:
             return max(
                 (entry for entry in variants if entry.cost <= available),
@@ -740,7 +742,7 @@ def pack_native_evidence(
             continue
         located = any(key in item.metadata for key in ("source_span", "lexical_chunk_id"))
         if item.kind == MemoryKind.EVENT and located:
-            variants = _indexed_event_variants(item, variant_query)
+            variants = _indexed_event_variants(item, variant_query, searches=searches) if searches else _indexed_event_variants(item, variant_query)
         else:
             # One initial-budget excerpt of each legacy complete source. Only
             # bounded indexed chunks get multiple precomputed variants.
@@ -1013,7 +1015,7 @@ def pack_native_evidence(
                 # feasible text, not query words that were removed by narrowing.
                 for group in pending:
                     matching = [unit for unit in units if any(
-                        group.anchors.intersection(row[2].terms) for row in unit)]
+                        group.id in row[2].covered_requirements for row in unit)]
                     if matching:
                         units = matching
                         break
@@ -1093,7 +1095,7 @@ def pack_native_evidence(
             covered_terms.update(entry.support)
             covered_sources.update(entry.sources)
             if plan is not None:
-                covered_groups.update(plan.matches(entry.terms))
+                covered_groups.update(entry.covered_requirements)
             used_tokens += entry.cost
         if relations is not None:
             chosen_ids.update(child for child, parent in relations.parents.items() if parent in chosen_ids)
@@ -1108,7 +1110,7 @@ def pack_native_evidence(
     # events share the available budget; multiple windows of one source do not
     # get extra shares. A smallest-increment fallback borrows unused shares only
     # when no group could grow. Strict cost increases bound this loop by the
-    # finite variant count (at most 13 per selected indexed window).
+    # finite number of precomputed variants per selected indexed window.
     def expansion_options():
         groups: dict[str, list[tuple[int, _PreparedEvidence, int]]] = {}
         available = query.token_budget - used_tokens

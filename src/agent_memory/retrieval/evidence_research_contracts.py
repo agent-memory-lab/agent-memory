@@ -111,6 +111,19 @@ class QueryContract:
     limits: ResearchLimits = field(default_factory=ResearchLimits)
     registered_question: str | None = None
 
+    @staticmethod
+    def independent_requirements(query: MemoryQuery):
+        """Extract independently searchable requirements using the question alone."""
+        from .coverage_plan import explicit_endpoints
+
+        return tuple(EvidenceRequirement(f"endpoint-{i}", text)
+                     for i, text in enumerate(explicit_endpoints(query.text), 1))
+
+    @classmethod
+    def for_question(cls, query: MemoryQuery):
+        requirements = cls.independent_requirements(query)
+        return cls(query, requirements or (EvidenceRequirement("fact", query.text),))
+
     def __post_init__(self):
         if type(self.query) is not MemoryQuery or type(self.limits) is not ResearchLimits:
             raise ValueError("typed_query_and_limits_required")
@@ -139,6 +152,11 @@ class QueryContract:
     @property
     def fingerprint(self):
         return digest(asdict(self))
+
+    def reader_view(self):
+        from .coverage_plan import question_time_reference
+
+        return {**asdict(self), **question_time_reference(self.query.text)}
 
 
 @dataclass(frozen=True, slots=True)

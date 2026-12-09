@@ -214,13 +214,22 @@ class UnifiedMemory(RecoveryOperations):
             await self._ready()
             return result
 
-    async def recall(self, text, *, token_budget=1024, limit=8, include_current_state=True, valid_at=None, known_at=None):
+    async def recall(self, text, *, token_budget=1024, limit=8, include_current_state=True,
+                     valid_at=None, known_at=None, reader_budget=None):
         async with self._lock:
             await self._ready()
-            result = await self.provider.retrieve(MemoryQuery(
+            query = MemoryQuery(
                 self.scope, text, limit=limit, token_budget=token_budget,
                 include_current_state=include_current_state, valid_at=valid_at, known_at=known_at,
-            ))
+            )
+            if reader_budget is None:
+                result = await self.provider.retrieve(query)
+            else:
+                from .retrieval.evidence_research_contracts import EvidenceRequirement, QueryContract
+
+                contract = (QueryContract(query, (EvidenceRequirement("fact", text),))
+                            if self.provider.handles_fact_question(text) else QueryContract.for_question(query))
+                result = await self.provider.retrieve_for_contract(contract, reader_budget=reader_budget)
             await self._ready()
             return result
 

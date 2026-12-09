@@ -314,7 +314,7 @@ class EvidenceResearchLoop:
                     lambda a, records=records: self.reader(
                         deepcopy(contract), deepcopy(records), a
                     ),
-                    inputs=(asdict(contract), tuple(asdict(r) for r in records)),
+                    inputs=(contract.reader_view(), tuple(asdict(r) for r in records)),
                     output=contract.limits.reader_output_tokens,
                     models=1,
                     overhead=getattr(self.reader, "input_overhead_bytes", 0),

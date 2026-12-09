@@ -66,7 +66,7 @@ class BoundedJsonResearchReader:
         if allowance.max_model_calls != 1:
             raise ValueError("single_reader_call_allowance_required")
         prompt = PROMPT + canonical_json(
-            {"contract": asdict(contract), "evidence": tuple(asdict(r) for r in records)}
+            {"contract": contract.reader_view(), "evidence": tuple(asdict(r) for r in records)}
         )
         if len(prompt.encode()) > allowance.input_tokens:
             raise ValueError("reader_prompt_exceeds_reservation")

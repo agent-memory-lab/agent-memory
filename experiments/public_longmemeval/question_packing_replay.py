@@ -13,6 +13,7 @@ from pathlib import Path
 from time import perf_counter
 
 from agent_memory.domain import MemoryItem, MemoryKind, MemoryQuery, MemoryScope
+from agent_memory.retrieval.coverage_plan import question_time_reference
 from agent_memory.retrieval.evidence_research_contracts import EvidenceRequirement, QueryContract
 from agent_memory.retrieval.lossless_packing import LosslessBudget
 from agent_memory.retrieval.question_packing import QuestionPacking, pack_for_question
@@ -42,6 +43,7 @@ def render(question, items):
         {
             "instruction": "Answer from the cited records. Abstain if evidence is insufficient.",
             "question": question,
+            **question_time_reference(question),
             "evidence": [
                 {
                     "id": i.id,

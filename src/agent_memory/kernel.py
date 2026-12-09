@@ -745,6 +745,94 @@ class MemoryKernel:
                 contract_id=contract.fingerprint if contract.query.trace_enabled else None,
             )
 
+    async def _rank_and_pack(self, query, current, candidates, plan, reader_budget, historical, requirements):
+        """Rank, expand and select one bounded pool before final authorization."""
+        if self.restore_readiness:
+            await self._check_restore_dispatch(query.scope)
+        ranked = await self._reranker.rerank(query, candidates)
+
+        from .retrieval.candidate_selection import stage_summary
+        from .retrieval.source_context import (
+            CONTEXT_POLICY,
+            MAX_CONTEXT_CANDIDATES,
+            context_anchors,
+        )
+
+        # Optional small-to-big context reads happen after the fixed embedding
+        # batch. Added windows carry inherited relevance, never semantic scores.
+        context = ()
+        anchors = ()
+        context_status = "unsupported"
+        if historical:
+            context_status = "disabled_historical"
+        elif MemoryChannel.SEMANTIC not in query.channels:
+            context_status = "disabled_channel"
+        elif not self.retrieval_options.enable_source_context:
+            context_status = "disabled_config"
+        elif supports_source_context(self._repository):
+            anchors = context_anchors(query, ranked)
+            expanded = await self._repository.expand_source_context(
+                query, ranked, MAX_CONTEXT_CANDIDATES,
+            )
+            context = tuple(expanded)[:MAX_CONTEXT_CANDIDATES]
+            context_status = "applied"
+        # Existing ranked atoms came from AdmissionEngine's governed temporal
+        # path. Applying the legacy-source guard to them again would erase valid
+        # atoms; only newly read raw context needs this additional source gate.
+        context = await self._guard_atom_candidates(query.scope, context) if context else ()
+        packing_input = (*ranked, *context)
+        passage_options = {}
+        options = self.retrieval_options
+        if plan is None and options.passage_reranker is not None:
+            from .retrieval.passage_reranking import rerank_passages
+            if self.restore_readiness:
+                await self._check_restore_dispatch(query.scope)
+            passage_options["passages"] = await rerank_passages(
+                query, packing_input, options.passage_reranker,
+            )
+        if plan is not None:
+            from .retrieval.question_packing import pack_for_question
+            packed = pack_for_question(query, current, packing_input, plan, reader_budget)
+        elif options.lossless_packing_budget is None:
+            from .retrieval.packing import protect_first_match
+
+            version = "v5" if requirements and options.packing_version == "v2" else options.packing_version
+            def select_raw(*, preserve_matches=False):
+                return pack_native_evidence(query, current, packing_input, version=version,
+                    requirements=requirements, preserve_matches=preserve_matches, **passage_options)
+
+            packed = select_raw()
+            if version == "v2" and not current and not historical:
+                packed = protect_first_match(packing_input, packed, lambda: select_raw(preserve_matches=True))
+        else:
+            from .retrieval.lossless_packing import pack_preserving_evidence
+            packed = pack_preserving_evidence(
+                query, current, packing_input, budget=options.lossless_packing_budget,
+            )
+        if requirements and "packing_coverage_plan" not in packed.metadata:
+            from .retrieval.coverage_plan import coverage_plan
+
+            coverage = coverage_plan(query.text, packing_input, requirements)
+            packed = replace(packed, metadata={**packed.metadata,
+                "packing_coverage_plan": coverage.metadata((*packed.state, *packed.items))})
+        from .retrieval.coverage_plan import question_time_reference
+
+        return packed, {
+            **(question_time_reference(query.text) if requirements else {}),
+            "source_context_expansion": {
+                "policy": CONTEXT_POLICY, "status": context_status,
+                "anchor_count": len(anchors), "candidate_count": len(context),
+                "semantic_scoring": False,
+            },
+            "retrieval_stages": {
+                "candidate_recall": stage_summary(candidates),
+                "reranked": stage_summary(ranked),
+                "source_context": stage_summary(context),
+                "packing_input": stage_summary(packing_input),
+                "packed": stage_summary(packed.items),
+            } if query.trace_enabled else {},
+        }
+
     async def _retrieve(
         self, query, *, plan=None, reader_budget=None, contract_id=None,
     ) -> MemoryBundle:
@@ -794,80 +882,40 @@ class MemoryKernel:
                     query.scope, await self._repository.current_claims(query.scope),
                 ) + atoms
             )
+        from .retrieval.evidence_research_contracts import QueryContract
+        from .retrieval.question_packing import covered_requirements, search_requirements
+
+        requirements = ()
+        atom_candidates = ()
         if historical_state is None:
-            candidates = await self._guard_atom_candidates(
-                query.scope, await self._repository.search(query, query.limit * 6),
-            )
+            requirements = plan.requirements if plan else QueryContract.independent_requirements(query)
+            discovered = await self._repository.search(query, query.limit * 6)
+            candidates = await self._guard_atom_candidates(query.scope, discovered)
             if MemoryChannel.SEMANTIC in query.channels:
-                candidates += tuple(temporal_candidates(atoms, query.text, query.limit * 6))
+                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6))
+                candidates += atom_candidates
         else:
             candidates = (
                 temporal_candidates(historical_state, query.text, query.limit * 6)
-                if MemoryChannel.SEMANTIC in query.channels
-                else ()
+                if MemoryChannel.SEMANTIC in query.channels else ()
             )
-        if self.restore_readiness:
-            await self._check_restore_dispatch(query.scope)
-        ranked = await self._reranker.rerank(query, candidates)
-
-        from .retrieval.candidate_selection import stage_summary
-        from .retrieval.source_context import (
-            CONTEXT_POLICY,
-            MAX_CONTEXT_CANDIDATES,
-            context_anchors,
+        packed, stages = await self._rank_and_pack(
+            query, current, candidates, plan, reader_budget, historical, requirements,
         )
-
-        # Optional small-to-big context reads happen after the fixed embedding
-        # batch. Added windows carry inherited relevance, never semantic scores.
-        context = ()
-        anchors = ()
-        context_status = "unsupported"
-        if historical_state is not None:
-            context_status = "disabled_historical"
-        elif MemoryChannel.SEMANTIC not in query.channels:
-            context_status = "disabled_channel"
-        elif not self.retrieval_options.enable_source_context:
-            context_status = "disabled_config"
-        elif supports_source_context(self._repository):
-            anchors = context_anchors(query, ranked)
-            expanded = await self._repository.expand_source_context(
-                query, ranked, MAX_CONTEXT_CANDIDATES,
-            )
-            context = tuple(expanded)[:MAX_CONTEXT_CANDIDATES]
-            context_status = "applied"
-        # Existing ranked atoms came from AdmissionEngine's governed temporal
-        # path. Applying the legacy-source guard to them again would erase valid
-        # atoms; only newly read raw context needs this additional source gate.
-        context = await self._guard_atom_candidates(query.scope, context) if context else ()
-        packing_input = (*ranked, *context)
-        passage_options = {}
-        options = self.retrieval_options
-        if plan is None and options.passage_reranker is not None:
-            from .retrieval.passage_reranking import rerank_passages
-            if self.restore_readiness:
-                await self._check_restore_dispatch(query.scope)
-            passage_options["passages"] = await rerank_passages(
-                query, packing_input, options.passage_reranker,
-            )
-        if plan is not None:
-            from .retrieval.question_packing import pack_for_question
-            packed = pack_for_question(query, current, packing_input, plan, reader_budget)
-        elif options.lossless_packing_budget is None:
-            from .retrieval.packing import protect_first_match
-
-            version = options.packing_version
-            def select_raw(*, preserve_matches=False):
-                return pack_native_evidence(query, current, packing_input, version=version,
-                    preserve_matches=preserve_matches, **passage_options)
-
-            packed = select_raw()
-            if version == "v2" and not current and not historical:
-                packed = protect_first_match(packing_input, packed, lambda: select_raw(preserve_matches=True))
-        else:
-            from .retrieval.lossless_packing import pack_preserving_evidence
-            packed = pack_preserving_evidence(
-                query, current, packing_input, budget=options.lossless_packing_budget,
-            )
+        if requirements:
+            covered = covered_requirements(packed)
+            missing = [r for r in requirements if r.id not in covered]
+            if missing:
+                supplemented = await search_requirements(self._repository, query, discovered, missing)
+                if supplemented:
+                    retry_candidates = await self._guard_atom_candidates(query.scope, supplemented)
+                    retry_candidates += atom_candidates
+                    retry, retry_stages = await self._rank_and_pack(
+                        query, current, retry_candidates, plan, reader_budget, historical, requirements,
+                    )
+                    if (covered < covered_requirements(retry)
+                            and {c.id for c in packed.state} <= {c.id for c in retry.state}):
+                        packed, stages, candidates = retry, retry_stages, retry_candidates
         selected_state = packed.state
         selected = packed.items
         citations = packed.citations
@@ -889,18 +937,7 @@ class MemoryKernel:
                 "candidate_count": len(candidates),
                 "selected_count": len(selected),
                 "state_count": len(selected_state),
-                "source_context_expansion": {
-                    "policy": CONTEXT_POLICY, "status": context_status,
-                    "anchor_count": len(anchors), "candidate_count": len(context),
-                    "semantic_scoring": False,
-                },
-                "retrieval_stages": {
-                    "candidate_recall": stage_summary(candidates),
-                    "reranked": stage_summary(ranked),
-                    "source_context": stage_summary(context),
-                    "packing_input": stage_summary(packing_input),
-                    "packed": stage_summary(selected),
-                } if query.trace_enabled else {},
+                **stages,
                 **packed.metadata,
                 "protocol_version": PROTOCOL_VERSION,
                 **atom_info,
