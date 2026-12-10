@@ -160,6 +160,76 @@ def test_semantic_route_only_hydrates_positive_matches(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_vector_revision_reused_for_frozen_sources_and_not_for_replacement(tmp_path, monkeypatch):
+    from agent_memory.retrieval import evidence_research_adapters as adapters
+
+    async def run():
+        scope = MemoryScope("semantic-revision", session_id="one")
+        async with AgentMemory.local(tmp_path / "memory.db", scope=scope) as memory:
+            text = "Independent evidence."
+            saved = await memory.remember(text)
+            spec = SemanticVectorSpec("fixture", "vectors", 2, VectorNormalization.L2, "v1")
+            source = VectorSource(saved.event_id, sha256(text.encode()).hexdigest(), (1.0, 0.0))
+            calls = []
+            original_digest = adapters.digest
+
+            def counted_digest(value):
+                if isinstance(value, tuple) and value and isinstance(value[0], VectorSource):
+                    calls.append(value)
+                return original_digest(value)
+
+            monkeypatch.setattr(adapters, "digest", counted_digest)
+            route = SQLiteVectorResearchRoute(
+                memory.provider._repository,
+                FrozenQueryVectors(spec, {"known": (1.0, 0.0)}),
+                (source,),
+            )
+            expected = original_digest(route.sources)
+            for query_text in ("known", "unknown", "known"):
+                bundle = await route.retrieve(MemoryQuery(scope, query_text), None)
+                assert bundle.retrieval_metadata["index_revision"] == expected
+                if query_text == "known":
+                    assert [item.id for item in bundle.relevant_memories] == [saved.event_id]
+                else:
+                    assert bundle.relevant_memories == ()
+            assert len(calls) == 1
+
+            # Publish a fresh immutable snapshot; subsequent queries also
+            # reuse its digest, rather than hashing a replacement repeatedly.
+            route.sources = (replace(source, vector=(0.0, 2.0)),)
+            new_sources = route.sources
+            new_revision = original_digest(new_sources)
+            assert new_sources[0].vector == (0.0, 1.0)
+            for _ in range(2):
+                changed = await route.retrieve(MemoryQuery(scope, "known"), None)
+                assert changed.relevant_memories == ()
+                assert changed.retrieval_metadata["index_revision"] == new_revision
+            assert new_revision != expected
+            assert len(calls) == 2
+
+            # A failed replacement cannot publish mismatched content/revision
+            # or introduce mutable fields into the cached digest.
+            for invalid in (
+                (replace(source, vector=(1.0,)),),
+                (replace(source, text_sha256=["0"] * 64),),
+                (source, source),
+            ):
+                with pytest.raises(ValueError):
+                    route.sources = invalid
+                assert route.sources is new_sources
+                assert len(calls) == 2
+                unchanged = await route.retrieve(MemoryQuery(scope, "known"), None)
+                assert unchanged.retrieval_metadata["index_revision"] == new_revision
+
+            route.sources = ()
+            cleared = await route.retrieve(MemoryQuery(scope, "known"), None)
+            assert route.sources == ()
+            assert cleared.relevant_memories == ()
+            assert cleared.retrieval_metadata["index_revision"] == original_digest(())
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("channels", [(), (MemoryChannel.EPISODIC,)])
 def test_disabled_semantic_channel_does_not_call_embedder(tmp_path, channels):
     async def run():
