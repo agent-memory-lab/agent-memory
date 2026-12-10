@@ -19,6 +19,7 @@ LEGACY_READER_MODE = 'legacy-utf8-prefix/v1'
 CORE_TOKEN_BUDGET = 2048
 CORE_ITEM_LIMIT = 8
 LEGACY_CONTEXT_BYTES = 6000
+EQUAL_RAW_CHUNK_TOKENS = CORE_TOKEN_BUDGET // 4
 EMPTY_CONTEXT = '(no memory retrieved)'
 
 
@@ -244,7 +245,9 @@ def source_labeled_context(packed: ReaderContext, *, source_metadata=None) -> Re
         raise ReaderContextError('source_framing_invalid:' + str(error)) from None
     delivered = tuple({**row, 'evidence_id': block['evidence_id']} for row, block in zip(delivered, blocks, strict=True))
     return ReaderContext(context, packed.candidates, delivered, {
-        **packed.diagnostics, **framing, 'mode': CORE_READER_MODE_V3 if packed.diagnostics['mode'] == CORE_READER_MODE else 'legacy-selected-source-bound/v3',
+        **packed.diagnostics, **framing, 'mode': (CORE_READER_MODE_V3 if packed.diagnostics['mode'] == CORE_READER_MODE
+                 else 'raw-whole-selected-source-bound/v3' if packed.diagnostics['mode'] == 'raw-whole-evidence/v1'
+                 else 'legacy-selected-source-bound/v3'),
         'base_selection_mode': packed.diagnostics['mode'],
         'framing_in_core_budget': False, 'evidence_text_not_repacked': True,
         'serialized_context_estimated_tokens': token_estimate(context),
@@ -322,3 +325,81 @@ def legacy_pack(memories, *, byte_budget: int = LEGACY_CONTEXT_BYTES):
     """Tuple-compatible legacy serializer for frozen-protocol offline comparisons."""
     packed = legacy_reader_context(memories, byte_budget=byte_budget)
     return packed.context, list(packed.delivered)
+
+
+def equal_budget_raw_chunks(text: str, *, prefix: str = '',
+                            token_budget: int = EQUAL_RAW_CHUNK_TOKENS):
+    """Partition all raw text before ranking; count repeated framing in each item.
+
+    The native estimator counts ASCII characters in groups of four and each
+    non-ASCII character once. These are contiguous character windows, not
+    guaranteed complete sentences. No source characters are discarded.
+    """
+    if type(token_budget) is not int or token_budget < 1:
+        raise ReaderContextError('invalid_raw_chunk_budget')
+    prefix_ascii = sum(char.isascii() for char in prefix)
+    prefix_other = len(prefix) - prefix_ascii
+    ascii_count, other_count = prefix_ascii, prefix_other
+    start = 0
+    for index, char in enumerate(text):
+        is_ascii = char.isascii()
+        next_ascii = ascii_count + is_ascii
+        next_other = other_count + (not is_ascii)
+        if (next_ascii + 3) // 4 + next_other > token_budget:
+            if index == start:
+                raise ReaderContextError('raw_chunk_prefix_leaves_no_content_room')
+            yield prefix + text[start:index]
+            start = index
+            next_ascii = prefix_ascii + is_ascii
+            next_other = prefix_other + (not is_ascii)
+            if (next_ascii + 3) // 4 + next_other > token_budget:
+                raise ReaderContextError('raw_chunk_prefix_leaves_no_content_room')
+        ascii_count, other_count = next_ascii, next_other
+    if start < len(text):
+        yield prefix + text[start:]
+
+
+def equal_evidence_context(
+    memories: Sequence[Mapping[str, Any]], *,
+    token_budget: int = CORE_TOKEN_BUDGET, item_limit: int = CORE_ITEM_LIMIT,
+) -> ReaderContext:
+    """Rank-order whole-item selection under the native estimated content budget.
+
+    This matches the native content cap, not the model tokenizer or full prompt
+    budget. Oversized items are skipped; the next ranked item may still fit.
+    """
+    from agent_memory.retrieval.packing import token_estimate
+    if type(token_budget) is not int or token_budget < 64:
+        raise ReaderContextError('invalid_core_token_budget')
+    if type(item_limit) is not int or not 1 <= item_limit <= 100:
+        raise ReaderContextError('invalid_core_item_limit')
+    candidates = tuple(dict(item) for item in memories)
+    if any(not isinstance(item.get('text'), str) or not item['text'] for item in candidates):
+        raise ReaderContextError('raw_evidence_text_invalid')
+    selected, delivered, omitted = [], [], []
+    used = 0
+    for index, item in enumerate(candidates):
+        cost = token_estimate(item['text'])
+        if len(delivered) >= item_limit or used + cost > token_budget:
+            omitted.append(index)
+            continue
+        delivered.append({**item, 'partial': False})
+        selected.append(index)
+        used += cost
+    context = _render(delivered)
+    return ReaderContext(context, candidates, tuple(delivered), {
+        'mode': 'raw-whole-evidence/v1',
+        'budget_owner': 'raw_ranked_whole_item_packer',
+        'evidence_estimated_token_budget': token_budget,
+        'evidence_estimated_tokens': used,
+        'item_limit': item_limit,
+        'context_utf8_bytes': len(context.encode('utf-8')),
+        'evidence_utf8_bytes': sum(len(item['text'].encode('utf-8')) for item in delivered),
+        'candidate_count': len(candidates), 'delivered_count': len(delivered),
+        'partial_count': 0, 'omitted_count': len(omitted),
+        'selected_input_indices': selected, 'omitted_input_indices': omitted,
+        'selection': 'rank_order_whole_items_skip_oversized',
+        'framing_in_core_budget': False,
+        'cross_arm_budget_equivalence': False,
+        'shared_estimated_evidence_cap': True,
+    })
