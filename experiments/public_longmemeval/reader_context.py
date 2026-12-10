@@ -322,3 +322,49 @@ def legacy_pack(memories, *, byte_budget: int = LEGACY_CONTEXT_BYTES):
     """Tuple-compatible legacy serializer for frozen-protocol offline comparisons."""
     packed = legacy_reader_context(memories, byte_budget=byte_budget)
     return packed.context, list(packed.delivered)
+
+
+def equal_evidence_context(
+    memories: Sequence[Mapping[str, Any]], *,
+    token_budget: int = CORE_TOKEN_BUDGET, item_limit: int = CORE_ITEM_LIMIT,
+) -> ReaderContext:
+    """Rank-order whole-item selection under the native estimated content budget.
+
+    This matches the native content cap, not the model tokenizer or full prompt
+    budget. Oversized items are skipped; the next ranked item may still fit.
+    """
+    from agent_memory.retrieval.packing import token_estimate
+    if type(token_budget) is not int or token_budget < 64:
+        raise ReaderContextError('invalid_core_token_budget')
+    if type(item_limit) is not int or not 1 <= item_limit <= 100:
+        raise ReaderContextError('invalid_core_item_limit')
+    candidates = tuple(dict(item) for item in memories)
+    if any(not isinstance(item.get('text'), str) or not item['text'] for item in candidates):
+        raise ReaderContextError('raw_evidence_text_invalid')
+    selected, delivered, omitted = [], [], []
+    used = 0
+    for index, item in enumerate(candidates):
+        cost = token_estimate(item['text'])
+        if len(delivered) >= item_limit or used + cost > token_budget:
+            omitted.append(index)
+            continue
+        delivered.append({**item, 'partial': False})
+        selected.append(index)
+        used += cost
+    context = _render(delivered)
+    return ReaderContext(context, candidates, tuple(delivered), {
+        'mode': 'raw-whole-evidence/v1',
+        'budget_owner': 'raw_ranked_whole_item_packer',
+        'evidence_estimated_token_budget': token_budget,
+        'evidence_estimated_tokens': used,
+        'item_limit': item_limit,
+        'context_utf8_bytes': len(context.encode('utf-8')),
+        'evidence_utf8_bytes': sum(len(item['text'].encode('utf-8')) for item in delivered),
+        'candidate_count': len(candidates), 'delivered_count': len(delivered),
+        'partial_count': 0, 'omitted_count': len(omitted),
+        'selected_input_indices': selected, 'omitted_input_indices': omitted,
+        'selection': 'rank_order_whole_items_skip_oversized',
+        'framing_in_core_budget': False,
+        'cross_arm_budget_equivalence': False,
+        'shared_estimated_evidence_cap': True,
+    })
