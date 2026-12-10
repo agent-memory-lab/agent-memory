@@ -19,6 +19,7 @@ LEGACY_READER_MODE = 'legacy-utf8-prefix/v1'
 CORE_TOKEN_BUDGET = 2048
 CORE_ITEM_LIMIT = 8
 LEGACY_CONTEXT_BYTES = 6000
+EQUAL_RAW_CHUNK_TOKENS = CORE_TOKEN_BUDGET // 4
 EMPTY_CONTEXT = '(no memory retrieved)'
 
 
@@ -244,7 +245,9 @@ def source_labeled_context(packed: ReaderContext, *, source_metadata=None) -> Re
         raise ReaderContextError('source_framing_invalid:' + str(error)) from None
     delivered = tuple({**row, 'evidence_id': block['evidence_id']} for row, block in zip(delivered, blocks, strict=True))
     return ReaderContext(context, packed.candidates, delivered, {
-        **packed.diagnostics, **framing, 'mode': CORE_READER_MODE_V3 if packed.diagnostics['mode'] == CORE_READER_MODE else 'legacy-selected-source-bound/v3',
+        **packed.diagnostics, **framing, 'mode': (CORE_READER_MODE_V3 if packed.diagnostics['mode'] == CORE_READER_MODE
+                 else 'raw-whole-selected-source-bound/v3' if packed.diagnostics['mode'] == 'raw-whole-evidence/v1'
+                 else 'legacy-selected-source-bound/v3'),
         'base_selection_mode': packed.diagnostics['mode'],
         'framing_in_core_budget': False, 'evidence_text_not_repacked': True,
         'serialized_context_estimated_tokens': token_estimate(context),
@@ -322,6 +325,38 @@ def legacy_pack(memories, *, byte_budget: int = LEGACY_CONTEXT_BYTES):
     """Tuple-compatible legacy serializer for frozen-protocol offline comparisons."""
     packed = legacy_reader_context(memories, byte_budget=byte_budget)
     return packed.context, list(packed.delivered)
+
+
+def equal_budget_raw_chunks(text: str, *, prefix: str = '',
+                            token_budget: int = EQUAL_RAW_CHUNK_TOKENS):
+    """Partition all raw text before ranking; count repeated framing in each item.
+
+    The native estimator counts ASCII characters in groups of four and each
+    non-ASCII character once. These are contiguous character windows, not
+    guaranteed complete sentences. No source characters are discarded.
+    """
+    if type(token_budget) is not int or token_budget < 1:
+        raise ReaderContextError('invalid_raw_chunk_budget')
+    prefix_ascii = sum(char.isascii() for char in prefix)
+    prefix_other = len(prefix) - prefix_ascii
+    ascii_count, other_count = prefix_ascii, prefix_other
+    start = 0
+    for index, char in enumerate(text):
+        is_ascii = char.isascii()
+        next_ascii = ascii_count + is_ascii
+        next_other = other_count + (not is_ascii)
+        if (next_ascii + 3) // 4 + next_other > token_budget:
+            if index == start:
+                raise ReaderContextError('raw_chunk_prefix_leaves_no_content_room')
+            yield prefix + text[start:index]
+            start = index
+            next_ascii = prefix_ascii + is_ascii
+            next_other = prefix_other + (not is_ascii)
+            if (next_ascii + 3) // 4 + next_other > token_budget:
+                raise ReaderContextError('raw_chunk_prefix_leaves_no_content_room')
+        ascii_count, other_count = next_ascii, next_other
+    if start < len(text):
+        yield prefix + text[start:]
 
 
 def equal_evidence_context(
