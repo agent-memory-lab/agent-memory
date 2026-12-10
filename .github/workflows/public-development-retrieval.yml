@@ -1,0 +1,59 @@
+name: Public development retrieval diagnostic
+on:
+  workflow_dispatch:
+  # The connector can create/merge PRs but does not expose workflow dispatch.
+  # Run on installation or explicit changes to this diagnostic only; never
+  # download the full corpus for unrelated PRs or main commits.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/public-development-retrieval.yml'
+      - 'experiments/public_longmemeval/development_retrieval.py'
+      - 'experiments/public_longmemeval/answer_turn_coverage.py'
+permissions:
+  contents: read
+concurrency:
+  group: public-development-retrieval
+  cancel-in-progress: false
+jobs:
+  development:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Offline contract and native integration tests
+        run: python -m unittest experiments.public_longmemeval.tests.test_development_retrieval experiments.public_longmemeval.tests.test_answer_turn_coverage -v
+      - name: Download pinned public dataset and verify content
+        run: python -m experiments.public_longmemeval.download_full
+      - name: Prepare frozen artifacts
+        run: |
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Retrieve without model calls or gold labels
+        run: |
+          mkdir "$RUNNER_TEMP/retrieval-results"
+          python -m experiments.public_longmemeval.development_retrieval retrieve \
+            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/retrieval-results/rankings.json"
+      - name: Score frozen development cohort
+        run: |
+          python -m experiments.public_longmemeval.development_retrieval score \
+            --prepared "$RUNNER_TEMP/prepared" --results "$RUNNER_TEMP/retrieval-results/rankings.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/retrieval-results/summary.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-development-retrieval-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/retrieval-results/rankings.json
+            ${{ runner.temp }}/retrieval-results/summary.json
+          if-no-files-found: error
+          retention-days: 7
