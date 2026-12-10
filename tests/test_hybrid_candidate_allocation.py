@@ -59,80 +59,76 @@ class AdditionalSource:
 def test_fixed_capacity_ablation_exposes_lexical_starvation():
     async def scenario():
         lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+        baseline_source, balanced_source = AdditionalSource(), AdditionalSource()
+        baseline = await HybridCandidatePlugin(
+            lexical, [baseline_source], max_candidates=4, max_results=4,
+        ).candidates("keyword", SCOPE)
+        balanced = await HybridCandidatePlugin(
+            lexical, [balanced_source], max_candidates=4, max_results=4,
+            candidate_allocation="balanced",
+        ).candidates("keyword", SCOPE)
+
+        assert baseline_source.limits == []
+        assert balanced_source.limits == [2]
+        assert baseline.fusion.trace.input_count == balanced.fusion.trace.input_count == 4
+        assert baseline.lexical_trace.returned_count == 4
+        assert balanced.lexical_trace.returned_count == 2
+        assert baseline.fusion.trace.method_counts == (("lexical", 4),)
+        assert balanced.fusion.trace.method_counts == (("lexical", 2), ("semantic", 2))
+        assert "semantic-0" not in {c.item.id for c in baseline.fusion.candidates}
+        assert "semantic-0" in {c.item.id for c in balanced.fusion.candidates}
 
     asyncio.run(scenario())
-
-    baseline_source, balanced_source = AdditionalSource(), AdditionalSource()
-    baseline = await HybridCandidatePlugin(
-        lexical, [baseline_source], max_candidates=4, max_results=4,
-    ).candidates("keyword", SCOPE)
-    balanced = await HybridCandidatePlugin(
-        lexical, [balanced_source], max_candidates=4, max_results=4,
-        candidate_allocation="balanced",
-    ).candidates("keyword", SCOPE)
-
-    assert baseline_source.limits == []
-    assert balanced_source.limits == [2]
-    assert baseline.fusion.trace.input_count == balanced.fusion.trace.input_count == 4
-    assert baseline.lexical_trace.returned_count == 4
-    assert balanced.lexical_trace.returned_count == 2
-    assert baseline.fusion.trace.method_counts == (("lexical", 4),)
-    assert balanced.fusion.trace.method_counts == (("lexical", 2), ("semantic", 2))
-    assert "semantic-0" not in {c.item.id for c in baseline.fusion.candidates}
-    assert "semantic-0" in {c.item.id for c in balanced.fusion.candidates}
 
 
 def test_unused_earlier_slots_flow_forward_within_total_cap():
     async def scenario():
         lexical = LexicalCandidatePlugin(LexicalSource(1), limit=8)
+        first = AdditionalSource(size=1)
+        second = AdditionalSource("ontology")
+        result = await HybridCandidatePlugin(
+            lexical, [first, second], max_candidates=8, max_results=8,
+            candidate_allocation="balanced",
+        ).candidates("keyword", SCOPE)
+        assert first.limits == [3]
+        assert second.limits == [6]
+        assert result.fusion.trace.input_count == 8
+        assert result.fusion.trace.method_counts == (
+            ("lexical", 1), ("ontology", 6), ("semantic", 1)
+        )
 
     asyncio.run(scenario())
-
-    first = AdditionalSource(size=1)
-    second = AdditionalSource("ontology")
-    result = await HybridCandidatePlugin(
-        lexical, [first, second], max_candidates=8, max_results=8,
-        candidate_allocation="balanced",
-    ).candidates("keyword", SCOPE)
-    assert first.limits == [3]
-    assert second.limits == [6]
-    assert result.fusion.trace.input_count == 8
-    assert result.fusion.trace.method_counts == (
-        ("lexical", 1), ("ontology", 6), ("semantic", 1)
-    )
 
 
 @pytest.mark.parametrize("bad", ["scope", "overrun"])
 def test_balanced_preserves_fail_closed_boundaries(bad):
     async def scenario():
         lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+        source = AdditionalSource(scope=OTHER if bad == "scope" else SCOPE,
+                                  overrun=bad == "overrun")
+        with pytest.raises(ScopeIsolationError):
+            await HybridCandidatePlugin(
+                lexical, [source], max_candidates=4, max_results=4,
+                candidate_allocation="balanced",
+            ).candidates("keyword", SCOPE)
+        assert source.limits == [2]
 
     asyncio.run(scenario())
-
-    source = AdditionalSource(scope=OTHER if bad == "scope" else SCOPE,
-                              overrun=bad == "overrun")
-    with pytest.raises(ScopeIsolationError):
-        await HybridCandidatePlugin(
-            lexical, [source], max_candidates=4, max_results=4,
-            candidate_allocation="balanced",
-        ).candidates("keyword", SCOPE)
-    assert source.limits == [2]
 
 
 def test_lexical_override_cannot_expand_configured_cap():
     async def scenario():
         lexical = LexicalCandidatePlugin(LexicalSource(4), limit=2)
+        assert len((await lexical.candidates("keyword", SCOPE, limit=4)).candidates) == 2
+        assert len((await lexical.candidates("keyword", SCOPE, limit=1)).candidates) == 1
+        with pytest.raises(ValueError):
+            await lexical.candidates("keyword", SCOPE, limit=True)
+        result = await HybridCandidatePlugin(
+            lexical, max_candidates=1, max_results=1, candidate_allocation="balanced",
+        ).candidates("keyword", SCOPE)
+        assert result.fusion.trace.input_count == 1
 
     asyncio.run(scenario())
-
-    assert len((await lexical.candidates("keyword", SCOPE, limit=4)).candidates) == 2
-    assert len((await lexical.candidates("keyword", SCOPE, limit=1)).candidates) == 1
-    with pytest.raises(ValueError):
-        await lexical.candidates("keyword", SCOPE, limit=True)
-    result = await HybridCandidatePlugin(
-        lexical, max_candidates=1, max_results=1, candidate_allocation="balanced",
-    ).candidates("keyword", SCOPE)
-    assert result.fusion.trace.input_count == 1
 
 
 def test_balanced_rejects_insufficient_capacity_and_unknown_policy():
