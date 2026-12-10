@@ -194,13 +194,38 @@ def test_vector_revision_reused_for_frozen_sources_and_not_for_replacement(tmp_p
                     assert bundle.relevant_memories == ()
             assert len(calls) == 1
 
-            # A host replacing the collection must not get the previous revision.
-            route.sources = (replace(source, vector=(0.0, 1.0)),)
-            changed = await route.retrieve(MemoryQuery(scope, "known"), None)
-            assert changed.relevant_memories == ()
-            assert changed.retrieval_metadata["index_revision"] == original_digest(route.sources)
-            assert changed.retrieval_metadata["index_revision"] != expected
+            # Publish a fresh immutable snapshot; subsequent queries also
+            # reuse its digest, rather than hashing a replacement repeatedly.
+            route.sources = (replace(source, vector=(0.0, 2.0)),)
+            new_sources = route.sources
+            new_revision = original_digest(new_sources)
+            assert new_sources[0].vector == (0.0, 1.0)
+            for _ in range(2):
+                changed = await route.retrieve(MemoryQuery(scope, "known"), None)
+                assert changed.relevant_memories == ()
+                assert changed.retrieval_metadata["index_revision"] == new_revision
+            assert new_revision != expected
             assert len(calls) == 2
+
+            # A failed replacement cannot publish mismatched content/revision
+            # or introduce mutable fields into the cached digest.
+            for invalid in (
+                (replace(source, vector=(1.0,)),),
+                (replace(source, text_sha256=["0"] * 64),),
+                (source, source),
+            ):
+                with pytest.raises(ValueError):
+                    route.sources = invalid
+                assert route.sources is new_sources
+                assert len(calls) == 2
+                unchanged = await route.retrieve(MemoryQuery(scope, "known"), None)
+                assert unchanged.retrieval_metadata["index_revision"] == new_revision
+
+            route.sources = ()
+            cleared = await route.retrieve(MemoryQuery(scope, "known"), None)
+            assert route.sources == ()
+            assert cleared.relevant_memories == ()
+            assert cleared.retrieval_metadata["index_revision"] == original_digest(())
 
     asyncio.run(run())
 
