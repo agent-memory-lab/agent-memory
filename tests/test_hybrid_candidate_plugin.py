@@ -121,3 +121,97 @@ def test_unlabelled_external_candidate_is_rejected() -> None:
 
     with pytest.raises(ScopeIsolationError, match="unlabelled"):
         asyncio.run(plugin.candidates("migration", scope))
+
+
+class ManyLexicalEvidence:
+    def __init__(self, scope, count):
+        self.scope = scope
+        self.items = tuple(
+            MemoryItem(
+                f"lexical-{i}", MemoryKind.EVENT, "migration rollback checklist",
+                0.5, datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+            for i in range(count)
+        )
+
+    def load(self, scope, *, limit):
+        return tuple(
+            ScopedEvidenceItem(
+                self.scope, EvidenceItem(item, MemoryChannel.SEMANTIC, (item.id,))
+            )
+            for item in self.items[:limit]
+        )
+
+
+def test_balanced_allocation_recovers_independent_semantic_route():
+    scope = MemoryScope("tenant-a")
+    semantic = MemoryItem(
+        "semantic-only", MemoryKind.EVENT, "database restoration procedure",
+        0.5, datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    lexical = LexicalCandidatePlugin(ManyLexicalEvidence(scope, 4), limit=2)
+    old_source = ExtraSource((_extra(scope, semantic),))
+    old = HybridCandidatePlugin(lexical, (old_source,), max_candidates=2, max_results=2)
+    old_result = asyncio.run(old.candidates("migration", scope))
+    assert old_source.requested_limit is None
+    assert {item.item.id for item in old_result.fusion.candidates} == {"lexical-0", "lexical-1"}
+
+    new_source = ExtraSource((_extra(scope, semantic),))
+    balanced = HybridCandidatePlugin(
+        lexical, (new_source,), max_candidates=2, max_results=2,
+        allocation_policy="balanced",
+    )
+    result = asyncio.run(balanced.candidates("migration", scope))
+    assert new_source.requested_limit == 1
+    assert result.lexical_trace.returned_count == 1
+    assert result.fusion.trace.input_count == 2
+    assert {item.item.id for item in result.fusion.candidates} == {"lexical-0", "semantic-only"}
+
+
+def test_balanced_unused_capacity_flows_forward_without_starving_later_routes():
+    scope = MemoryScope("tenant-a")
+    lexical = LexicalCandidatePlugin(ManyLexicalEvidence(scope, 1), limit=8)
+    first = ExtraSource(())
+    second = ExtraSource((_extra(scope, _item()),))
+    plugin = HybridCandidatePlugin(
+        lexical, (first, second), max_candidates=6, max_results=6,
+        allocation_policy="balanced",
+    )
+    result = asyncio.run(plugin.candidates("migration", scope))
+    assert first.requested_limit == 2
+    assert second.requested_limit == 5
+    assert result.fusion.trace.input_count == 2
+
+
+def test_balanced_rejects_over_budget_and_foreign_scope():
+    scope = MemoryScope("tenant-a")
+    lexical = LexicalCandidatePlugin(ManyLexicalEvidence(scope, 4), limit=4)
+    for records, error in [
+        ((_extra(scope, _item()), _extra(scope, _item())), "candidate budget"),
+        ((_extra(MemoryScope("tenant-b"), _item()),), "another scope"),
+    ]:
+        plugin = HybridCandidatePlugin(
+            lexical, (ExtraSource(records),), max_candidates=2, max_results=2,
+            allocation_policy="balanced",
+        )
+        with pytest.raises(ScopeIsolationError, match=error):
+            asyncio.run(plugin.candidates("migration", scope))
+
+
+def test_balanced_requires_capacity_for_every_route():
+    scope = MemoryScope("tenant-a")
+    lexical = LexicalCandidatePlugin(ManyLexicalEvidence(scope, 1))
+    with pytest.raises(ValueError, match="one slot per source"):
+        HybridCandidatePlugin(
+            lexical, (ExtraSource(()),), max_candidates=1, max_results=1,
+            allocation_policy="balanced",
+        )
+
+
+def test_lexical_tightened_limit_cannot_expand_configured_limit():
+    scope = MemoryScope("tenant-a")
+    lexical = LexicalCandidatePlugin(ManyLexicalEvidence(scope, 4), limit=2)
+    assert len(asyncio.run(lexical.candidates("migration", scope, limit=1)).candidates) == 1
+    assert len(asyncio.run(lexical.candidates("migration", scope, limit=4)).candidates) == 2
+    with pytest.raises(ValueError, match="limit"):
+        asyncio.run(lexical.candidates("migration", scope, limit=True))
