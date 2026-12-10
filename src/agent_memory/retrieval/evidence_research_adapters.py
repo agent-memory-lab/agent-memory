@@ -361,6 +361,11 @@ class SQLiteVectorResearchRoute:
             bounded_text(source.event_id, "vector_source", 128)
             if len(source.text_sha256) != 64:
                 raise ValueError("source_text_hash_required")
+        # The validated source tuple contains frozen records and normalized
+        # immutable vectors. Reuse its exact digest for every query. If a host
+        # replaces the public source collection, never report the old revision.
+        self._initial_sources = self.sources
+        self._initial_revision = digest(self._initial_sources)
 
     async def retrieve(self, query, allowance):
         if query.valid_at is not None or query.known_at is not None:
@@ -374,8 +379,14 @@ class SQLiteVectorResearchRoute:
 
     def _retrieve(self, query, vector):
         # Rank vectors before loading bodies; unrelated sources need no hydration.
+        source_snapshot = self.sources
+        index_revision = (
+            self._initial_revision
+            if source_snapshot is self._initial_sources
+            else digest(source_snapshot)
+        )
         sources = {}
-        for source in self.sources:
+        for source in source_snapshot:
             score = sum(a * b for a, b in zip(vector, source.vector, strict=True))
             if score > 0:
                 sources[source.event_id] = (source, score)
@@ -417,7 +428,7 @@ class SQLiteVectorResearchRoute:
                     "coverage": "partial",
                     "semantic_candidates": len(scored),
                     "lexical_gate": False,
-                    "index_revision": digest(self.sources),
+                    "index_revision": index_revision,
                 },
             )
             return guard_delivery_snapshot(self.repository, connection, query, bundle)
