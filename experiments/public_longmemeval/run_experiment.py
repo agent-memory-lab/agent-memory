@@ -16,7 +16,7 @@ from experiments.public_longmemeval.extraction import ClaimGenerator, chunks
 from experiments.public_longmemeval.reader_context import (
     CORE_TOKEN_BUDGET, CORE_ITEM_LIMIT, LEGACY_CONTEXT_BYTES, ReaderContextError,
     core_reader_context, legacy_reader_context, legacy_pack, reader_contract,
-    source_labeled_context, answer_with_sources, answer_with_checks,
+    source_labeled_context, answer_with_sources, answer_with_checks, equal_evidence_context,
 )
 from experiments.public_longmemeval.public_retrieval import REPO_REVISION, sha, blind_sessions, BlindSession, bm25
 
@@ -24,11 +24,22 @@ ROOT = Path(__file__).resolve().parent
 ARMS = ('no-memory', 'bm25-raw-chunk', 'recent-raw-chunk', 'agent-memory')
 CONTEXT_BYTES = LEGACY_CONTEXT_BYTES  # Legacy raw-baseline cap only.
 
-def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=False):
+def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=False, evidence_budget_mode='legacy'):
     if sys.version_info < (3,13):
         raise RuntimeError('Requires installed Python 3.13+; nothing is installed automatically')
     if any(not (ROOT/"smoke"/name).is_file() for name in ("corpus.json", "query.json", "gold.evaluator-only.json")):
         raise RuntimeError("Optional sample is absent; run download_full and prepare_smoke explicitly first")
+    if evidence_budget_mode not in ('legacy', 'equal-estimated'):
+        raise ValueError('Unknown evidence budget mode')
+    contract = reader_contract(reader_version)
+    if evidence_budget_mode == 'equal-estimated':
+        contract['raw-baselines'] = {'mode': 'raw-whole-evidence/v1',
+            'budget_owner': 'raw_ranked_whole_item_packer',
+            'evidence_estimated_token_budget': CORE_TOKEN_BUDGET,
+            'item_limit': CORE_ITEM_LIMIT, 'partial_final_item_allowed': False}
+        contract['shared_estimated_evidence_cap'] = True
+        contract['comparison_note'] = ('Shared estimated evidence-content cap and item limit; '
+            'selection algorithms, framing, and actual model tokens may differ.')
     identity=core_identity()
     from agent_memory.retrieval.packing_policy import packing_contract
     packing = packing_contract(packing_version)
@@ -45,16 +56,17 @@ def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=Fal
     answer_calls = 8 if reader_version == 'v4' else 4
     return record,query,{'sessions':len(record['sessions']),'turns':sum(len(s['turns']) for s in record['sessions']),
                         'extraction_calls':parts,'answer_calls':answer_calls,'max_calls_needed':parts+answer_calls,'core_identity':identity,'input_artifacts':inputs,
-                        'dataset_revision':manifest['dataset_revision'],'reader_contract':reader_contract(reader_version),
+                        'dataset_revision':manifest['dataset_revision'],'reader_contract':contract, 'evidence_budget_mode':evidence_budget_mode,
                         'packing_contract':packing,'source_bound_claims':source_bound_claims}
 
 def pack(memories):
     """Compatibility alias for the legacy raw baseline; native delivery uses v2."""
     return legacy_pack(memories)
 
-async def experiment(client, output, *, reader_version='v2', packing_version='v2', source_bound_claims=False):
+async def experiment(client, output, *, reader_version='v2', packing_version='v2', source_bound_claims=False, evidence_budget_mode='legacy'):
     from experiments.public_longmemeval.transport import atomic_write_json
-    record,query,plan=verify(reader_version, packing_version, source_bound_claims=source_bound_claims)
+    record,query,plan=verify(reader_version, packing_version, source_bound_claims=source_bound_claims,
+        evidence_budget_mode=evidence_budget_mode)
     output.mkdir(parents=True,exist_ok=False)
     from agent_memory import MemoryScope
     from agent_memory.capture.policy import CaptureSanitizer
@@ -122,11 +134,12 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
             return {'id':x.source_id,'text':x.text,'source_ids':[sid], 'kind':'event',
                 'source_details':[{'source_id':sid,'occurred_at':x.occurred_at,
                     'roles':sorted({t['role'] for t in sessions[sid]['turns']}), 'speaker_scope':'mixed_transcript'}]}
-        await answer('no-memory',legacy_reader_context([]),0)
+        raw_context = equal_evidence_context if evidence_budget_mode == 'equal-estimated' else legacy_reader_context
+        await answer('no-memory',raw_context([]),0)
         started=time.monotonic();ranked=bm25(query['question'],raw,8)
-        await answer('bm25-raw-chunk',legacy_reader_context([item(byid[k]) for k in ranked]),time.monotonic()-started)
+        await answer('bm25-raw-chunk',raw_context([item(byid[k]) for k in ranked]),time.monotonic()-started)
         started=time.monotonic();recent=sorted(raw,key=lambda x:(x.occurred_at,x.source_id),reverse=True)[:8]
-        await answer('recent-raw-chunk',legacy_reader_context([item(x) for x in recent]),time.monotonic()-started)
+        await answer('recent-raw-chunk',raw_context([item(x) for x in recent]),time.monotonic()-started)
         await memory.initialize();initialized=True; adapter=AgentMemoryComparisonAdapter(memory);started=time.monotonic()
         for s in record['sessions']:
             for i,c in enumerate(chunks('\n'.join(t['role']+': '+t['content'] for t in s['turns']))):
@@ -191,7 +204,10 @@ def main():
                    help='v2 is stable; experimental v3/v4/v5 are independent of the reader version')
     p.add_argument('--source-bound-claims', action=argparse.BooleanOptionalAction, default=True,
                    help='require verbatim evidence and asserted modality before publishing extracted state')
-    args=p.parse_args();_,_,plan=verify(args.reader_version, args.packing_version, source_bound_claims=args.source_bound_claims)
+    p.add_argument('--evidence-budget-mode', choices=('legacy','equal-estimated'), default='legacy',
+                   help='Match estimated evidence cap and item limit without truncating raw items')
+    args=p.parse_args();_,_,plan=verify(args.reader_version, args.packing_version, source_bound_claims=args.source_bound_claims,
+        evidence_budget_mode=args.evidence_budget_mode)
     print(json.dumps(plan,ensure_ascii=False,indent=2))
     if args.command=='preflight': return
     from experiments.public_longmemeval.transport import Config, Client, prompt_api_key
@@ -208,7 +224,8 @@ def main():
     with Client(config,key,ROOT/'state') as client:
         client.accept_budget()
         asyncio.run(experiment(client,ROOT/'runs'/('run-'+datetime.now().strftime('%Y%m%d-%H%M%S')),
-            reader_version=args.reader_version, packing_version=args.packing_version, source_bound_claims=args.source_bound_claims))
+            reader_version=args.reader_version, packing_version=args.packing_version, source_bound_claims=args.source_bound_claims,
+            evidence_budget_mode=args.evidence_budget_mode))
     print('Saved answers and receipts. Run evaluate.py on the saved run directory for independent manual review.')
 if __name__=='__main__':
     try: main()
