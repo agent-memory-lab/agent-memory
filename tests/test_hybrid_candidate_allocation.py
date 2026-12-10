@@ -1,4 +1,5 @@
 """Synthetic candidate-level ablation; no embedding or model calls."""
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -55,9 +56,12 @@ class AdditionalSource:
         ]
 
 
-@pytest.mark.asyncio
-async def test_fixed_capacity_ablation_exposes_lexical_starvation():
-    lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+def test_fixed_capacity_ablation_exposes_lexical_starvation():
+    async def scenario():
+        lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+
+    asyncio.run(scenario())
+
     baseline_source, balanced_source = AdditionalSource(), AdditionalSource()
     baseline = await HybridCandidatePlugin(
         lexical, [baseline_source], max_candidates=4, max_results=4,
@@ -78,9 +82,12 @@ async def test_fixed_capacity_ablation_exposes_lexical_starvation():
     assert "semantic-0" in {c.item.id for c in balanced.fusion.candidates}
 
 
-@pytest.mark.asyncio
-async def test_unused_earlier_slots_flow_forward_within_total_cap():
-    lexical = LexicalCandidatePlugin(LexicalSource(1), limit=8)
+def test_unused_earlier_slots_flow_forward_within_total_cap():
+    async def scenario():
+        lexical = LexicalCandidatePlugin(LexicalSource(1), limit=8)
+
+    asyncio.run(scenario())
+
     first = AdditionalSource(size=1)
     second = AdditionalSource("ontology")
     result = await HybridCandidatePlugin(
@@ -95,10 +102,13 @@ async def test_unused_earlier_slots_flow_forward_within_total_cap():
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["scope", "overrun"])
-async def test_balanced_preserves_fail_closed_boundaries(bad):
-    lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+def test_balanced_preserves_fail_closed_boundaries(bad):
+    async def scenario():
+        lexical = LexicalCandidatePlugin(LexicalSource(4), limit=4)
+
+    asyncio.run(scenario())
+
     source = AdditionalSource(scope=OTHER if bad == "scope" else SCOPE,
                               overrun=bad == "overrun")
     with pytest.raises(ScopeIsolationError):
@@ -109,9 +119,12 @@ async def test_balanced_preserves_fail_closed_boundaries(bad):
     assert source.limits == [2]
 
 
-@pytest.mark.asyncio
-async def test_lexical_override_cannot_expand_configured_cap():
-    lexical = LexicalCandidatePlugin(LexicalSource(4), limit=2)
+def test_lexical_override_cannot_expand_configured_cap():
+    async def scenario():
+        lexical = LexicalCandidatePlugin(LexicalSource(4), limit=2)
+
+    asyncio.run(scenario())
+
     assert len((await lexical.candidates("keyword", SCOPE, limit=4)).candidates) == 2
     assert len((await lexical.candidates("keyword", SCOPE, limit=1)).candidates) == 1
     with pytest.raises(ValueError):
