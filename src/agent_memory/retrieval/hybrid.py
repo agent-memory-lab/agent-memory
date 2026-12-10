@@ -34,7 +34,11 @@ class HybridCandidateResult:
 
 
 class HybridCandidatePlugin:
-    """A separate candidate pipeline; the default memory recall stays unchanged."""
+    """A separate candidate pipeline; the default memory recall stays unchanged.
+
+    Balanced allocation reserves output slots for every configured source.
+    Unused capacity flows forward; no source is retried.
+    """
 
     def __init__(
         self,
@@ -43,6 +47,7 @@ class HybridCandidatePlugin:
         *,
         max_candidates: int = 256,
         max_results: int = 8,
+        candidate_allocation: str = "lexical_first",
     ) -> None:
         if len(additional_sources) > 4:
             raise ValueError("at most four additional candidate sources are supported")
@@ -50,6 +55,11 @@ class HybridCandidatePlugin:
             raise ValueError("max_candidates must be between 1 and 256")
         if isinstance(max_results, bool) or not isinstance(max_results, int) or not 1 <= max_results <= max_candidates:
             raise ValueError("max_results must be between 1 and max_candidates")
+        if candidate_allocation not in ("lexical_first", "balanced"):
+            raise ValueError("candidate_allocation must be lexical_first or balanced")
+        if candidate_allocation == "balanced" and max_candidates < 1 + len(additional_sources):
+            raise ValueError("balanced allocation requires at least one slot per source")
+        self._candidate_allocation = candidate_allocation
         self._lexical = lexical
         self._sources = tuple(additional_sources)
         self._max_candidates = max_candidates
@@ -58,19 +68,25 @@ class HybridCandidatePlugin:
     async def candidates(
         self, query_text: str, scope: MemoryScope
     ) -> HybridCandidateResult:
-        lexical_result = await self._lexical.candidates(query_text, scope)
+        balanced = self._candidate_allocation == "balanced"
+        lexical_cap = min(128, self._max_candidates // (1 + len(self._sources))) if balanced else self._max_candidates
+        if balanced:
+            lexical_result = await self._lexical.candidates(query_text, scope, limit=lexical_cap)
+        else:
+            lexical_result = await self._lexical.candidates(query_text, scope)
         combined = list(lexical_result.candidates)
-        if len(combined) > self._max_candidates:
+        if len(combined) > lexical_cap:
             raise ValueError("lexical source exceeded the candidate budget")
 
-        for source in self._sources:
+        for index, source in enumerate(self._sources):
             remaining = self._max_candidates - len(combined)
             if remaining == 0:
                 break
-            batch = await source.candidates(query_text, scope, limit=remaining)
+            cap = remaining // (len(self._sources) - index) if balanced else remaining
+            batch = await source.candidates(query_text, scope, limit=cap)
             if not isinstance(batch, Sequence) or isinstance(batch, (str, bytes)):
                 raise ScopeIsolationError("candidate source must return a bounded sequence")
-            if len(batch) > remaining:
+            if len(batch) > cap:
                 raise ScopeIsolationError("candidate source exceeded the candidate budget")
             for record in batch:
                 if not isinstance(record, ScopedRetrievalCandidate):

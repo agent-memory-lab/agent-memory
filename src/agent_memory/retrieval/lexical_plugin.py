@@ -49,15 +49,21 @@ class LexicalCandidatePlugin:
         )
 
     async def candidates(
-        self, query_text: str, scope: MemoryScope
+        self, query_text: str, scope: MemoryScope, *, limit: int | None = None
     ) -> LexicalSearchResult:
-        """Return ranked, evidence-linked candidates within a strict scope."""
+        """Return ranked candidates; a host may tighten the configured output cap."""
+        if limit is not None:
+            if type(limit) is not int or not 1 <= limit <= 128:
+                raise ValueError("limit must be between 1 and 128")
+            if type(self._limit) is not int or not 1 <= self._limit <= 128:
+                raise ValueError("configured limit must be between 1 and 128")
+        effective_limit = self._limit if limit is None else min(self._limit, limit)
         return await asyncio.to_thread(
             scoped_lexical_candidates,
             query_text,
             scope,
             self._source,
-            limit=self._limit,
+            limit=effective_limit,
             max_items=self._max_items,
             max_item_chars=self._max_item_chars,
         )
