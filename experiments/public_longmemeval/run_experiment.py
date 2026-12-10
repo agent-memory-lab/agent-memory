@@ -17,6 +17,7 @@ from experiments.public_longmemeval.reader_context import (
     CORE_TOKEN_BUDGET, CORE_ITEM_LIMIT, LEGACY_CONTEXT_BYTES, ReaderContextError,
     core_reader_context, legacy_reader_context, legacy_pack, reader_contract,
     source_labeled_context, answer_with_sources, answer_with_checks, equal_evidence_context,
+    equal_budget_raw_chunks, EQUAL_RAW_CHUNK_TOKENS,
 )
 from experiments.public_longmemeval.public_retrieval import REPO_REVISION, sha, blind_sessions, BlindSession, bm25
 
@@ -36,7 +37,11 @@ def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=Fal
         contract['raw-baselines'] = {'mode': 'raw-whole-evidence/v1',
             'budget_owner': 'raw_ranked_whole_item_packer',
             'evidence_estimated_token_budget': CORE_TOKEN_BUDGET,
-            'item_limit': CORE_ITEM_LIMIT, 'partial_final_item_allowed': False}
+            'item_limit': CORE_ITEM_LIMIT, 'partial_final_item_allowed': False,
+            'raw_chunk_estimated_token_cap': EQUAL_RAW_CHUNK_TOKENS,
+            'raw_chunk_policy': 'contiguous_character_windows_with_date_prefix_before_ranking'}
+        if reader_version in ('v3', 'v4'):
+            contract['raw-baselines']['source_framing'] = 'applied after whole-item text selection'
         contract['shared_estimated_evidence_cap'] = True
         contract['comparison_note'] = ('Shared estimated evidence-content cap and item limit; '
             'selection algorithms, framing, and actual model tokens may differ.')
@@ -125,8 +130,16 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
         result['arms'][name].update(status='completed',hypothesis=answer,answer_seconds=time.monotonic()-started)
         checkpoint()
     try:
-        raw=[BlindSession(s['source_id']+f'-part-{i:03d}',s['occurred_at'],'['+s['occurred_at']+'] '+c)
-          for s in record['sessions'] for i,c in enumerate(chunks('\n'.join(t['role']+': '+t['content'] for t in s['turns'])))]
+        def raw_chunks(session):
+            text = '\n'.join(t['role']+': '+t['content'] for t in session['turns'])
+            prefix = '['+session['occurred_at']+'] '
+            if evidence_budget_mode == 'equal-estimated':
+                yield from equal_budget_raw_chunks(text, prefix=prefix)
+            else:
+                for part in chunks(text):
+                    yield prefix + part
+        raw=[BlindSession(s['source_id']+f'-part-{i:03d}',s['occurred_at'],c)
+          for s in record['sessions'] for i,c in enumerate(raw_chunks(s))]
         byid={x.source_id:x for x in raw}
         sessions = {s['source_id']: s for s in record['sessions']}
         def item(x):
