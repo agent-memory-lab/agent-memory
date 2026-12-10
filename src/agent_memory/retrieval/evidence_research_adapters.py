@@ -342,30 +342,39 @@ class SQLiteVectorResearchRoute:
             or type(embedder.spec) is not SemanticVectorSpec
         ):
             raise ValueError("typed_vector_adapter_required")
+        self.repository, self.embedder = repository, embedder
+        self.model_calls_per_search = getattr(embedder, "model_calls_per_search", None)
+        if self.model_calls_per_search not in (0, 1):
+            raise ValueError("bounded_embedder_call_declaration_required")
+        self.sources = sources
+
+    @property
+    def sources(self) -> tuple[VectorSource, ...]:
+        return self._source_snapshot[0]
+
+    @sources.setter
+    def sources(self, sources: tuple[VectorSource, ...]) -> None:
+        """Validate and publish an immutable source/revision pair as one snapshot."""
+        dimension = self.embedder.spec.dimension
         if (
             type(sources) is not tuple
             or len(sources) > 4096
             or any(type(s) is not VectorSource for s in sources)
-            or len({s.event_id for s in sources}) != len(sources)
-            or len(sources) * embedder.spec.dimension > 1048576
+            or len(sources) * dimension > 1048576
         ):
             raise ValueError("bounded_unique_vector_sources_required")
-        self.repository, self.embedder = repository, embedder
-        self.sources = tuple(
-            replace(s, vector=_vector(s.vector, embedder.spec.dimension)) for s in sources
-        )
-        self.model_calls_per_search = getattr(embedder, "model_calls_per_search", None)
-        if self.model_calls_per_search not in (0, 1):
-            raise ValueError("bounded_embedder_call_declaration_required")
         for source in sources:
             bounded_text(source.event_id, "vector_source", 128)
-            if len(source.text_sha256) != 64:
+            if type(source.text_sha256) is not str or len(source.text_sha256) != 64:
                 raise ValueError("source_text_hash_required")
-        # The validated source tuple contains frozen records and normalized
-        # immutable vectors. Reuse its exact digest for every query. If a host
-        # replaces the public source collection, never report the old revision.
-        self._initial_sources = self.sources
-        self._initial_revision = digest(self._initial_sources)
+        if len({s.event_id for s in sources}) != len(sources):
+            raise ValueError("bounded_unique_vector_sources_required")
+        normalized = tuple(
+            replace(s, vector=_vector(s.vector, dimension)) for s in sources
+        )
+        # Compute once per successful publication, not once per query. Do not
+        # keep a second permanent reference to a replaced source collection.
+        self._source_snapshot = (normalized, digest(normalized))
 
     async def retrieve(self, query, allowance):
         if query.valid_at is not None or query.known_at is not None:
@@ -379,12 +388,7 @@ class SQLiteVectorResearchRoute:
 
     def _retrieve(self, query, vector):
         # Rank vectors before loading bodies; unrelated sources need no hydration.
-        source_snapshot = self.sources
-        index_revision = (
-            self._initial_revision
-            if source_snapshot is self._initial_sources
-            else digest(source_snapshot)
-        )
+        source_snapshot, index_revision = self._source_snapshot
         sources = {}
         for source in source_snapshot:
             score = sum(a * b for a, b in zip(vector, source.vector, strict=True))
