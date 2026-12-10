@@ -2,6 +2,7 @@ import unittest
 
 from experiments.public_longmemeval.reader_context import (
     ReaderContextError, equal_evidence_context, legacy_reader_context,
+    equal_budget_raw_chunks, EQUAL_RAW_CHUNK_TOKENS, source_labeled_context,
 )
 from agent_memory.retrieval.packing import token_estimate
 
@@ -43,6 +44,40 @@ class EqualEvidenceContextTests(unittest.TestCase):
                 equal_evidence_context(items, item_limit=limit)
         with self.assertRaises(ReaderContextError):
             equal_evidence_context([{'text': ''}])
+
+    def test_budget_chunks_preserve_long_mixed_transcript(self):
+        prefix = '[2026-01-01T00:00:00+00:00] '
+        for text in ('x' * 9000, '中文🙂abc' * 1600, 'abc', ''):
+            with self.subTest(length=len(text)):
+                windows = list(equal_budget_raw_chunks(text, prefix=prefix))
+                self.assertEqual(''.join(w[len(prefix):] for w in windows), text)
+                self.assertTrue(all(w.startswith(prefix) for w in windows))
+                self.assertTrue(all(0 < token_estimate(w) <= EQUAL_RAW_CHUNK_TOKENS
+                                    for w in windows))
+                if text:
+                    self.assertTrue(windows)
+        windows = list(equal_budget_raw_chunks('x' * 9000, prefix=prefix))
+        packed = equal_evidence_context([{'text': w} for w in windows])
+        self.assertGreaterEqual(len(packed.delivered), 4)
+        self.assertEqual(packed.diagnostics['partial_count'], 0)
+
+    def test_budget_chunks_prefix_and_invalid_budget(self):
+        self.assertEqual(list(equal_budget_raw_chunks('abcde', prefix='界',
+                                                     token_budget=2)),
+                         ['界abcd', '界e'])
+        with self.assertRaises(ReaderContextError):
+            list(equal_budget_raw_chunks('界', prefix='界', token_budget=1))
+        with self.assertRaises(ReaderContextError):
+            list(equal_budget_raw_chunks('abc', token_budget=True))
+
+    def test_source_framing_keeps_equal_protocol_identity(self):
+        row = {'id': 'chunk', 'text': 'Original evidence', 'kind': 'event',
+               'source_ids': ['session']}
+        packed = source_labeled_context(equal_evidence_context([row]))
+        self.assertEqual(packed.diagnostics['mode'], 'raw-whole-selected-source-bound/v3')
+        self.assertEqual(packed.diagnostics['base_selection_mode'], 'raw-whole-evidence/v1')
+        self.assertEqual(packed.delivered[0]['text'], row['text'])
+        self.assertTrue(packed.diagnostics['shared_estimated_evidence_cap'])
 
     def test_legacy_still_clips(self):
         result = legacy_reader_context([{'text': 'x' * 100}], byte_budget=32)
