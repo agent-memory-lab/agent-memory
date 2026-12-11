@@ -563,7 +563,7 @@ def pack_native_evidence(
     heuristics, not answer-completeness or truth judgments.
     """
     policy = _packing_policy(version)
-    revision_id = _current_revision(query, ranked) if version == "v2" else None
+    revision_id = _current_revision(query, ranked) if version in ("v2", "v2-atomic") else None
     if passages is not None and (version != "v5" or passages.query_binding != query_key(query)):
         raise ValueError("passage ranking must bind the same v5 query")
     plan = coverage_plan(query.text, ranked, requirements) if policy.coverage_reservations else None
@@ -748,7 +748,13 @@ def pack_native_evidence(
             continue
         located = any(key in item.metadata for key in ("source_span", "lexical_chunk_id"))
         if item.kind == MemoryKind.EVENT and located:
-            variants = _indexed_event_variants(item, variant_query, searches=searches) if searches else _indexed_event_variants(item, variant_query)
+            if version == "v2-atomic":
+                # Do not create shorter alternatives. A whole indexed parent
+                # may already be a source fragment; this is not a whole-turn
+                # guarantee. Infeasible parents are skipped, never sliced.
+                variants = (item,) if _indexed_event_span(item) is not None else ()
+            else:
+                variants = _indexed_event_variants(item, variant_query, searches=searches) if searches else _indexed_event_variants(item, variant_query)
         else:
             # One initial-budget excerpt of each legacy complete source. Only
             # bounded indexed chunks get multiple precomputed variants.

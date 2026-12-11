@@ -21,6 +21,19 @@ from time import perf_counter
 
 PROTOCOL = "longmemeval-s-cleaned/development-matched-content/2"
 ARMS = ("bm25-window", "native-default-no-model")
+ABLATION_PROTOCOL = "longmemeval-s-cleaned/development-matched-content/4-atomic"
+ATOMIC_ARM = "native-packing-v2-atomic-no-model"
+
+
+def arms_for_run(run):
+    if run["protocol"] == PROTOCOL:
+        if run.get("packing_versions", ["v2"]) != ["v2"]:
+            raise ValueError("default protocol packing mismatch")
+        return ARMS
+    if run["protocol"] == ABLATION_PROTOCOL and run.get("packing_versions") == ["v2", "v2-atomic"]:
+        return (*ARMS, ATOMIC_ARM)
+    raise ValueError("unsupported packing protocol")
+
 ITEM_LIMIT = 10
 TOKEN_BUDGET = 2048
 CHUNK_BUDGET = 512
@@ -128,13 +141,13 @@ def bm25_arm(question, windows):
             "retrieval_seconds": perf_counter() - started}
 
 
-async def native_arm(question, windows, database):
+async def native_arm(question, windows, database, *, packing_version="v2"):
     from agent_memory.composition import build_local_kernel
     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
     from agent_memory.retrieval.packing import token_estimate
     from .reader_context import core_reader_context
     scope = MemoryScope("public-development-retrieval", session_id="one-case")
-    kernel = build_local_kernel(database, require_delivery_guard=True)
+    kernel = build_local_kernel(database, require_delivery_guard=True, packing_version=packing_version)
     source_map = {}
     started = perf_counter()
     try:
@@ -202,7 +215,7 @@ def write_new(path, value):
         stream.write("\n")
 
 
-async def retrieve(prepared, output):
+async def retrieve(prepared, output, *, include_packing_atomic=False):
     from .core import core_identity
     from .public_retrieval import sha, DATASET_REVISION, DATASET_SHA256
     selected, manifest_hash = pinned_inputs(prepared)
@@ -227,9 +240,13 @@ async def retrieve(prepared, output):
             native = await native_arm(query["question"], windows, Path(tmp) / f"case-{index}.sqlite3")
             for arm, row in zip(ARMS, (baseline, native), strict=True):
                 rows.append({"case_id": cid, "arm": arm, **row})
+            if include_packing_atomic:
+                variant = await native_arm(query["question"], windows, Path(tmp) / f"case-{index}-atomic.sqlite3", packing_version="v2-atomic")
+                rows.append({"case_id": cid, "arm": ATOMIC_ARM, **variant})
             print(json.dumps({"completed_cases": index + 1}), flush=True)
     # No corpus text, question, answer, source body or original dataset ID in output.
-    write_new(output, {"protocol": PROTOCOL, "dataset_revision": DATASET_REVISION,
+    write_new(output, {"protocol": ABLATION_PROTOCOL if include_packing_atomic else PROTOCOL,
+        "packing_versions": ["v2", "v2-atomic"] if include_packing_atomic else ["v2"], "dataset_revision": DATASET_REVISION,
         "dataset_sha256": DATASET_SHA256, "prepared_manifest_sha256": manifest_hash,
         "core_identity": identity, "runner_sha256": sha(Path(__file__)),
         "python": platform.python_version(), "platform": platform.platform(),
@@ -245,13 +262,14 @@ def percentile(values, q):
 
 def score_rows(run, gold):
     from .public_retrieval import metrics
-    if (run["protocol"] != PROTOCOL or run["split"] != "development" or
+    active_arms = arms_for_run(run)
+    if (run["split"] != "development" or
             run["cases"] != len(gold) or run["item_limit"] != ITEM_LIMIT or
             run["estimated_content_token_cap"] != TOKEN_BUDGET or
             run["window_token_cap"] != CHUNK_BUDGET or
             any(run[key] != 0 for key in ("model_calls", "model_tokens", "model_api_cost_usd"))):
         raise ValueError("run protocol mismatch")
-    expected = {(cid, arm) for cid in gold for arm in ARMS}
+    expected = {(cid, arm) for cid in gold for arm in active_arms}
     seen = set()
     results, timing, tokens = defaultdict(list), defaultdict(list), defaultdict(list)
     strata = defaultdict(list)
@@ -304,7 +322,7 @@ def score_rows(run, gold):
             raise ValueError("empty scored cohort")
         return {"scored": len(rows), **{key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}}
     arms = {}
-    for arm in ARMS:
+    for arm in active_arms:
         query_times, cold_times = zip(*timing[arm], strict=True)
         arms[arm] = {**aggregate(results[arm]), "abstention_not_scored": len(gold) - len(results[arm]),
             "query_p50_s": percentile(query_times, .5), "query_p95_s": percentile(query_times, .95),
@@ -314,7 +332,11 @@ def score_rows(run, gold):
     return {"arms": arms, "paired_case_deltas": [{"case_id": cid,
         "delta": {key: paired[(cid, ARMS[1])][key] - paired[(cid, ARMS[0])][key]
                   for key in paired[(cid, ARMS[0])]}} for cid in sorted(gold)
-        if not gold[cid]["abstention"]]}
+        if not gold[cid]["abstention"]],
+        **({"packing_atomic_vs_v2_case_deltas": [{"case_id": cid,
+            "delta": {key: paired[(cid, ATOMIC_ARM)][key] - paired[(cid, ARMS[1])][key]
+                      for key in paired[(cid, ARMS[1])]}} for cid in sorted(gold)
+            if not gold[cid]["abstention"]]} if ATOMIC_ARM in active_arms else {})}
 
 
 def score(prepared, results, output, data):
@@ -354,13 +376,15 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--prepared", type=Path, required=True)
         p.add_argument("--output", type=Path, required=True)
+        if name == "retrieve":
+            p.add_argument("--include-packing-atomic", action="store_true", help="Add a separate same-budget v2-atomic policy arm")
         if name == "score":
             p.add_argument("--results", type=Path, required=True)
             p.add_argument("--data", type=Path, required=True,
                            help="Pinned raw dataset; evaluator only, never passed to retrieve")
     args = parser.parse_args()
     if args.command == "retrieve":
-        asyncio.run(retrieve(args.prepared, args.output))
+        asyncio.run(retrieve(args.prepared, args.output, include_packing_atomic=args.include_packing_atomic))
     else:
         score(args.prepared, args.results, args.output, args.data)
 

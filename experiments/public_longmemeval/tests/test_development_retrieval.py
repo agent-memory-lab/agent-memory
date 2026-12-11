@@ -77,6 +77,19 @@ class EvidenceContracts(unittest.TestCase):
         self.assertEqual(report["arms"][dev.ARMS[1]]["gold_sessions_fully_delivered"], 0)
         self.assertEqual(report["arms"][dev.ARMS[1]]["abstention_not_scored"], 1)
         self.assertEqual(len(report["paired_case_deltas"]), 1)
+        ablation = copy.deepcopy(run)
+        ablation["protocol"] = dev.ABLATION_PROTOCOL
+        ablation["packing_versions"] = ["v2", "v2-atomic"]
+        ablation["rows"].extend({**row, "arm": dev.ATOMIC_ARM} for row in run["rows"] if row["arm"] == dev.ARMS[1])
+        result = dev.score_rows(ablation, gold)
+        self.assertEqual(result["arms"][dev.ATOMIC_ARM], result["arms"][dev.ARMS[1]])
+        self.assertTrue(all(value == 0 for value in result["packing_atomic_vs_v2_case_deltas"][0]["delta"].values()))
+        invalid = copy.deepcopy(ablation); invalid["packing_versions"] = ["v2-atomic"]
+        with self.assertRaises(ValueError):
+            dev.score_rows(invalid, gold)
+        ablation["rows"].pop()
+        with self.assertRaises(ValueError):
+            dev.score_rows(ablation, gold)
         missing = copy.deepcopy(run); missing["rows"].pop()
         with self.assertRaises(ValueError):
             dev.score_rows(missing, gold)
@@ -98,6 +111,10 @@ class NativeIntegration(unittest.IsolatedAsyncioTestCase):
         baseline = dev.bm25_arm(question, pool)
         with tempfile.TemporaryDirectory() as tmp:
             native = await dev.native_arm(question, pool, Path(tmp) / "memory.db")
+            variant = await dev.native_arm(question, pool, Path(tmp) / "atomic.db", packing_version="v2-atomic")
+        self.assertIn("session-0000", variant["ranking"])
+        self.assertEqual(baseline["session_window_chars"], variant["session_window_chars"])
+        self.assertLessEqual(variant["estimated_content_tokens"], dev.TOKEN_BUDGET)
         self.assertEqual(baseline["ranking"][0], "session-0000")
         self.assertIn("session-0000", native["ranking"])
         self.assertEqual(baseline["session_window_chars"], native["session_window_chars"])
@@ -118,3 +135,24 @@ class NativeIntegration(unittest.IsolatedAsyncioTestCase):
                     "session_window_chars", "delivered_window_chars"):
             self.assertEqual(first[key], second[key])
         self.assertTrue(first["ranking"])
+
+    async def test_atomic_indexed_parents_skip_narrowed_variants(self):
+        from unittest.mock import patch
+        from agent_memory.retrieval import packing
+        record = {"case_id": "synthetic-atomic", "sessions": [
+            {"source_id": f"session-{i:04d}", "occurred_at": "2025-01-01T00:00:00+00:00",
+             "turns": [{"role": "user", "content": f"Orchid caretaker record {i}. " + "A separate detail about gardening. " * 35}]}
+            for i in range(12)
+        ]}
+        pool = dev.make_windows(record)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(packing, "_indexed_event_variants", wraps=packing._indexed_event_variants) as probe:
+                baseline = await dev.native_arm("orchid caretaker", pool, Path(tmp) / "baseline.db")
+                self.assertGreater(probe.call_count, 0)
+            with patch.object(packing, "_indexed_event_variants", side_effect=AssertionError("atomic policy narrowed an indexed parent")):
+                atomic = await dev.native_arm("orchid caretaker", pool, Path(tmp) / "atomic.db", packing_version="v2-atomic")
+        self.assertTrue(baseline["ranking"])
+        self.assertTrue(atomic["ranking"])
+        self.assertEqual(baseline["session_window_chars"], atomic["session_window_chars"])
+        self.assertLessEqual(atomic["estimated_content_tokens"], dev.TOKEN_BUDGET)
+        self.assertLessEqual(atomic["delivered_items"], dev.ITEM_LIMIT)
