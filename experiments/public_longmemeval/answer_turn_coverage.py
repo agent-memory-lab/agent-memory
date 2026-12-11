@@ -80,7 +80,7 @@ def turn_coverage(row, windows, labels):
 
 def score_answer_turns(data, selected, run, gold):
     from .public_retrieval import DATASET_SHA256, sha, stable, timestamp
-    from .development_retrieval import make_windows, ARMS
+    from .development_retrieval import make_windows, ARMS, window_mode_for_run
 
     if sha(data) != DATASET_SHA256:
         raise ValueError("raw evaluator dataset does not match pinned bytes")
@@ -106,7 +106,7 @@ def score_answer_turns(data, selected, run, gold):
                      "turns": [{"role": t["role"], "content": t["content"]}
                                for t in turns if t["role"] in {"user", "assistant"}]}
                     for index, (date, turns) in enumerate(zip(raw["haystack_dates"], raw["haystack_sessions"], strict=True))]
-        windows = make_windows({"case_id": cid, "sessions": sessions})
+        windows = make_windows({"case_id": cid, "sessions": sessions}, window_mode=window_mode_for_run(run))
         results = {arm: turn_coverage(rows[(cid, arm)], windows, labels) for arm in ARMS}
         if gold[cid]["abstention"]:
             abstention += 1

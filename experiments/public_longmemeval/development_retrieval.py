@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 import json
@@ -20,6 +21,8 @@ import tempfile
 from time import perf_counter
 
 PROTOCOL = "longmemeval-s-cleaned/development-matched-content/2"
+ALIGNED_PROTOCOL = "longmemeval-s-cleaned/development-matched-content/5-turn-aligned"
+WINDOW_MODES = ("raw", "turn-aligned")
 ARMS = ("bm25-window", "native-default-no-model")
 ITEM_LIMIT = 10
 TOKEN_BUDGET = 2048
@@ -84,15 +87,62 @@ def evidence_result(items, windows, estimator):
             "window_spans": dict(spans)}
 
 
-def make_windows(record):
+def window_mode_for_run(run):
+    mode = run.get("window_mode", "raw")
+    if (run["protocol"], mode) not in ((PROTOCOL, "raw"), (ALIGNED_PROTOCOL, "turn-aligned")):
+        raise ValueError("window mode/protocol mismatch")
+    return mode
+
+
+def turn_aligned_chunks(turns, *, prefix, token_budget):
+    """Lossless greedy windows; prefer structured turn boundaries to hard cuts.
+
+    The separator belongs to the next turn. Oversized turns still split.
+    Boundaries derive from role/content records, not textual speaker headers.
+    """
+    if type(token_budget) is not int or token_budget < 1:
+        raise ValueError("invalid chunk budget")
+    parts = [turn["role"] + ": " + turn["content"] for turn in turns]
+    text = "\n".join(parts)
+    boundaries, cursor = [], 0
+    for part in parts[:-1]:
+        cursor += len(part)
+        boundaries.append(cursor)
+        cursor += 1
+    pa = sum(ch.isascii() for ch in prefix)
+    pn = len(prefix) - pa
+    start = 0
+    while start < len(text):
+        a, n, end = pa, pn, start
+        while end < len(text):
+            ascii_char = text[end].isascii()
+            na, nn = a + ascii_char, n + (not ascii_char)
+            if (na + 3) // 4 + nn > token_budget:
+                break
+            a, n, end = na, nn, end + 1
+        if end == start:
+            raise ValueError("chunk prefix leaves no content room")
+        if end < len(text):
+            j = bisect_right(boundaries, end) - 1
+            if j >= 0 and boundaries[j] > start:
+                end = boundaries[j]
+        yield prefix + text[start:end]
+        start = end
+
+
+def make_windows(record, *, window_mode="raw"):
     from .public_retrieval import blind_sessions
     from .reader_context import equal_budget_raw_chunks
+    if window_mode not in WINDOW_MODES:
+        raise ValueError("unknown window mode")
     windows = {}
-    for session in blind_sessions(record):
+    for session, raw in zip(blind_sessions(record), record["sessions"], strict=True):
         prefix = f"[{session.occurred_at}] "
         cursor = 0
-        for i, body in enumerate(equal_budget_raw_chunks(
-                session.text, prefix=prefix, token_budget=CHUNK_BUDGET)):
+        chunks = (turn_aligned_chunks(raw["turns"], prefix=prefix, token_budget=CHUNK_BUDGET)
+                  if window_mode == "turn-aligned" else
+                  equal_budget_raw_chunks(session.text, prefix=prefix, token_budget=CHUNK_BUDGET))
+        for i, body in enumerate(chunks):
             wid = f"{session.source_id}-part-{i:04d}"
             if wid in windows:
                 raise ValueError("duplicate window identity")
@@ -202,7 +252,9 @@ def write_new(path, value):
         stream.write("\n")
 
 
-async def retrieve(prepared, output):
+async def retrieve(prepared, output, *, window_mode="raw"):
+    if window_mode not in WINDOW_MODES:
+        raise ValueError("unknown window mode")
     from .core import core_identity
     from .public_retrieval import sha, DATASET_REVISION, DATASET_SHA256
     selected, manifest_hash = pinned_inputs(prepared)
@@ -222,14 +274,15 @@ async def retrieve(prepared, output):
             query = queries[cid]
             if set(query) != {"case_id", "question", "question_date"}:
                 raise ValueError("unexpected query fields")
-            windows = make_windows(corpus.pop(cid))
+            windows = make_windows(corpus.pop(cid), window_mode=window_mode)
             baseline = bm25_arm(query["question"], windows)
             native = await native_arm(query["question"], windows, Path(tmp) / f"case-{index}.sqlite3")
             for arm, row in zip(ARMS, (baseline, native), strict=True):
                 rows.append({"case_id": cid, "arm": arm, **row})
             print(json.dumps({"completed_cases": index + 1}), flush=True)
     # No corpus text, question, answer, source body or original dataset ID in output.
-    write_new(output, {"protocol": PROTOCOL, "dataset_revision": DATASET_REVISION,
+    write_new(output, {"protocol": ALIGNED_PROTOCOL if window_mode == "turn-aligned" else PROTOCOL,
+        "window_mode": window_mode, "dataset_revision": DATASET_REVISION,
         "dataset_sha256": DATASET_SHA256, "prepared_manifest_sha256": manifest_hash,
         "core_identity": identity, "runner_sha256": sha(Path(__file__)),
         "python": platform.python_version(), "platform": platform.platform(),
@@ -245,7 +298,8 @@ def percentile(values, q):
 
 def score_rows(run, gold):
     from .public_retrieval import metrics
-    if (run["protocol"] != PROTOCOL or run["split"] != "development" or
+    window_mode_for_run(run)
+    if (run["split"] != "development" or
             run["cases"] != len(gold) or run["item_limit"] != ITEM_LIMIT or
             run["estimated_content_token_cap"] != TOKEN_BUDGET or
             run["window_token_cap"] != CHUNK_BUDGET or
@@ -341,6 +395,7 @@ def score(prepared, results, output, data):
             "BM25 builds term statistics during each query; native ingestion measured separately.",
             "Query latency includes evidence validation and coverage-record construction; not service-only latency.",
             "Gold session-window coverage includes repeated date prefixes; answer-turn diagnostic excludes them.",
+            "Cross-window-mode comparisons use original session/turn metrics; repeated-prefix window totals differ. Compare latency only on the same runner.",
             "Answer-turn completeness measures labelled message content, not answer substrings or QA correctness; missing or unusable labels are reported separately.",
             "Official history preserved without question-date cutoff; no causal time-axis claim.",
             "Stable source IDs remove random identity tie-breaks; live ingestion and query clocks are not frozen.",
@@ -354,13 +409,15 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--prepared", type=Path, required=True)
         p.add_argument("--output", type=Path, required=True)
+        if name == "retrieve":
+            p.add_argument("--window-mode", choices=WINDOW_MODES, default="raw")
         if name == "score":
             p.add_argument("--results", type=Path, required=True)
             p.add_argument("--data", type=Path, required=True,
                            help="Pinned raw dataset; evaluator only, never passed to retrieve")
     args = parser.parse_args()
     if args.command == "retrieve":
-        asyncio.run(retrieve(args.prepared, args.output))
+        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode))
     else:
         score(args.prepared, args.results, args.output, args.data)
 
