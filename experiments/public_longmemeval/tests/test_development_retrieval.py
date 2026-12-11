@@ -77,6 +77,19 @@ class EvidenceContracts(unittest.TestCase):
         self.assertEqual(report["arms"][dev.ARMS[1]]["gold_sessions_fully_delivered"], 0)
         self.assertEqual(report["arms"][dev.ARMS[1]]["abstention_not_scored"], 1)
         self.assertEqual(len(report["paired_case_deltas"]), 1)
+        ablation = copy.deepcopy(run)
+        ablation["protocol"] = dev.ABLATION_PROTOCOL
+        ablation["packing_versions"] = ["v2", "v5"]
+        ablation["rows"].extend({**row, "arm": dev.V5_ARM} for row in run["rows"] if row["arm"] == dev.ARMS[1])
+        result = dev.score_rows(ablation, gold)
+        self.assertEqual(result["arms"][dev.V5_ARM], result["arms"][dev.ARMS[1]])
+        self.assertTrue(all(value == 0 for value in result["packing_v5_vs_v2_case_deltas"][0]["delta"].values()))
+        invalid = copy.deepcopy(ablation); invalid["packing_versions"] = ["v5"]
+        with self.assertRaises(ValueError):
+            dev.score_rows(invalid, gold)
+        ablation["rows"].pop()
+        with self.assertRaises(ValueError):
+            dev.score_rows(ablation, gold)
         missing = copy.deepcopy(run); missing["rows"].pop()
         with self.assertRaises(ValueError):
             dev.score_rows(missing, gold)
@@ -98,6 +111,10 @@ class NativeIntegration(unittest.IsolatedAsyncioTestCase):
         baseline = dev.bm25_arm(question, pool)
         with tempfile.TemporaryDirectory() as tmp:
             native = await dev.native_arm(question, pool, Path(tmp) / "memory.db")
+            variant = await dev.native_arm(question, pool, Path(tmp) / "v5.db", packing_version="v5")
+        self.assertIn("session-0000", variant["ranking"])
+        self.assertEqual(baseline["session_window_chars"], variant["session_window_chars"])
+        self.assertLessEqual(variant["estimated_content_tokens"], dev.TOKEN_BUDGET)
         self.assertEqual(baseline["ranking"][0], "session-0000")
         self.assertIn("session-0000", native["ranking"])
         self.assertEqual(baseline["session_window_chars"], native["session_window_chars"])

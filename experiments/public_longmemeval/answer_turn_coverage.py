@@ -80,7 +80,9 @@ def turn_coverage(row, windows, labels):
 
 def score_answer_turns(data, selected, run, gold):
     from .public_retrieval import DATASET_SHA256, sha, stable, timestamp
-    from .development_retrieval import make_windows, ARMS
+    from .development_retrieval import make_windows, arms_for_run
+
+    active_arms = arms_for_run(run)
 
     if sha(data) != DATASET_SHA256:
         raise ValueError("raw evaluator dataset does not match pinned bytes")
@@ -107,7 +109,7 @@ def score_answer_turns(data, selected, run, gold):
                                for t in turns if t["role"] in {"user", "assistant"}]}
                     for index, (date, turns) in enumerate(zip(raw["haystack_dates"], raw["haystack_sessions"], strict=True))]
         windows = make_windows({"case_id": cid, "sessions": sessions})
-        results = {arm: turn_coverage(rows[(cid, arm)], windows, labels) for arm in ARMS}
+        results = {arm: turn_coverage(rows[(cid, arm)], windows, labels) for arm in active_arms}
         if gold[cid]["abstention"]:
             abstention += 1
         elif unusable:
@@ -127,7 +129,7 @@ def score_answer_turns(data, selected, run, gold):
 
     arms = {arm: {**aggregate(by_arm[arm]),
                   "by_type": {kind: aggregate(values) for (a, kind), values in by_type.items() if a == arm}}
-            for arm in ARMS}
+            for arm in active_arms}
     return {"metric": "case-macro/labelled-turn-body-coverage/1", "arms": arms,
             "abstention_not_scored": abstention, "missing_labels_not_scored": missing,
             "unusable_labels_not_scored": unusable_cases, "per_case": per_case}
