@@ -1,0 +1,51 @@
+name: Public development candidate attribution
+on:
+  push:
+    branches: [codex/public-candidate-attribution-20261211]
+permissions:
+  contents: read
+concurrency:
+  group: public-development-retrieval
+  cancel-in-progress: false
+jobs:
+  development:
+    if: github.ref == 'refs/heads/codex/public-candidate-attribution-20261211'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Contract and actual kernel integration tests
+        run: python -m unittest experiments.public_longmemeval.tests.test_candidate_attribution -v
+      - name: Download pinned dataset
+        run: python -m experiments.public_longmemeval.download_full
+      - name: Prepare frozen artifacts
+        run: |
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Collect exact candidate spans without gold or models
+        run: |
+          mkdir "$RUNNER_TEMP/attribution"
+          python -m experiments.public_longmemeval.candidate_attribution retrieve \
+            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/attribution/rankings.json"
+      - name: Score candidate availability vs actual delivery
+        run: |
+          python -m experiments.public_longmemeval.candidate_attribution score \
+            --prepared "$RUNNER_TEMP/prepared" --results "$RUNNER_TEMP/attribution/rankings.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/attribution/summary.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-development-candidate-attribution-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/attribution/rankings.json
+            ${{ runner.temp }}/attribution/summary.json
+          if-no-files-found: error
+          retention-days: 7
