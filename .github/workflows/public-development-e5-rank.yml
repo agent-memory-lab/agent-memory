@@ -1,0 +1,63 @@
+name: Public development E5 rank-only ablation
+on:
+  push:
+    branches: [codex/public-e5-rank-ablation-20261211]
+permissions:
+  contents: read
+concurrency:
+  group: public-development-retrieval
+  cancel-in-progress: false
+jobs:
+  development:
+    if: github.ref == 'refs/heads/codex/public-e5-rank-ablation-20261211'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned CPU model runtime
+        run: python -m pip install numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+      - name: Offline contracts and real native ranker port
+        run: python -m unittest experiments.public_longmemeval.tests.test_e5_cpu experiments.public_longmemeval.tests.test_e5_rank_ablation experiments.public_longmemeval.tests.test_candidate_attribution -v
+      - name: Download pinned public model bytes (no credentials)
+        run: |
+          mkdir "$RUNNER_TEMP/e5-model"
+          BASE=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$BASE/model.onnx" -o "$RUNNER_TEMP/e5-model/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$BASE/tokenizer.json" -o "$RUNNER_TEMP/e5-model/tokenizer.json"
+          echo "4b8205be2a3c5fc53c6534d76a2012064f7309c162b806f2889c6ec8ec4fdcba  $RUNNER_TEMP/e5-model/model.onnx" | sha256sum -c -
+      - name: Download and prepare frozen public dataset
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Real model smoke and matched three-arm retrieval
+        run: |
+          mkdir "$RUNNER_TEMP/e5-results"
+          python -m experiments.public_longmemeval.e5_rank_ablation retrieve \
+            --model-dir "$RUNNER_TEMP/e5-model" --prepared "$RUNNER_TEMP/prepared" \
+            --output "$RUNNER_TEMP/e5-results/rankings.json"
+      - name: Score frozen development cohort separately
+        run: |
+          python -m experiments.public_longmemeval.e5_rank_ablation score \
+            --prepared "$RUNNER_TEMP/prepared" --results "$RUNNER_TEMP/e5-results/rankings.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/e5-results/summary.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-development-e5-rank-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/e5-results/rankings.json
+            ${{ runner.temp }}/e5-results/summary.json
+          if-no-files-found: error
+          retention-days: 7
