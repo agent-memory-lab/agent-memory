@@ -1,0 +1,292 @@
+"""Development-only native candidate attribution; no production changes or models.
+
+Capture the actual RRF inputs/outputs, reconcile with the final guarded trace,
+then score original labelled turn coordinates in a separate process. Source
+context and packing-input identity traces give only optimistic full-window
+bounds, never an assertion of exact delivered text or authorization.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import Counter, defaultdict
+from datetime import datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from time import perf_counter
+
+from . import development_retrieval as dev
+
+PROTOCOL = "longmemeval-s-cleaned/development-candidate-attribution/1"
+STAGES = ("candidate_exact", "reranked_exact", "packing_input_upper_bound", "delivered_exact")
+
+
+def exact_spans(items, windows):
+    """Record only verified body coordinates; no text, scores or gold labels."""
+    from agent_memory.domain import MemoryKind
+    from agent_memory.retrieval.evidence import SourceEvidence, complete_source_metadata_matches
+    from agent_memory.retrieval.candidate_identity import source_ids
+
+    result = defaultdict(list)
+    for item in items:
+        if item.kind != MemoryKind.EVENT or source_ids(item) != (item.id,) or item.id not in windows:
+            raise ValueError("unexpected non-raw candidate")
+        body = windows[item.id]["text"]
+        if item.metadata.get("source_span") is None:
+            if item.text != body or not complete_source_metadata_matches(item):
+                raise ValueError("unverified whole candidate")
+            span = (0, len(body))
+        else:
+            evidence = SourceEvidence.from_item(item, require_revision=True)
+            if evidence is None or not evidence.matches_source(item.text, body):
+                raise ValueError("unverified candidate span")
+            span = (evidence.span.start, evidence.span.end)
+        result[item.id].append(span)
+    return dict(result)
+
+
+def guarded_trace_rows(trace):
+    if trace.get("identity_guard") != "current_authorized_snapshot" or trace.get("truncated") is not False:
+        raise ValueError("guarded complete identity trace required")
+    rows = trace["items"]
+    if trace["count"] != len(rows):
+        # Only public immutable case DBs are eligible. Do not publish the recorder
+        # if any identity was removed at the authoritative delivery boundary.
+        raise ValueError("trace filtered or incomplete")
+    return rows
+
+
+class RecordingReranker:
+    def __init__(self, windows):
+        from agent_memory.providers import ReciprocalRankFusionReranker
+        self.delegate = ReciprocalRankFusionReranker()
+        self.windows = windows
+        self.rounds = []
+
+    async def rerank(self, query, candidates):
+        from agent_memory.retrieval.candidate_selection import stage_summary
+        candidates = tuple(candidates)
+        ranked = tuple(await self.delegate.rerank(query, candidates))
+        self.rounds.append((stage_summary(candidates), stage_summary(ranked),
+                            exact_spans(candidates, self.windows), exact_spans(ranked, self.windows)))
+        return ranked
+
+    def selected(self, trace):
+        c = guarded_trace_rows(trace["candidate_recall"])
+        r = guarded_trace_rows(trace["reranked"])
+        matches = [(cs, rs) for pre, post, cs, rs in self.rounds
+                   if not pre["truncated"] and not post["truncated"]
+                   and pre["items"] == c and post["items"] == r]
+        if not matches or any(pair != matches[0] for pair in matches):
+            raise ValueError("selected candidate round not uniquely attributable")
+        return matches[0]
+
+
+def upper_bound(trace, windows):
+    rows = guarded_trace_rows(trace)
+    result = {}
+    for row in rows:
+        if row["kind"] != "event" or row["id"] not in windows:
+            raise ValueError("unknown packing input identity")
+        result[row["id"]] = [(0, len(windows[row["id"]]["text"]))]
+    return result
+
+
+def original_turn_hits(spans, windows, labels):
+    """Independent half-open interval projection excluding repeated date prefixes."""
+    if not isinstance(spans, dict) or not set(spans).issubset(windows):
+        raise ValueError("unknown source coordinate")
+    by_session = defaultdict(list)
+    for wid, pairs in spans.items():
+        window = windows[wid]
+        dev.merged_length(pairs, len(window["text"]))  # validates all coordinates
+        prefix, offset = window["prefix_chars"], window["body_start"]
+        by_session[window["session_id"]].extend(
+            (offset + max(lo, prefix) - prefix, offset + hi - prefix)
+            for lo, hi in pairs if hi > prefix)
+    hits = []
+    for sid, turns in labels.items():
+        for lo, hi in turns:
+            if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi:
+                raise ValueError("invalid label coordinates")
+            intersection = [(max(lo, a)-lo, min(hi, b)-lo) for a, b in by_session[sid]
+                            if max(lo, a) < min(hi, b)]
+            hits.append((dev.merged_length(intersection, hi-lo), hi-lo))
+    return hits
+
+
+def classify(c, u, d, size):
+    if not (0 <= c <= u <= size and 0 <= d <= u):
+        raise ValueError("inconsistent stage coverage")
+    if d == size:
+        return "delivered_full"
+    if u == 0:
+        return "absent_from_packing_input_windows"
+    if u < size:
+        return "packing_input_windows_insufficient_for_full_turn"
+    if c == size:
+        return "candidate_full_but_not_delivered_full"
+    return "available_window_bound_not_exact_candidate_full"
+
+
+async def retrieve_case(question, windows, db):
+    from agent_memory.composition import build_local_kernel
+    from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
+    from agent_memory.retrieval.packing import token_estimate
+    from .reader_context import core_reader_context
+
+    scope = MemoryScope("public-development-retrieval", session_id="one-case")
+    recorder = RecordingReranker(windows)
+    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True)
+    started = perf_counter()
+    try:
+        await kernel.initialize()
+        for wid, row in windows.items():
+            saved = await kernel.ingest_event(MemoryEvent(scope=scope, event_type="agent.memory",
+                content=row["text"], id=wid, idempotency_key=wid,
+                occurred_at=datetime.fromisoformat(row["occurred_at"])))
+            if saved.event_id != wid or saved.duplicate or saved.claim_ids:
+                raise ValueError("unexpected ingestion")
+        ingest = perf_counter() - started
+        started = perf_counter()
+        bundle = await kernel.retrieve(MemoryQuery(scope, question, limit=dev.ITEM_LIMIT,
+            token_budget=dev.TOKEN_BUDGET, include_current_state=False))
+        context = core_reader_context(bundle, {wid: wid for wid in windows},
+            token_budget=dev.TOKEN_BUDGET, item_limit=dev.ITEM_LIMIT)
+        delivery = dev.evidence_result(context.delivered, windows, token_estimate)
+        # Trace collection adds overhead. This is instrumented latency, not a speedup result.
+        elapsed = perf_counter() - started
+        stages = bundle.retrieval_metadata["retrieval_stages"]
+        candidate, ranked = recorder.selected(stages)
+        return {"delivery": delivery, "stages": {"candidate_exact": candidate,
+            "reranked_exact": ranked, "packing_input_upper_bound": upper_bound(stages["packing_input"], windows),
+            "delivered_exact": delivery["window_spans"]}, "ingest_seconds": ingest,
+            "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds)}
+    finally:
+        await kernel.close()
+
+
+async def retrieve(prepared, output):
+    from .core import core_identity
+    from .public_retrieval import sha, DATASET_SHA256, DATASET_REVISION
+    selected, manifest = dev.pinned_inputs(prepared)
+    queries = dev.read_selected(prepared / "queries.jsonl", selected)
+    corpus = dev.read_selected(prepared / "corpus.jsonl", selected)
+    identity = core_identity()
+    if not identity["git_revision"] or subprocess.check_output([
+        "git", "diff", "--name-only", "HEAD", "--", "src", "experiments/public_longmemeval"], text=True).strip():
+        raise ValueError("clean pinned checkout required")
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, cid in enumerate(sorted(selected)):
+            q = queries[cid]
+            if set(q) != {"case_id", "question", "question_date"}:
+                raise ValueError("unexpected query fields")
+            windows = dev.make_windows(corpus.pop(cid), window_mode="turn-aligned")
+            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3")
+            rows.append({"case_id": cid, **row})
+            print(json.dumps({"completed_cases": i+1}), flush=True)
+    dev.write_new(output, {"protocol": PROTOCOL, "split": "development", "cases": 50,
+        "window_mode": "turn-aligned", "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
+        "prepared_manifest_sha256": manifest, "core_identity": identity, "runner_sha256": sha(Path(__file__)),
+        "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
+        "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0,
+        "rows": rows})
+
+
+def score(prepared, results, data, output):
+    from .answer_turn_coverage import labelled_turn_ranges, turn_coverage
+    from .core import core_identity
+    from .public_retrieval import DATASET_SHA256, DATASET_REVISION, sha, stable, timestamp
+    selected, manifest = dev.pinned_inputs(prepared, score=True)
+    run = json.loads(results.read_text(encoding="utf-8"))
+    expected = {"protocol": PROTOCOL, "split": "development", "cases": 50, "window_mode": "turn-aligned",
+        "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
+        "prepared_manifest_sha256": manifest, "core_identity": core_identity(), "runner_sha256": sha(Path(__file__)),
+        "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
+        "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0}
+    if any(run[k] != v for k,v in expected.items()) or sha(data) != DATASET_SHA256:
+        raise ValueError("run identity mismatch")
+    rows = {row["case_id"]: row for row in run["rows"]}
+    if len(rows) != len(run["rows"]) or set(rows) != selected:
+        raise ValueError("incomplete cohort")
+    gold = dev.read_selected(prepared / "gold.evaluator-only.jsonl", selected)
+    raw = json.loads(data.read_text(encoding="utf-8"))
+    cases = {}
+    for record in raw:
+        cid = "case-" + stable(record["question_id"])[:24]
+        if cid in selected:
+            if cid in cases:
+                raise ValueError("duplicate evaluator case")
+            cases[cid] = record
+    if set(cases) != selected:
+        raise ValueError("incomplete raw evaluator cases")
+    del raw
+    summaries = []
+    excluded = Counter()
+    for cid in sorted(selected):
+        record, row = cases.pop(cid), rows[cid]
+        if gold[cid]["split"] != "development":
+            raise ValueError("holdout not eligible")
+        labels, unusable = labelled_turn_ranges(record)
+        sessions = [{"source_id": f"session-{i:04d}", "occurred_at": timestamp(date),
+                     "turns": [{"role": t["role"], "content": t["content"]} for t in turns
+                               if t["role"] in {"user", "assistant"}]}
+                    for i,(date,turns) in enumerate(zip(record["haystack_dates"], record["haystack_sessions"], strict=True))]
+        windows = dev.make_windows({"case_id": cid, "sessions": sessions}, window_mode="turn-aligned")
+        final = turn_coverage(row["delivery"], windows, labels)
+        if set(row["stages"]) != set(STAGES) or row["stages"]["delivered_exact"] != row["delivery"]["window_spans"]:
+            raise ValueError("stage mismatch")
+        hits = {stage: original_turn_hits(row["stages"][stage], windows, labels) for stage in STAGES}
+        if gold[cid]["abstention"] or unusable or not labels:
+            excluded["abstention" if gold[cid]["abstention"] else "unusable" if unusable else "missing"] += 1
+            continue
+        counts = Counter()
+        for c,r,u,d in zip(*(hits[s] for s in STAGES), strict=True):
+            if len({c[1],r[1],u[1],d[1]}) != 1 or c != r:
+                # Default RRF cannot introduce or drop coverage. Fail rather than misattribute.
+                raise ValueError("unexpected RRF coverage change")
+            counts[classify(c[0],u[0],d[0],d[1])] += 1
+        stages = {s: {"any": sum(h>0 for h,n in v)/len(v), "full": sum(h==n for h,n in v)/len(v),
+                      "characters": sum(h for h,n in v)/sum(n for h,n in v)} for s,v in hits.items()}
+        if abs(stages["delivered_exact"]["full"] - final["labelled_turn_full_fraction"]) > 1e-12:
+            raise ValueError("independent final scorer disagreement")
+        summaries.append({"case_id": cid, "question_type": gold[cid]["question_type"],
+                          "stages": stages, "labelled_turns": len(hits["delivered_exact"]), "attribution": dict(counts)})
+    def aggregate(values):
+        counts = Counter()
+        for row in values:
+            counts.update(row["attribution"])
+        return {"cases": len(values), "labelled_turns": sum(row["labelled_turns"] for row in values),
+                "stages": {s:{m:sum(row["stages"][s][m] for row in values)/len(values)
+                               for m in ("any", "full", "characters")} for s in STAGES}, "attribution": dict(counts)}
+    dev.write_new(output, {**expected, "rankings_sha256": sha(results), "excluded": dict(excluded),
+        "aggregate": aggregate(summaries), "by_type": {t: aggregate([x for x in summaries if x["question_type"]==t])
+            for t in sorted({x["question_type"] for x in summaries})}, "per_case": summaries,
+        "limitations": ["Packing input is an optimistic whole-window upper bound, not exact candidate text.",
+                        "Candidate-full but final-incomplete does not prove avoidable packing loss under budget.",
+                        "No QA, no holdout, no dense or paid calls, instrumented latency is not a performance baseline."]})
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("retrieve", "score"):
+        a = sub.add_parser(name)
+        a.add_argument("--prepared", type=Path, required=True)
+        a.add_argument("--output", type=Path, required=True)
+        if name == "score":
+            a.add_argument("--results", type=Path, required=True)
+            a.add_argument("--data", type=Path, required=True)
+    args = p.parse_args()
+    if args.command == "retrieve":
+        asyncio.run(retrieve(args.prepared, args.output))
+    else:
+        score(args.prepared, args.results, args.data, args.output)
+
+
+if __name__ == "__main__":
+    main()
