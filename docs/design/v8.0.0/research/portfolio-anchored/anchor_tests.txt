@@ -1,0 +1,10 @@
+test_counterexample (test_anchor_optimizer.AnchorTests.test_counterexample) ... ok
+test_infeasible_and_invalid (test_anchor_optimizer.AnchorTests.test_infeasible_and_invalid) ... ok
+test_no_constraint_rank_preserved (test_anchor_optimizer.AnchorTests.test_no_constraint_rank_preserved) ... ok
+test_random_anchored_exhaustive (test_anchor_optimizer.AnchorTests.test_random_anchored_exhaustive) ... ok
+test_required_not_first (test_anchor_optimizer.AnchorTests.test_required_not_first) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.058s
+
+OK

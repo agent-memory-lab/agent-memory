@@ -1,0 +1,22 @@
+test_allocator_invariants (__main__.WaveBudgetTests.test_allocator_invariants) ... ok
+test_closed_empty_receipt_fingerprint_not_changed (__main__.WaveBudgetTests.test_closed_empty_receipt_fingerprint_not_changed) ... ok
+test_default_matches_original (__main__.WaveBudgetTests.test_default_matches_original) ... ok
+test_duplicate_evidence_stops (__main__.WaveBudgetTests.test_duplicate_evidence_stops) ... ok
+test_final_slot_and_transport_budget_not_bypassed (__main__.WaveBudgetTests.test_final_slot_and_transport_budget_not_bypassed) ... ok
+test_gap_deferred_when_new_evidence_exhausts_context (__main__.WaveBudgetTests.test_gap_deferred_when_new_evidence_exhausts_context) ... ok
+test_ineligible_fallback (__main__.WaveBudgetTests.test_ineligible_fallback) ... ok
+test_invalid_opt_in_type (__main__.WaveBudgetTests.test_invalid_opt_in_type) ... ok
+test_over_budget_batch_fail_closed (__main__.WaveBudgetTests.test_over_budget_batch_fail_closed) ... ok
+test_revocation_after_reader_blocks_final_delivery (__main__.WaveBudgetTests.test_revocation_after_reader_blocks_final_delivery) ... ok
+test_revocation_before_second_reader (__main__.WaveBudgetTests.test_revocation_before_second_reader) ... ok
+test_source_verified_failure_and_repair (__main__.WaveBudgetTests.test_source_verified_failure_and_repair) ... ok
+test_unexpected_receipt_fail_closed (__main__.WaveBudgetTests.test_unexpected_receipt_fail_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.314s
+
+OK
+5 paired source-exact cases and 96 eligibility combinations passed.
+11 paired cases and 120 resource admission checks passed; exact preimage patch apply verified.
+postimage SHA256 8fc6e21237340dbdf763e0035eb8b379be3ad1b376d284394a5d41c1d705484b
+Archived source verification and all isolated wave results matched (excluding newly packed upstream ZIP identity).

@@ -1,0 +1,15 @@
+test_migration_columns_under_existing_schema_lock_contract (test_freshness.SQLContracts.test_migration_columns_under_existing_schema_lock_contract) ... ok
+test_sql_parameters_and_optional_digest (test_freshness.SQLContracts.test_sql_parameters_and_optional_digest) ... ok
+test_delayed_old_index_write (test_freshness.SidecarContracts.test_delayed_old_index_write) ... ok
+test_interrupted_write_and_sidecar_restart (test_freshness.SidecarContracts.test_interrupted_write_and_sidecar_restart) ... ok
+test_legacy_unproven_rows_require_reindex_opt_in (test_freshness.SidecarContracts.test_legacy_unproven_rows_require_reindex_opt_in) ... ok
+test_legacy_writer_leaves_digest_but_binding_rejects_changed_vector (test_freshness.SidecarContracts.test_legacy_writer_leaves_digest_but_binding_rejects_changed_vector) ... ok
+test_model_isolation_is_not_fixed_by_content_binding (test_freshness.SidecarContracts.test_model_isolation_is_not_fixed_by_content_binding) ... ok
+test_primary_changed_without_reindex (test_freshness.SidecarContracts.test_primary_changed_without_reindex) ... ok
+test_provider_visibility_and_cleanup_remain_authoritative (test_freshness.SidecarContracts.test_provider_visibility_and_cleanup_remain_authoritative) ... ok
+test_stale_hits_can_still_exhaust_top_3_before_guard (test_freshness.SidecarContracts.test_stale_hits_can_still_exhaust_top_3_before_guard) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.016s
+
+OK

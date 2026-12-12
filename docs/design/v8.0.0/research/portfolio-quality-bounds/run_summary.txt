@@ -1,0 +1,67 @@
+{
+  "protocol": "archived-label-signature-relaxation/1",
+  "base_sha": "87154e98511c06a38b223b85f53365e6633f0983",
+  "dataset_revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+  "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "prepared_manifest_sha256": "c54a12d1845a3b00f1b1ce69e6788cf1bb039a5f959c7bc669214a485b783f83",
+  "checkpoint_sha256": "0bae17466d7ffbe5837b8d9f35aa644cdeb7022c2ffce6a6b87e53c989edf6e7",
+  "cost_bounds_report_sha256": "36452f20bf2c04f69e2a29545cdd7b4a16b2775ad6dc4fb1a1fb20af57bd2c99",
+  "scored_cases": 44,
+  "labels": 79,
+  "exact_observed_control_checks": 176,
+  "gated_selected_cases_all": 31,
+  "gated_selected_scored": 28,
+  "aggregate": {
+    "alternative_full_bounds": {
+      "macro_lower": 0.5909090909090909,
+      "macro_upper": 0.9121212121212121,
+      "identified_cases": 28,
+      "certain_improvement": 2,
+      "certain_regression": 0,
+      "possible_improvement": 9,
+      "possible_regression": 14
+    },
+    "alternative_any_bounds": {
+      "macro_lower": 0.6022727272727273,
+      "macro_upper": 0.9234848484848485,
+      "identified_cases": 27,
+      "certain_improvement": 2,
+      "certain_regression": 0,
+      "possible_improvement": 8,
+      "possible_regression": 15
+    },
+    "gated_full_bounds": {
+      "macro_lower": 0.6590909090909091,
+      "macro_upper": 0.9007575757575758,
+      "identified_cases": 32,
+      "certain_improvement": 1,
+      "certain_regression": 0,
+      "possible_improvement": 8,
+      "possible_regression": 10
+    },
+    "gated_any_bounds": {
+      "macro_lower": 0.6704545454545454,
+      "macro_upper": 0.9121212121212121,
+      "identified_cases": 31,
+      "certain_improvement": 1,
+      "certain_regression": 0,
+      "possible_improvement": 7,
+      "possible_regression": 11
+    }
+  },
+  "new_retrieval": false,
+  "new_quality_measurement": false,
+  "new_model_calls": 0,
+  "new_model_tokens": 0,
+  "new_paid_api_cost_usd": 0,
+  "answer_accuracy": null,
+  "query_p50_ms": null,
+  "query_p95_ms": null,
+  "limitations": [
+    "Relaxed arbitrary nonempty label cell sets; no inferred real label locations, no new scores.",
+    "Same source window spans mapped to disjoint original body segments, date prefixes may add extra cells, outside-all allowed.",
+    "Bounds use historic candidate and 3 final any/full counts, never for selecting alternatives.",
+    "No leading-match anchor or production authorization can be inferred; not a test of anchored portfolio.",
+    "No corpus or independent holdout; no serving latency."
+  ]
+}

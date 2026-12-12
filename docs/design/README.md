@@ -1,5 +1,9 @@
 # Agent Memory 设计版本索引
 
+## 最新研究（归档分支）
+
+**[V8 Research Archive](v8.0.0/research/README.md)**：集中保存最新架构演进、预算准入、无进展恢复、Evidence Portfolio、pgvector 治理研究、真实历史实验、全部可恢复原始研究包、负结果与复现命令。研究状态与正式版本分开。
+
 ## 新研究架构（待验收）
 
 **[v8.0.0 证据充分性驱动的自适应记忆运行时](AGENT_MEMORY_DESIGN_V8.0.0.md)**：继承 [v7.3](AGENT_MEMORY_DESIGN_V7.3.0.md)，设计状态 `PROPOSED_RESEARCH`；新增预算感知多轮检索 opt-in 研究代码。配套 [实施计划](v8.0.0/plan.md)、[任务](v8.0.0/task.md)、[验证记录](v8.0.0/validation.md)、[研究版本清单](v8.0.0/manifest.json)。尚未完成真实质量和集成验收；不变更下述正式设计登记、软件版本或默认运行策略。

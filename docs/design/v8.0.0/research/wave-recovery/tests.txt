@@ -1,0 +1,2 @@
+11 paired cases and 120 resource admission checks passed; exact preimage patch apply verified.
+postimage SHA256 8fc6e21237340dbdf763e0035eb8b379be3ad1b376d284394a5d41c1d705484b

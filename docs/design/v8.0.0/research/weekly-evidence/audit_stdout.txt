@@ -1,0 +1,92 @@
+{
+  "full_dual": {
+    "counts": {
+      "passed": 8261,
+      "skipped": 1
+    },
+    "total": 8262,
+    "duration_s": 2647.249,
+    "xml_sha256": "a9aefffe8230679e6c1a2b89615227fd541ee9a51fa374100c083f2c2bca26bc",
+    "skips": [
+      {
+        "class": "tests.test_artifact_erasure",
+        "test": "test_postgres_claim_publication_lock_fences_concurrent_forget[sqlite]",
+        "reason": "PostgreSQL advisory-lock interleaving; SQLite uses BEGIN IMMEDIATE"
+      }
+    ],
+    "explicit_backend_name_markers": {
+      "sqlite": 2172,
+      "postgres": 2178
+    }
+  },
+  "upgrade_drill": {
+    "counts": {
+      "passed": 2
+    },
+    "total": 2,
+    "duration_s": 4.323,
+    "xml_sha256": "636c075fe21dcc4aa41559f0033b74931a35074b7d5a82790c06383f5f8c9b95",
+    "skips": [],
+    "test_ids": [
+      "tests.operational.v7_upgrade_drill::test_old_source_upgrade_and_quiescent_rollback_preserve_contracts[sqlite]",
+      "tests.operational.v7_upgrade_drill::test_old_source_upgrade_and_quiescent_rollback_preserve_contracts[postgres]"
+    ]
+  },
+  "selected_groups": {
+    "temporal": {
+      "count": 85,
+      "outcomes": {
+        "passed": 85
+      }
+    },
+    "entity_and_alias": {
+      "count": 19,
+      "outcomes": {
+        "passed": 19
+      }
+    },
+    "refreshable_question_models": {
+      "count": 188,
+      "outcomes": {
+        "passed": 188
+      }
+    },
+    "proof_reuse": {
+      "count": 14,
+      "outcomes": {
+        "passed": 14
+      }
+    },
+    "qualified_pages": {
+      "count": 162,
+      "outcomes": {
+        "passed": 162
+      }
+    },
+    "final_delivery": {
+      "count": 80,
+      "outcomes": {
+        "passed": 80
+      }
+    },
+    "erasure": {
+      "count": 151,
+      "outcomes": {
+        "passed": 150,
+        "skipped": 1
+      }
+    },
+    "recovery_selected": {
+      "count": 146,
+      "outcomes": {
+        "passed": 146
+      }
+    },
+    "pgvector": {
+      "count": 10,
+      "outcomes": {
+        "passed": 10
+      }
+    }
+  }
+}

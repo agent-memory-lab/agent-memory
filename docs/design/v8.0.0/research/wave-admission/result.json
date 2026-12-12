@@ -1,0 +1,311 @@
+{
+  "base": "db7ea6f5eeb4329ae65333cc1474fc37f0abdc10",
+  "source_blob": "cd8bf40535f0923a01250982866a17b1f7bb65b3",
+  "experiment": "exact loop and contracts with deterministic doubles; not real QA/SQLite/PG/CI",
+  "cases": [
+    {
+      "case": "call_budget_4",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3128,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        },
+        "v8": {
+          "status": "partial",
+          "reason": "call_budget_exhausted",
+          "calls": 3,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 2520,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ]
+          ]
+        },
+        "overlay": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3128,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "model_reservation_1",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3129,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        },
+        "v8": {
+          "status": "partial",
+          "reason": "model_call_budget_exhausted",
+          "calls": 5,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 2726,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ]
+        },
+        "overlay": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3129,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "duplicate_target",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3129,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        },
+        "v8": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 2726,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ]
+        },
+        "overlay": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 2726,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "long_evidence",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3161,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ]
+        },
+        "v8": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "model_call_reservations": 2,
+          "reserved_units": 5128,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              192,
+              3
+            ]
+          ]
+        },
+        "overlay": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "model_call_reservations": 2,
+          "reserved_units": 5128,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              192,
+              3
+            ]
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "prior_repair",
+      "arms": {
+        "legacy": {
+          "status": "partial",
+          "reason": "evidence_budget_exhausted",
+          "calls": 4,
+          "model_calls": 0,
+          "model_call_reservations": 1,
+          "reserved_units": 3942,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ],
+            [
+              "B",
+              256,
+              4
+            ]
+          ]
+        },
+        "v8": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "model_call_reservations": 2,
+          "reserved_units": 5512,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ]
+        },
+        "overlay": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "model_call_reservations": 2,
+          "reserved_units": 5512,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    }
+  ],
+  "eligibility_combinations": 96,
+  "limitations": [
+    "duplicate-target regression remains",
+    "time and transport reservations not guaranteed; arbitrary gap counts can exceed minimum",
+    "no real retrieval/guard/benchmark",
+    "overlay not uploaded"
+  ],
+  "new_paid_model_calls": 0,
+  "api_cost_usd": 0
+}

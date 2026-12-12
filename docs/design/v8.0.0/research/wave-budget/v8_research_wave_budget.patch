@@ -1,0 +1,147 @@
+diff --git a/src/agent_memory/retrieval/evidence_research.py b/src/agent_memory/retrieval/evidence_research.py
+index 5f4355d5cc330486067d6f01614b5c06b51a16f4..cd8bf40535f0923a01250982866a17b1f7bb65b3 100644
+--- a/src/agent_memory/retrieval/evidence_research.py
++++ b/src/agent_memory/retrieval/evidence_research.py
+@@ -9,7 +9,7 @@
+ 
+ import asyncio
+ from copy import deepcopy
+-from dataclasses import asdict
++from dataclasses import asdict, replace
+ from hashlib import sha256
+ from time import monotonic
+ from uuid import uuid4
+@@ -189,6 +189,48 @@
+         )
+ 
+ 
++def _reserve_waves(contract, backend):
++    """Only open, current, native-only evidence acquisition is eligible.
++
++    The host opt-in promises that its adapter respects smaller search queries.
++    Never change census fingerprints, registered views, current-state delivery,
++    historical coordinates or the exact-reader packing contract.
++    """
++    query, limits = contract.query, contract.limits
++    return (
++        getattr(backend, "guard_reader_input", False) is True
++        and getattr(backend, "reader_budget", None) is None
++        and contract.registered_question is None
++        and query.valid_at is None and query.known_at is None
++        and not query.include_current_state
++        and limits.max_rounds > 1
++        and query.token_budget >= 128 and query.limit >= 2
++        and limits.max_evidence_items >= 2
++        and len(contract.requirements) > 1
++        and all(r.kind in ("fact", "temporal") and r.allowed_routes == ("native",)
++                for r in contract.requirements)
++    )
++
++
++def _wave_contract(contract, records, *, initial, searches_left):
++    """Bound each search by residual *unique-evidence* budget.
++
++    Reserve half for a follow-up on the first wave; divide residual capacity
++    among remaining gaps in a later wave. The MemoryQuery floor is 64.
++    The outer contract remains authoritative for the reader and final guard.
++    """
++    tokens = contract.query.token_budget - sum(token_estimate(r.text) for r in records)
++    items = contract.limits.max_evidence_items - len(records)
++    if tokens < 64 or items < 1:
++        return None
++    divisor = 2 if initial else searches_left
++    return replace(contract, query=replace(
++        contract.query,
++        token_budget=min(tokens, max(64, tokens // divisor)),
++        limit=min(contract.query.limit, items, max(1, items // divisor)),
++    ))
++
++
+ class EvidenceResearchLoop:
+     """A host-owned query, one initial recall, then at most N bounded waves.
+ 
+@@ -207,7 +249,11 @@
+         temporal_resolver=None,
+         view=None,
+         decision_sink=None,
++        reserve_research_budget=False,
+     ):
++        if type(reserve_research_budget) is not bool:
++            raise ValueError("invalid_reserve_research_budget")
++        self.reserve_research_budget = reserve_research_budget
+         self.backend, self.reader, self.planner = backend, reader, planner
+         self.temporal_resolver, self.view, self.decision_sink = (
+             temporal_resolver,
+@@ -247,27 +293,51 @@
+             ) and not getattr(self.backend, "supports_history", False):
+                 return session.result("partial", "historical_research_unsupported", missing=missing)
+ 
++            budgeted = self.reserve_research_budget and _reserve_waves(contract, self.backend)
++            if self.reserve_research_budget:
++                session.events.append(ResearchEvent(
++                    "wave_budget", "enabled" if budgeted else "ineligible_legacy"
++                ))
+             pending = (None,)
+             attempted = set()
+             for round_index in range(contract.limits.max_rounds):
+                 before = {r.key for r in records}
+                 before_receipts = {r.signature for r in receipts}
+-                for gap in pending:
++                for gap_index, gap in enumerate(pending):
+                     requirement = requirements[gap.requirement_id] if gap else None
+                     route = gap.route if gap else "native"
++                    search_contract = contract
++                    if budgeted:
++                        search_contract = _wave_contract(
++                            contract, records, initial=round_index == 0,
++                            searches_left=len(pending) - gap_index,
++                        )
++                        if search_contract is None:
++                            session.events.append(ResearchEvent(
++                                "wave_budget", "context_capacity_exhausted"
++                            ))
++                            # Fresh evidence may already support the other gaps.
++                            # Assess it before ending; do not mark unrun routes tried.
++                            if before != {r.key for r in records}:
++                                break
++                            raise _Stop("evidence_budget_exhausted")
++                        session.events.append(ResearchEvent(
++                            "wave_budget",
++                            f"tokens={search_contract.query.token_budget};items={search_contract.query.limit}",
++                        ))
+                     batch = await session.call(
+                         "retrieve_" + route,
+-                        lambda a, r=requirement, p=route: self.backend.search(
+-                            contract,
++                        lambda a, r=requirement, p=route, c=search_contract: self.backend.search(
++                            c,
+                             r,
+                             p,
+                             a,
+                         ),
+                         inputs=(
+-                            contract.fingerprint,
++                            search_contract.fingerprint,
+                             requirement.search_text if requirement else contract.query.text,
+                         ),
+-                        output=contract.query.token_budget,
++                        output=search_contract.query.token_budget,
+                         models=1
+                         if route == "semantic" and getattr(self.backend, "semantic_model_calls", 0)
+                         else 0,
+@@ -276,6 +346,15 @@
+                         raise _Stop("invalid_retrieval_batch")
+                     if type(batch.receipts) is not tuple or len(batch.receipts) > 1:
+                         raise _Stop("invalid_coverage_receipts")
++                    if budgeted:
++                        # A search-local fingerprint cannot authorize closed coverage.
++                        if batch.receipts:
++                            raise _Stop("unexpected_wave_coverage_receipt")
++                        local = evidence_records((batch.bundle,))
++                        if (len(local) > search_contract.query.limit
++                                or sum(token_estimate(r.text) for r in local)
++                                > search_contract.query.token_budget):
++                            raise _Stop("bounded_search_contract_exceeded")
+                     if batch.partial_reason:
+                         session.events.append(
+                             ResearchEvent("retrieve_" + route, batch.partial_reason)

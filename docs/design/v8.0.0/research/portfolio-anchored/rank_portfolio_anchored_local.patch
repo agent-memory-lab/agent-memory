@@ -1,0 +1,568 @@
+diff --git a/src/agent_memory/retrieval/config.py b/src/agent_memory/retrieval/config.py
+--- a/src/agent_memory/retrieval/config.py
++++ b/src/agent_memory/retrieval/config.py
+@@ -13,10 +13,18 @@
+     passage_reranker: Reranker | None = None
+     enable_source_context: bool = True
+     lossless_packing_budget: LosslessBudget | None = None
+     require_delivery_guard: bool = False
++    experimental_rank_portfolio: bool = False
+ 
+     def __post_init__(self):
+         packing_contract(self.packing_version)
++        if type(self.experimental_rank_portfolio) is not bool:
++            raise ValueError("experimental_rank_portfolio must be a bool")
++        if self.experimental_rank_portfolio and (
++            self.packing_version != "v2" or self.passage_reranker is not None
++            or self.lossless_packing_budget is not None or not self.require_delivery_guard
++        ):
++            raise ValueError("rank portfolio requires guarded v2 raw retrieval")
+         if type(self.enable_source_context) is not bool:
+             raise ValueError("enable_source_context must be a bool")
+         if type(self.require_delivery_guard) is not bool:
+diff --git a/src/agent_memory/composition.py b/src/agent_memory/composition.py
+--- a/src/agent_memory/composition.py
++++ b/src/agent_memory/composition.py
+@@ -40,8 +40,9 @@
+     lossless_packing_budget: LosslessBudget | None = None,
+     fact_questions: Mapping[str, FactGroup] | None = None,
+     restore_readiness: RestoreReadiness | None = None,
+     require_delivery_guard: bool = False,
++    experimental_rank_portfolio: bool = False,
+ ) -> MemoryKernel:
+     """Build the native kernel; source-context expansion is independently switchable."""
+     base_reranker = reranker or ReciprocalRankFusionReranker()
+     return MemoryKernel(
+@@ -62,8 +63,9 @@
+         lossless_packing_budget=lossless_packing_budget,
+         fact_questions=fact_questions,
+         restore_readiness=restore_readiness,
+         require_delivery_guard=require_delivery_guard,
++        experimental_rank_portfolio=experimental_rank_portfolio,
+         capabilities=MemoryCapabilities(
+             automatic_extraction=extractor is not None,
+             memory_blocks=True,
+             semantic_reranking=embedding_provider is not None,
+diff --git a/src/agent_memory/kernel.py b/src/agent_memory/kernel.py
+--- a/src/agent_memory/kernel.py
++++ b/src/agent_memory/kernel.py
+@@ -133,12 +133,14 @@
+         lossless_packing_budget: LosslessBudget | None = None,
+         fact_questions: Mapping[str, FactGroup] | None = None,
+         restore_readiness: RestoreReadiness | None = None,
+         require_delivery_guard: bool = False,
++        experimental_rank_portfolio: bool = False,
+     ) -> None:
+         self._retrieval_options = NativeRetrievalOptions(
+             packing_version, passage_reranker, enable_source_context,
+             lossless_packing_budget, require_delivery_guard,
++            experimental_rank_portfolio=experimental_rank_portfolio,
+         )
+         self.restore_readiness = restore_readiness
+         self._fact_questions = registered_questions(fact_questions)
+         if self._fact_questions and not all(
+@@ -803,8 +805,13 @@
+ 
+             packed = select_raw()
+             if version == "v2" and not current and not historical:
+                 packed = protect_first_match(packing_input, packed, lambda: select_raw(preserve_matches=True))
++            if (options.experimental_rank_portfolio and version == "v2"
++                    and not current and not historical and not requirements and not context
++                    and reader_budget is None and not passage_options):
++                from .retrieval.rank_portfolio import choose_native_portfolio
++                packed = choose_native_portfolio(query, ranked, packed)
+         else:
+             from .retrieval.lossless_packing import pack_preserving_evidence
+             packed = pack_preserving_evidence(
+                 query, current, packing_input, budget=options.lossless_packing_budget,
+diff --git a/experiments/public_longmemeval/candidate_attribution.py b/experiments/public_longmemeval/candidate_attribution.py
+--- a/experiments/public_longmemeval/candidate_attribution.py
++++ b/experiments/public_longmemeval/candidate_attribution.py
+@@ -132,15 +132,16 @@
+     return "available_window_bound_not_exact_candidate_full"
+ 
+ 
+-async def retrieve_case(question, windows, db):
++async def retrieve_case(question, windows, db, *, experimental_rank_portfolio=False):
+     from agent_memory.composition import build_local_kernel
+     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
+     from agent_memory.retrieval.packing import token_estimate
+     from .reader_context import core_reader_context
+ 
+     scope = MemoryScope("public-development-retrieval", session_id="one-case")
+     recorder = RecordingReranker(windows)
+-    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True)
++    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True,
++                                experimental_rank_portfolio=experimental_rank_portfolio)
+     started = perf_counter()
+     try:
+         await kernel.initialize()
+@@ -162,8 +163,10 @@
+         stages = bundle.retrieval_metadata["retrieval_stages"]
+         candidate, ranked = recorder.selected(stages)
+         return {"delivery": delivery, "stages": {"candidate_exact": candidate,
+             "reranked_exact": ranked, "packing_input_upper_bound": upper_bound(stages["packing_input"], windows),
+             "delivered_exact": delivery["window_spans"]}, "ingest_seconds": ingest,
+-            "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds)}
++            "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds),
++            **({"packing_strategy": bundle.retrieval_metadata.get("strategy", "unknown")}
++               if experimental_rank_portfolio else {})}
+     finally:
+         await kernel.close()
+diff --git a/src/agent_memory/retrieval/rank_portfolio.py b/src/agent_memory/retrieval/rank_portfolio.py
+new file mode 100644
+--- /dev/null
++++ b/src/agent_memory/retrieval/rank_portfolio.py
+@@ -0,0 +1,172 @@
++"""Research-only rank-discounted portfolio for full, independent raw windows.
++
++No gold, model, retrieval, or external IO. The kernel must apply its normal
++final delivery guard after selection. Estimated content budget, not payload tokens.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++from fractions import Fraction
++from math import lcm
++
++MAX_WINDOWS = 60
++MAX_ITEMS = 10
++MAX_BUDGET = 2048
++
++@dataclass(frozen=True)
++class WholeSelection:
++    positions: tuple[int, ...]  # zero-based candidate positions
++    cost: int
++    utility: Fraction
++
++
++def optimize_whole_windows(costs, *, budget=MAX_BUDGET, limit=MAX_ITEMS, required_positions=()):
++    """Exact 0/1 knapsack under item and estimated-content limits.
++
++    Objective sum(1/rank). Ties: smaller cost, fewer items, earlier ranks.
++    Required positions are fixed before optimization; infeasible requirements
++    raise ValueError. Ranks and objective weights never change.
++    Integer score scaling avoids floating-point tie instability. Rank is fixed
++    BEFORE filtering; invalid/ineligible windows must not be silently reranked.
++    """
++    costs = tuple(costs)
++    if (type(budget) is not int or not 0 <= budget <= MAX_BUDGET
++            or type(limit) is not int or not 0 <= limit <= MAX_ITEMS
++            or len(costs) > MAX_WINDOWS
++            or any(type(c) is not int or c <= 0 for c in costs)):
++        raise ValueError('unsupported portfolio capacity or cost')
++    n = len(costs)
++    required = tuple(required_positions)
++    if (any(type(i) is not int or not 0 <= i < n for i in required)
++            or len(set(required)) != len(required)):
++        raise ValueError('invalid required positions')
++    required = frozenset(required)
++    fixed_cost = sum(costs[i] for i in required)
++    if len(required) > limit or fixed_cost > budget:
++        raise ValueError('required positions exceed capacity')
++    scale = lcm(*range(1, n + 1)) if n else 1
++    # Seed DP with mandatory evidence; do not compact ranks or re-add anchors.
++    fixed_score = sum(scale // (i + 1) for i in required)
++    fixed_mask = sum(1 << (n - i - 1) for i in required)
++    dp = [{} for _ in range(min(limit, n) + 1)]
++    dp[len(required)][fixed_cost] = (fixed_score, fixed_mask)
++    for i, cost in enumerate(costs):
++        if i in required or fixed_cost + cost > budget:
++            continue
++        w, flag = scale // (i + 1), 1 << (n - i - 1)
++        for count in range(min(limit, n), len(required), -1):
++            dest = dp[count]
++            for spent, (score, mask) in dp[count - 1].items():
++                total = spent + cost
++                if total <= budget:
++                    proposed = (score + w, mask | flag)
++                    if proposed > dest.get(total, (-1, 0)):
++                        dest[total] = proposed
++    score, negcost, negcount, mask = max(
++        (score, -cost, -count, mask)
++        for count, states in enumerate(dp)
++        for cost, (score, mask) in states.items()
++    )
++    positions = tuple(i for i in range(n) if mask & (1 << (n - i - 1)))
++    return WholeSelection(positions, -negcost, Fraction(score, scale))
++
++
++def covered_length(spans, size):
++    if type(size) is not int or size <= 0:
++        raise ValueError('invalid source length')
++    total = end = 0
++    for lo, hi in sorted(spans):
++        if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= size:
++            raise ValueError('invalid span')
++        total += max(0, hi - max(lo, end))
++        end = max(end, hi)
++    return total
++
++
++def bundle_utility(ranked_lengths, spans):
++    """Previous round's exact objective, with overlap counted once."""
++    if not set(spans) <= set(ranked_lengths):
++        raise ValueError('bundle outside candidate pool')
++    return sum((Fraction(covered_length(spans.get(wid, ()), size), rank * size)
++                for rank, (wid, size) in enumerate(ranked_lengths.items(), 1)), Fraction())
++
++
++def choose_native_portfolio(query, ranked, baseline):
++    """Narrow research arm. Call AFTER original v2 + protect_first_match.
++
++    Require independent whole indexed event candidates, no dependencies, no
++    scope/history changes. Reuse original MemoryItems; no synthesized spans.
++    Unsupported input retains baseline. Local source checks are NOT authority.
++    The caller must require the real final delivery guard for both alternatives.
++    """
++    from agent_memory.domain import Citation, MemoryKind
++    from agent_memory.retrieval.candidate_identity import candidate_identity, citation_proof, source_ids
++    from agent_memory.retrieval.evidence import SourceEvidence
++    from agent_memory.retrieval.packing import NativePackingResult, _indexed_event_span, token_estimate
++
++    ranked = tuple(ranked)
++    if (baseline.state or query.valid_at is not None or query.known_at is not None
++            or not 0 < query.limit <= MAX_ITEMS or not 0 < query.token_budget <= MAX_BUDGET
++            or len(ranked) > MAX_WINDOWS or len({i.id for i in ranked}) != len(ranked)
++            or baseline.metadata.get('packing_dependency_groups')):
++        return baseline
++    parents = {}
++    lengths = {}
++    for item in ranked:
++        if (item.kind != MemoryKind.EVENT or source_ids(item) != (item.id,)
++                or item.metadata.get('context_only') is True or item.metadata.get('excerpt')
++                or _indexed_event_span(item) is None):
++            return baseline
++        ev = SourceEvidence.from_item(item, require_revision=True)
++        if (ev is None or ev.span.start != 0 or ev.span.end != ev.source_chars
++                or not ev.matches_source(item.text, item.text)):
++            return baseline
++        parents[item.id] = item
++        lengths[item.id] = len(item.text)
++    spans = {}
++    for item in baseline.items:
++        parent = parents.get(item.id)
++        if (parent is None or item.kind != MemoryKind.EVENT or source_ids(item) != (item.id,)
++                or item.metadata.get('context_only') is True):
++            return baseline
++        ev = SourceEvidence.from_item(item, require_revision=True)
++        if (ev is None or ev.revision != parent.metadata.get('source_revision')
++                or not ev.matches_source(item.text, parent.text)
++                or candidate_identity(item) != candidate_identity(parent)):
++            return baseline
++        spans.setdefault(item.id, []).append((ev.span.start, ev.span.end))
++    if (len(baseline.items) > query.limit or baseline.tokens > query.token_budget
++            or baseline.tokens != sum(token_estimate(item.text) for item in baseline.items)):
++        return baseline
++    before = bundle_utility(lengths, spans)
++    # The old post-hoc check discarded the unconstrained optimum even when
++    # another, anchor-preserving solution beat the baseline. Express the
++    # existing leading-match protection as a hard constraint in the DP.
++    from agent_memory.retrieval.packing import _matched_passage
++    hit = next((h for item in ranked if (h := _matched_passage(item)) is not None), None)
++    required = ()
++    if hit is not None:
++        ev = SourceEvidence.from_item(hit, require_revision=True)
++        if ev is None:
++            return baseline
++        intervals = [(max(lo, ev.span.start)-ev.span.start, min(hi, ev.span.end)-ev.span.start)
++                     for lo, hi in spans.get(hit.id, ()) if max(lo, ev.span.start) < min(hi, ev.span.end)]
++        if covered_length(intervals, ev.span.end-ev.span.start) == ev.span.end-ev.span.start:
++            required = (next(i for i, item in enumerate(ranked) if item.id == hit.id),)
++    costs = [token_estimate(i.text) for i in ranked]
++    if any(costs[i] > query.token_budget for i in required):
++        return baseline
++    selected = optimize_whole_windows(costs, budget=query.token_budget, limit=query.limit,
++                                      required_positions=required)
++    if selected.utility <= before:
++        return baseline
++    items = tuple(ranked[i] for i in selected.positions)
++    # Do not retain stale baseline proofs/traces. Guard must validate new exact
++    # parent evidence against the current authorized snapshot before delivery.
++    return NativePackingResult((), items, tuple(Citation(i.id, source_ids(i)) for i in items),
++        selected.cost, {'strategy': 'rank-discounted-whole-portfolio/1',
++            'packing_contract': {'schema': 'rank-discounted-whole-portfolio/1',
++                'experimental': True, 'budget_unit': 'estimated_content_tokens'},
++            'coverage': 'partial', 'world_negative': False,
++            'citation_spans': tuple(citation_proof(i, source_ids(i)) for i in items),
++            'packing_input_count': len(ranked)})
+diff --git a/experiments/public_longmemeval/portfolio_ablation.py b/experiments/public_longmemeval/portfolio_ablation.py
+new file mode 100644
+--- /dev/null
++++ b/experiments/public_longmemeval/portfolio_ablation.py
+@@ -0,0 +1,110 @@
++"""Temporary-workspace-only matched development experiment; no API calls.
++
++This runner uses the existing candidate recorder and evaluator, not the prior
++historical BM25 bundle replay. Run on a clean LOCAL commit of the supplied
++patch; do not push it. Only scoring reads evaluator-only labels / raw dataset.
++"""
++from __future__ import annotations
++import argparse
++import asyncio
++import json
++from pathlib import Path
++import platform
++import subprocess
++import tempfile
++from . import development_retrieval as dev
++from . import candidate_attribution as ca
++
++PROTOCOL='longmemeval-s-cleaned/development-rank-portfolio/1'
++ARMS=('bm25-window','native-default-no-model','native-rank-portfolio')
++
++
++def identity(prepared, *, score=False):
++    from .core import core_identity
++    from .public_retrieval import sha, DATASET_REVISION, DATASET_SHA256
++    selected, manifest=dev.pinned_inputs(prepared, score=score)
++    core=core_identity()
++    if not core['git_revision'] or subprocess.check_output(
++            ['git','status','--porcelain','--untracked-files=all','--','src','experiments/public_longmemeval'],text=True).strip():
++        raise ValueError('clean local experiment checkout required')
++    return selected, {'protocol':PROTOCOL,'window_mode':'turn-aligned','split':'development',
++        'cases':len(selected),'dataset_revision':DATASET_REVISION,'dataset_sha256':DATASET_SHA256,
++        'prepared_manifest_sha256':manifest,'core_identity':core,'runner_sha256':sha(Path(__file__)),
++        'candidate_runner_sha256':sha(Path(ca.__file__)),'evaluator_sha256':sha(Path(dev.__file__)),
++        'item_limit':dev.ITEM_LIMIT,'estimated_content_token_cap':dev.TOKEN_BUDGET,
++        'window_token_cap':dev.CHUNK_BUDGET,'model_calls':0,'model_tokens':0,'model_api_cost_usd':0}
++
++
++def check_pool(base, proposal):
++    # Same exact post-RRF candidates in the same order, no extra source context
++    # admitted by the alternative. No labels, score, or corpus text in output.
++    for stage in ('candidate_exact','reranked_exact','packing_input_upper_bound'):
++        a,b=base['stages'][stage],proposal['stages'][stage]
++        if a!=b or list(a)!=list(b):
++            raise ValueError('candidate pool changed; not a packing-only comparison')
++
++
++async def retrieve(prepared,output):
++    selected,header=identity(prepared)
++    queries=dev.read_selected(prepared/'queries.jsonl',selected)
++    corpus=dev.read_selected(prepared/'corpus.jsonl',selected)
++    if output.exists():raise FileExistsError(output)
++    rows=[]
++    with tempfile.TemporaryDirectory(prefix='rank-portfolio-') as tmp:
++        for index,cid in enumerate(sorted(selected)):
++            q=queries[cid]
++            if set(q)!={'case_id','question','question_date'}:raise ValueError('unexpected query fields')
++            windows=dev.make_windows(corpus.pop(cid),window_mode='turn-aligned')
++            bm25=dev.bm25_arm(q['question'],windows)
++            native={}
++            for flag in ((False,True) if index%2==0 else (True,False)):
++                native[flag]=await ca.retrieve_case(q['question'],windows,Path(tmp)/f'{index}-{int(flag)}.sqlite3',
++                    experimental_rank_portfolio=flag)
++            check_pool(native[False],native[True])
++            rows.append({'case_id':cid,'arm':ARMS[0],**bm25})
++            for flag in (False,True):
++                n=native[flag]
++                rows.append({'case_id':cid,'arm':ARMS[1+int(flag)],**n['delivery'],
++                    'ingest_seconds':n['ingest_seconds'],'retrieval_seconds':n['instrumented_retrieval_seconds'],
++                    'packing_strategy':n.get('packing_strategy','original-v2')})
++            print(json.dumps({'completed_cases':index+1}),flush=True)
++    dev.write_new(output,{**header,'python':platform.python_version(),'platform':platform.platform(),'rows':rows})
++
++
++def score(prepared,results,data,output):
++    from .public_retrieval import sha, DATASET_SHA256
++    from .answer_turn_coverage import score_answer_turns
++    selected,expected=identity(prepared,score=True)
++    run=json.loads(results.read_text(encoding='utf-8'))
++    if any(run.get(k)!=v for k,v in expected.items()) or sha(data)!=DATASET_SHA256:
++        raise ValueError('input identity mismatch')
++    keys=[(r['case_id'],r['arm']) for r in run['rows']]
++    if len(keys)!=len(set(keys)) or set(keys)!={(cid,arm) for cid in selected for arm in ARMS}:
++        raise ValueError('incomplete or duplicate experiment cohort')
++    gold=dev.read_selected(prepared/'gold.evaluator-only.jsonl',selected)
++    if any(x['split']!='development' for x in gold.values()):raise ValueError('holdout not eligible')
++    # Adapt to the existing evaluator's two-arm contract, recording the aliases
++    # in the report. Both pairs compare with the SAME BM25 run, not old results.
++    reports={}
++    for arm in ARMS[1:]:
++        two={**run,'protocol':dev.ALIGNED_PROTOCOL,'rows':[
++            {**r,'arm':dev.ARMS[0] if r['arm']==ARMS[0] else dev.ARMS[1]}
++            for r in run['rows'] if r['arm'] in (ARMS[0],arm)]}
++        reports[arm]={'aliases':{dev.ARMS[0]:ARMS[0],dev.ARMS[1]:arm},
++            **dev.score_rows(two,gold),'answer_turn_diagnostic':score_answer_turns(data,selected,two,gold)}
++    dev.write_new(output,{**expected,'results_sha256':sha(results),'answer_accuracy':None,
++        'portfolio_selected_cases':sum(r.get('packing_strategy')=='rank-discounted-whole-portfolio/1'
++            for r in run['rows'] if r['arm']==ARMS[2]),'comparisons':reports,
++        'limitations':['Development only, instrumented timings, estimated content budget.',
++            'No QA, no paid model calls, no independent holdout or competitor SOTA comparison.']})
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__);s=p.add_subparsers(dest='command',required=True)
++    for name in ('retrieve','score'):
++        a=s.add_parser(name);a.add_argument('--prepared',type=Path,required=True);a.add_argument('--output',type=Path,required=True)
++        if name=='score':a.add_argument('--results',type=Path,required=True);a.add_argument('--data',type=Path,required=True)
++    a=p.parse_args()
++    if a.command=='retrieve':asyncio.run(retrieve(a.prepared,a.output))
++    else:score(a.prepared,a.results,a.data,a.output)
++if __name__=='__main__':main()
+diff --git a/experiments/public_longmemeval/tests/test_native_rank_portfolio.py b/experiments/public_longmemeval/tests/test_native_rank_portfolio.py
+new file mode 100644
+--- /dev/null
++++ b/experiments/public_longmemeval/tests/test_native_rank_portfolio.py
+@@ -0,0 +1,74 @@
++"""Integration tests for a real repository checkout (not run in isolated sandbox)."""
++from dataclasses import replace
++from datetime import datetime, timezone
++from hashlib import sha256
++from json import dumps
++import tempfile
++from pathlib import Path
++import unittest
++
++from agent_memory.composition import build_local_kernel
++from agent_memory.domain import Citation, MemoryItem, MemoryKind, MemoryQuery, MemoryScope
++from agent_memory.retrieval.packing import NativePackingResult, _narrow_event, token_estimate
++from agent_memory.retrieval.candidate_identity import citation_proof
++from agent_memory.retrieval.rank_portfolio import choose_native_portfolio
++from experiments.public_longmemeval import candidate_attribution as ca
++from experiments.public_longmemeval import portfolio_ablation as ab
++
++
++def candidate(wid,text):
++    revision=sha256(text.encode()).hexdigest()
++    span={'start':0,'end':len(text),'unit':'characters'}
++    locator=sha256(dumps(['events',wid,revision,0,len(text)]).encode()).hexdigest()
++    return MemoryItem(wid,MemoryKind.EVENT,text,1.0,datetime.now(timezone.utc),
++        {'source_event_ids':(wid,),'source_revision':revision,'source_chars':len(text),
++         'source_span':span,'lexical_chunk_id':locator})
++
++
++class NativeContract(unittest.TestCase):
++    def test_select_existing_full_source_and_rebuild_proofs(self):
++        a,b=candidate('a','a '*80),candidate('b','b '*80)
++        child=_narrow_event(a,a.metadata['source_span'],0,40,'sentence_or_line',sha256(a.text.encode()).hexdigest())
++        baseline=NativePackingResult((),(child,),(Citation('a',('a',)),),token_estimate(child.text),
++            {'citation_spans':(citation_proof(child,('a',)),)})
++        q=MemoryQuery(MemoryScope('portfolio-test'),'test',limit=2,token_budget=80,include_current_state=False)
++        chosen=choose_native_portfolio(q,(a,b),baseline)
++        self.assertEqual(chosen.items,(a,b));self.assertEqual(chosen.tokens,80)
++        self.assertEqual(chosen.metadata['citation_spans'],tuple(citation_proof(i,(i.id,)) for i in (a,b)))
++        self.assertEqual(baseline.items,(child,))
++        # An old or forged excerpt cannot be used as evidence to switch bundles.
++        stale=replace(child,metadata={**child.metadata,'source_revision':'0'*64})
++        old=replace(baseline,items=(stale,))
++        self.assertIs(choose_native_portfolio(q,(a,b),old),old)
++        self.assertIs(choose_native_portfolio(q,(a,a),baseline),baseline)
++        dependent=replace(b,metadata={**b.metadata,'context_only':True})
++        self.assertIs(choose_native_portfolio(q,(a,dependent),baseline),baseline)
++    def test_anchor_constraint_finds_feasible_alternative(self):
++        a=candidate('a','a '*160)
++        a=replace(a,metadata={**a.metadata,'context_reason':'matched','lexical_ranker':'scoped-bm25/1',
++            'matched_source_span':{'start':0,'end':40,'unit':'characters'}})
++        ranked=(a,*(candidate(x,x+' '*119) for x in 'bcd'))
++        child=_narrow_event(a,a.metadata['source_span'],0,40,'sentence_or_line',sha256(a.text.encode()).hexdigest())
++        baseline=NativePackingResult((),(child,),(Citation('a',('a',)),),token_estimate(child.text),
++            {'citation_spans':(citation_proof(child,('a',)),)})
++        q=MemoryQuery(MemoryScope('portfolio-test'),'test',limit=3,token_budget=100,include_current_state=False)
++        chosen=choose_native_portfolio(q,ranked,baseline)
++        self.assertEqual(chosen.items,(a,));self.assertEqual(chosen.tokens,80)
++        self.assertEqual(chosen.metadata['citation_spans'],(citation_proof(a,('a',)),))
++        self.assertIs(choose_native_portfolio(replace(q,token_budget=64),ranked,baseline),baseline)
++    def test_requires_guard(self):
++        with self.assertRaises(ValueError):build_local_kernel(':memory:',experimental_rank_portfolio=True)
++
++
++class RealKernelSmoke(unittest.IsolatedAsyncioTestCase):
++    async def test_same_pool_guarded_delivery(self):
++        windows={f'window-{i}':{'text':f'[2025-01-01] user: project alpha item {i}. '+('alpha detail. '*i),
++                   'occurred_at':'2025-01-01T00:00:00+00:00','session_id':f'session-{i}',
++                   'prefix_chars':13,'body_start':0} for i in range(1,8)}
++        with tempfile.TemporaryDirectory() as tmp:
++            base=await ca.retrieve_case('project alpha',windows,Path(tmp)/'a.sqlite3')
++            alt=await ca.retrieve_case('project alpha',windows,Path(tmp)/'b.sqlite3',experimental_rank_portfolio=True)
++        ab.check_pool(base,alt)
++        self.assertLessEqual(alt['delivery']['estimated_content_tokens'],2048)
++        self.assertLessEqual(alt['delivery']['delivered_items'],10)
++        self.assertIn('packing_strategy',alt)
+diff --git a/experiments/public_longmemeval/tests/test_rank_portfolio.py b/experiments/public_longmemeval/tests/test_rank_portfolio.py
+new file mode 100644
+--- /dev/null
++++ b/experiments/public_longmemeval/tests/test_rank_portfolio.py
+@@ -0,0 +1,81 @@
++import itertools
++import random
++import unittest
++from fractions import Fraction
++from agent_memory.retrieval.rank_portfolio import optimize_whole_windows, covered_length, bundle_utility
++
++class TestPortfolio(unittest.TestCase):
++    def test_exact_exhaustive_500(self):
++        rng=random.Random(42)
++        for _ in range(500):
++            n=rng.randrange(0,11); costs=[rng.randrange(1,30) for _ in range(n)]
++            budget=rng.randrange(0,70); limit=rng.randrange(0, min(n,10)+1)
++            choices=[]
++            for k in range(limit+1):
++                for positions in itertools.combinations(range(n),k):
++                    cost=sum(costs[i] for i in positions)
++                    if cost<=budget:
++                        value=sum((Fraction(1,i+1) for i in positions),Fraction())
++                        mask=sum(1<<(n-i-1) for i in positions)
++                        choices.append((value,-cost,-k,mask,positions))
++            expect=max(choices); actual=optimize_whole_windows(costs,budget=budget,limit=limit)
++            self.assertEqual((actual.utility,actual.cost,actual.positions),(expect[0],-expect[1],expect[-1]))
++    def test_budget_and_item(self):
++        r=optimize_whole_windows([10,3,3,1],budget=6,limit=2)
++        self.assertEqual(r.positions,(1,2));self.assertEqual(r.cost,6)
++    def test_skip_does_not_renumber(self):
++        r=optimize_whole_windows([100,5],budget=5,limit=1)
++        self.assertEqual(r.utility,Fraction(1,2));self.assertEqual(r.positions,(1,))
++    def test_overlap(self):
++        self.assertEqual(covered_length([(0,5),(3,8),(8,9),(0,1)],10),9)
++        self.assertEqual(bundle_utility({'a':10,'b':20},{'a':[(0,5),(3,8)],'b':[(0,20)]}),Fraction(13,10))
++    def test_fail_closed(self):
++        for costs,b,l in [([0],10,1),([True],10,1),([1]*61,10,1),([1],2049,1),([1],1,11),([1],-1,1)]:
++            with self.assertRaises(ValueError):optimize_whole_windows(costs,budget=b,limit=l)
++        for spans in [[(-1,1)],[(0,11)],[(1,1)],[(False,1)]]:
++            with self.assertRaises(ValueError):covered_length(spans,10)
++        with self.assertRaises(ValueError):bundle_utility({'a':10},{'b':[(0,1)]})
++    def test_cost_bound_monotone(self):
++        rng=random.Random(7)
++        for _ in range(100):
++            n=rng.randrange(1,20); low=[rng.randrange(1,50) for _ in range(n)];high=[a+rng.randrange(0,30) for a in low]
++            self.assertLessEqual(optimize_whole_windows(high,budget=100,limit=5).utility,optimize_whole_windows(low,budget=100,limit=5).utility)
++    def test_max_capacity(self):
++        r=optimize_whole_windows([512]*60)
++        self.assertEqual(r.positions,(0,1,2,3));self.assertEqual(r.cost,2048);self.assertEqual(r.utility,Fraction(25,12))
++
++class AnchorTests(unittest.TestCase):
++    def test_counterexample(self):
++        costs=[80,30,30,30]
++        free=optimize_whole_windows(costs,budget=100,limit=3)
++        anchored=optimize_whole_windows(costs,budget=100,limit=3,required_positions=(0,))
++        self.assertEqual(free.positions,(1,2,3))
++        self.assertEqual(anchored.positions,(0,))
++        self.assertEqual(anchored.utility,1)
++        self.assertEqual(anchored.cost,80)
++    def test_required_not_first(self):
++        self.assertEqual(optimize_whole_windows([2,2,2,2],budget=4,limit=2,required_positions=(3,)).positions,(0,3))
++    def test_infeasible_and_invalid(self):
++        for req,budget,limit in [((0,),1,1),((0,1),4,1),((0,0),5,2),((True,),5,2),((2,),5,2),((-1,),5,2)]:
++            with self.assertRaises(ValueError):optimize_whole_windows([2,2],budget=budget,limit=limit,required_positions=req)
++    def test_random_anchored_exhaustive(self):
++        r=random.Random(20261211)
++        for _ in range(500):
++            n=r.randrange(1,11);costs=[r.randrange(1,30) for i in range(n)]
++            limit=r.randrange(1,min(10,n)+1);required=set(r.sample(range(n),r.randrange(1,limit+1)))
++            budget=sum(costs[i] for i in required)+r.randrange(0,80)
++            actual=optimize_whole_windows(costs,budget=budget,limit=limit,required_positions=tuple(sorted(required)))
++            options=[]
++            for k in range(len(required),limit+1):
++                for p in itertools.combinations(range(n),k):
++                    cost=sum(costs[i] for i in p)
++                    if required<=set(p) and cost<=budget:
++                        v=sum((Fraction(1,i+1) for i in p),Fraction())
++                        options.append((v,-cost,-k,sum(1<<(n-i-1) for i in p),p))
++            x=max(options)
++            self.assertEqual((actual.utility,actual.cost,actual.positions),(x[0],-x[1],x[-1]))
++    def test_no_constraint_rank_preserved(self):
++        r=optimize_whole_windows([999,2,3],budget=5,limit=2,required_positions=(2,))
++        self.assertEqual((r.positions,r.utility),((1,2),Fraction(5,6)))
++
++if __name__=='__main__':unittest.main()

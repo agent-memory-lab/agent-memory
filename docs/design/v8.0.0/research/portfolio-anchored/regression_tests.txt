@@ -1,0 +1,12 @@
+test_budget_and_item (test_original_solver.TestPortfolio.test_budget_and_item) ... ok
+test_cost_bound_monotone (test_original_solver.TestPortfolio.test_cost_bound_monotone) ... ok
+test_exact_exhaustive_500 (test_original_solver.TestPortfolio.test_exact_exhaustive_500) ... ok
+test_fail_closed (test_original_solver.TestPortfolio.test_fail_closed) ... ok
+test_max_capacity (test_original_solver.TestPortfolio.test_max_capacity) ... ok
+test_overlap (test_original_solver.TestPortfolio.test_overlap) ... ok
+test_skip_does_not_renumber (test_original_solver.TestPortfolio.test_skip_does_not_renumber) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.102s
+
+OK

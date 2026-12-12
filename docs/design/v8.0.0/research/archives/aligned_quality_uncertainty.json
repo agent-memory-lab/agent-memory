@@ -1,0 +1,161 @@
+{
+  "raw_zip_sha256": "a0c1297d2af8c5465490b930f870644cd270cdc7a5c478c9c7cc905f59caee54",
+  "aligned_zip_sha256": "12fd510abf86380e097dbdb9bb5d3c1048961596f3a3696dd2feb7a64a4651a1",
+  "raw_commit": "3810dc4962200a24049ce3161445c1cd0a72a18c",
+  "aligned_commit": "5b725dbffa3c90c15c0aa8d0b60e4fb2129084a9",
+  "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "seed": 42,
+  "replicates": 20000,
+  "comparisons": {
+    "bm25-window_aligned_vs_raw": {
+      "labelled_turn_full_fraction": {
+        "n": 44,
+        "delta_pp": 6.06060606060606,
+        "bootstrap_95_percentile_pp": [
+          -1.893939393939394,
+          14.772727272727273
+        ],
+        "wins": 6,
+        "losses": 3,
+        "ties": 35
+      },
+      "labelled_turn_any_fraction": {
+        "n": 44,
+        "delta_pp": 5.303030303030303,
+        "bootstrap_95_percentile_pp": [
+          -2.6515151515151514,
+          14.015151515151517
+        ],
+        "wins": 6,
+        "losses": 4,
+        "ties": 34
+      },
+      "all_labelled_turns_full": {
+        "n": 44,
+        "delta_pp": 6.818181818181818,
+        "bootstrap_95_percentile_pp": [
+          -4.545454545454546,
+          18.181818181818183
+        ],
+        "wins": 5,
+        "losses": 2,
+        "ties": 37
+      }
+    },
+    "native-default-no-model_aligned_vs_raw": {
+      "labelled_turn_full_fraction": {
+        "n": 44,
+        "delta_pp": 10.53030303030303,
+        "bootstrap_95_percentile_pp": [
+          0.7575757575757575,
+          21.59090909090909
+        ],
+        "wins": 7,
+        "losses": 3,
+        "ties": 34
+      },
+      "labelled_turn_any_fraction": {
+        "n": 44,
+        "delta_pp": 2.9545454545454537,
+        "bootstrap_95_percentile_pp": [
+          -2.3484848484848486,
+          8.636363636363637
+        ],
+        "wins": 5,
+        "losses": 3,
+        "ties": 36
+      },
+      "all_labelled_turns_full": {
+        "n": 44,
+        "delta_pp": 9.090909090909092,
+        "bootstrap_95_percentile_pp": [
+          -2.272727272727273,
+          22.727272727272727
+        ],
+        "wins": 6,
+        "losses": 2,
+        "ties": 36
+      }
+    },
+    "aligned_native_vs_bm25": {
+      "labelled_turn_full_fraction": {
+        "n": 44,
+        "delta_pp": -1.1363636363636365,
+        "bootstrap_95_percentile_pp": [
+          -7.954545454545454,
+          5.681818181818182
+        ],
+        "wins": 3,
+        "losses": 3,
+        "ties": 38
+      },
+      "labelled_turn_any_fraction": {
+        "n": 44,
+        "delta_pp": 1.1363636363636365,
+        "bootstrap_95_percentile_pp": [
+          -5.681818181818182,
+          7.954545454545454
+        ],
+        "wins": 4,
+        "losses": 2,
+        "ties": 38
+      },
+      "all_labelled_turns_full": {
+        "n": 44,
+        "delta_pp": 0.0,
+        "bootstrap_95_percentile_pp": [
+          -9.090909090909092,
+          9.090909090909092
+        ],
+        "wins": 2,
+        "losses": 2,
+        "ties": 40
+      }
+    }
+  },
+  "aligned_native_missing_by_type": {
+    "multi-session": {
+      "cases": 11,
+      "labels": 27,
+      "missing_full_turns": 11,
+      "unhit_turns": 9,
+      "missing_case_macro_mass": 3.8333333333333335
+    },
+    "temporal-reasoning": {
+      "cases": 11,
+      "labels": 21,
+      "missing_full_turns": 7,
+      "unhit_turns": 7,
+      "missing_case_macro_mass": 3.166666666666667
+    },
+    "single-session-assistant": {
+      "cases": 6,
+      "labels": 6,
+      "missing_full_turns": 0,
+      "unhit_turns": 0,
+      "missing_case_macro_mass": 0.0
+    },
+    "knowledge-update": {
+      "cases": 7,
+      "labels": 14,
+      "missing_full_turns": 1,
+      "unhit_turns": 1,
+      "missing_case_macro_mass": 0.5
+    },
+    "single-session-user": {
+      "cases": 6,
+      "labels": 6,
+      "missing_full_turns": 0,
+      "unhit_turns": 0,
+      "missing_case_macro_mass": 0.0
+    },
+    "single-session-preference": {
+      "cases": 3,
+      "labels": 5,
+      "missing_full_turns": 2,
+      "unhit_turns": 2,
+      "missing_case_macro_mass": 1.3333333333333335
+    }
+  },
+  "limitation": "Exploratory paired case resampling, not independent holdout evidence or corrected inference after adaptive development selection. No QA scores; no model inference."
+}

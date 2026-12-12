@@ -1,0 +1,81 @@
+diff --git a/src/agent_memory/retrieval/evidence_research.py b/src/agent_memory/retrieval/evidence_research.py
+--- a/src/agent_memory/retrieval/evidence_research.py
++++ b/src/agent_memory/retrieval/evidence_research.py
+@@ -236,6 +236,33 @@
+     ))
+ 
+ 
++def _can_recover_wave(session, records, round_index):
++    """Admission for one append-only retry of the original open fact query.
++
++    These are lower bounds on work still required, not a promise that a
++    reader of the expanded evidence will fit the transport/time budget.
++    Session.call and the normal aggregate and delivery guards remain binding.
++    """
++    contract = session.contract
++    limits = contract.limits
++    # Search + input guard + reader + final guard, and two optional journal
++    # calls. No new planner/temporal call is needed for a successful fact retry.
++    minimum_calls = 4 + 2 * int(session.sink is not None)
++    minimum_transport = (
++        len(canonical_json((contract.fingerprint, contract.query.text)).encode())
++        + contract.query.token_budget + limits.reader_output_tokens
++    )
++    return (
++        all(req.kind == "fact" for req in contract.requirements)
++        and round_index + 1 < limits.max_rounds
++        and session.calls + minimum_calls <= limits.max_calls
++        and session.models + 1 <= limits.max_model_calls
++        and session.tokens + minimum_transport <= limits.max_reserved_tokens
++        and len(records) < limits.max_evidence_items
++        and sum(token_estimate(r.text) for r in records) < contract.query.token_budget
++    )
++
++
+ class EvidenceResearchLoop:
+     """A host-owned query, one initial recall, then at most N bounded waves.
+ 
+@@ -308,14 +335,25 @@
+                 ))
+             pending = (None,)
+             attempted = set()
++            recovery_used = False
++            recovery_pending = False
+             for round_index in range(contract.limits.max_rounds):
++                recovering = recovery_pending
++                recovery_pending = False
+                 before = {r.key for r in records}
+                 before_receipts = {r.signature for r in receipts}
+                 for gap_index, gap in enumerate(pending):
+                     requirement = requirements[gap.requirement_id] if gap else None
+                     route = gap.route if gap else "native"
+                     search_contract = contract
+-                    if budgeted:
++                    if budgeted and recovering:
++                        # Use the original query and full original cap exactly
++                        # once. The unique union must still fit the global cap;
++                        # never drop previously observed inputs to make room.
++                        session.events.append(ResearchEvent(
++                            "wave_recovery", "original_query_full_cap"
++                        ))
++                    elif budgeted:
+                         search_contract = _wave_contract(
+                             contract, records, initial=round_index == 0,
+                             searches_left=len(pending) - gap_index,
+@@ -393,6 +431,16 @@
+                     and before == {r.key for r in records}
+                     and before_receipts == {r.signature for r in receipts}
+                 ):
++                    if budgeted and not recovery_used and _can_recover_wave(
++                        session, records, round_index
++                    ):
++                        recovery_used = True
++                        recovery_pending = True
++                        pending = (None,)
++                        session.events.append(ResearchEvent(
++                            "wave_recovery", "scheduled_after_no_progress"
++                        ))
++                        continue
+                     raise _Stop("no_new_evidence")
+                 await session.record("evidence", "acquired", records)
+                 await self._guard_model_input(session, "reader", records, bundles, receipts)

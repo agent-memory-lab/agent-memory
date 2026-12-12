@@ -1,0 +1,11 @@
+test_complementary_partial (test_quality_bounds.BoundsTests.test_complementary_partial) ... ok
+test_disjoint_constraints (test_quality_bounds.BoundsTests.test_disjoint_constraints) ... ok
+test_exact_observed (test_quality_bounds.BoundsTests.test_exact_observed) ... ok
+test_inconsistent (test_quality_bounds.BoundsTests.test_inconsistent) ... ok
+test_random_independent_exhaustive (test_quality_bounds.BoundsTests.test_random_independent_exhaustive) ... ok
+test_sweep_overlapping (test_quality_bounds.BoundsTests.test_sweep_overlapping) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.102s
+
+OK

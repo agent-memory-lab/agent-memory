@@ -1,0 +1,11 @@
+test_anchor_counterexample_actual_adapter (test_adapter_anchor.AdapterAnchorTests.test_anchor_counterexample_actual_adapter) ... ok
+test_anchor_exceeds_budget_retains_baseline (test_adapter_anchor.AdapterAnchorTests.test_anchor_exceeds_budget_retains_baseline) ... ok
+test_higher_baseline_utility_retained (test_adapter_anchor.AdapterAnchorTests.test_higher_baseline_utility_retained) ... ok
+test_history_retains_baseline (test_adapter_anchor.AdapterAnchorTests.test_history_retains_baseline) ... ok
+test_split_incomplete_anchor_does_not_force_parent (test_adapter_anchor.AdapterAnchorTests.test_split_incomplete_anchor_does_not_force_parent) ... ok
+test_unsupported_or_stale_retains_baseline (test_adapter_anchor.AdapterAnchorTests.test_unsupported_or_stale_retains_baseline) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.004s
+
+OK

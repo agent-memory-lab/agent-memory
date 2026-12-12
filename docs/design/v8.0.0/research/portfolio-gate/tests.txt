@@ -1,0 +1,15 @@
+test_bad_guard_count_rejected (test_portfolio_acceptance.GateTests.test_bad_guard_count_rejected) ... ok
+test_control_drift_rejected (test_portfolio_acceptance.GateTests.test_control_drift_rejected) ... ok
+test_fallback_changed_rejected (test_portfolio_acceptance.GateTests.test_fallback_changed_rejected) ... ok
+test_no_paid_model_and_no_holdout (test_portfolio_acceptance.GateTests.test_no_paid_model_and_no_holdout) ... ok
+test_order_drift_rejected (test_portfolio_acceptance.GateTests.test_order_drift_rejected) ... ok
+test_overlay_matches_anchored_patch_postimages (test_portfolio_acceptance.GateTests.test_overlay_matches_anchored_patch_postimages) ... ok
+test_real_archived_controls_and_contract (test_portfolio_acceptance.GateTests.test_real_archived_controls_and_contract) ... ok
+test_solver_identity_pinned (test_portfolio_acceptance.GateTests.test_solver_identity_pinned) ... ok
+test_unexpected_source_or_missing_arm_rejected (test_portfolio_acceptance.GateTests.test_unexpected_source_or_missing_arm_rejected) ... ok
+test_validated_but_pruned_rejected (test_portfolio_acceptance.GateTests.test_validated_but_pruned_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.445s
+
+OK

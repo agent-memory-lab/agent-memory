@@ -1,0 +1,433 @@
+diff --git a/.github/workflows/public-development-candidate-attribution.yml b/.github/workflows/public-development-candidate-attribution.yml
+new file mode 100644
+index 0000000..023c0ad
+--- /dev/null
++++ b/.github/workflows/public-development-candidate-attribution.yml
+@@ -0,0 +1,51 @@
++name: Public development candidate attribution
++on:
++  push:
++    branches: [codex/public-candidate-attribution-20261211]
++permissions:
++  contents: read
++concurrency:
++  group: public-development-retrieval
++  cancel-in-progress: false
++jobs:
++  development:
++    if: github.ref == 'refs/heads/codex/public-candidate-attribution-20261211'
++    runs-on: ubuntu-latest
++    timeout-minutes: 45
++    env:
++      PYTHONPATH: src
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          persist-credentials: false
++      - uses: actions/setup-python@v5
++        with:
++          python-version: '3.13'
++      - name: Contract and actual kernel integration tests
++        run: python -m unittest experiments.public_longmemeval.tests.test_candidate_attribution -v
++      - name: Download pinned dataset
++        run: python -m experiments.public_longmemeval.download_full
++      - name: Prepare frozen artifacts
++        run: |
++          python -m experiments.public_longmemeval.public_retrieval prepare \
++            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
++            --output "$RUNNER_TEMP/prepared"
++      - name: Collect exact candidate spans without gold or models
++        run: |
++          mkdir "$RUNNER_TEMP/attribution"
++          python -m experiments.public_longmemeval.candidate_attribution retrieve \
++            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/attribution/rankings.json"
++      - name: Score candidate availability vs actual delivery
++        run: |
++          python -m experiments.public_longmemeval.candidate_attribution score \
++            --prepared "$RUNNER_TEMP/prepared" --results "$RUNNER_TEMP/attribution/rankings.json" \
++            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
++            --output "$RUNNER_TEMP/attribution/summary.json"
++      - uses: actions/upload-artifact@v4
++        with:
++          name: public-development-candidate-attribution-${{ github.sha }}
++          path: |
++            ${{ runner.temp }}/attribution/rankings.json
++            ${{ runner.temp }}/attribution/summary.json
++          if-no-files-found: error
++          retention-days: 7
+diff --git a/experiments/public_longmemeval/candidate_attribution.py b/experiments/public_longmemeval/candidate_attribution.py
+new file mode 100644
+index 0000000..198e654
+--- /dev/null
++++ b/experiments/public_longmemeval/candidate_attribution.py
+@@ -0,0 +1,292 @@
++"""Development-only native candidate attribution; no production changes or models.
++
++Capture the actual RRF inputs/outputs, reconcile with the final guarded trace,
++then score original labelled turn coordinates in a separate process. Source
++context and packing-input identity traces give only optimistic full-window
++bounds, never an assertion of exact delivered text or authorization.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++from collections import Counter, defaultdict
++from datetime import datetime
++from hashlib import sha256
++import json
++from pathlib import Path
++import subprocess
++import tempfile
++from time import perf_counter
++
++from . import development_retrieval as dev
++
++PROTOCOL = "longmemeval-s-cleaned/development-candidate-attribution/1"
++STAGES = ("candidate_exact", "reranked_exact", "packing_input_upper_bound", "delivered_exact")
++
++
++def exact_spans(items, windows):
++    """Record only verified body coordinates; no text, scores or gold labels."""
++    from agent_memory.domain import MemoryKind
++    from agent_memory.retrieval.evidence import SourceEvidence, complete_source_metadata_matches
++    from agent_memory.retrieval.candidate_identity import source_ids
++
++    result = defaultdict(list)
++    for item in items:
++        if item.kind != MemoryKind.EVENT or source_ids(item) != (item.id,) or item.id not in windows:
++            raise ValueError("unexpected non-raw candidate")
++        body = windows[item.id]["text"]
++        if item.metadata.get("source_span") is None:
++            if item.text != body or not complete_source_metadata_matches(item):
++                raise ValueError("unverified whole candidate")
++            span = (0, len(body))
++        else:
++            evidence = SourceEvidence.from_item(item, require_revision=True)
++            if evidence is None or not evidence.matches_source(item.text, body):
++                raise ValueError("unverified candidate span")
++            span = (evidence.span.start, evidence.span.end)
++        result[item.id].append(span)
++    return dict(result)
++
++
++def guarded_trace_rows(trace):
++    if trace.get("identity_guard") != "current_authorized_snapshot" or trace.get("truncated") is not False:
++        raise ValueError("guarded complete identity trace required")
++    rows = trace["items"]
++    if trace["count"] != len(rows):
++        # Only public immutable case DBs are eligible. Do not publish the recorder
++        # if any identity was removed at the authoritative delivery boundary.
++        raise ValueError("trace filtered or incomplete")
++    return rows
++
++
++class RecordingReranker:
++    def __init__(self, windows):
++        from agent_memory.providers import ReciprocalRankFusionReranker
++        self.delegate = ReciprocalRankFusionReranker()
++        self.windows = windows
++        self.rounds = []
++
++    async def rerank(self, query, candidates):
++        from agent_memory.retrieval.candidate_selection import stage_summary
++        candidates = tuple(candidates)
++        ranked = tuple(await self.delegate.rerank(query, candidates))
++        self.rounds.append((stage_summary(candidates), stage_summary(ranked),
++                            exact_spans(candidates, self.windows), exact_spans(ranked, self.windows)))
++        return ranked
++
++    def selected(self, trace):
++        c = guarded_trace_rows(trace["candidate_recall"])
++        r = guarded_trace_rows(trace["reranked"])
++        matches = [(cs, rs) for pre, post, cs, rs in self.rounds
++                   if not pre["truncated"] and not post["truncated"]
++                   and pre["items"] == c and post["items"] == r]
++        if not matches or any(pair != matches[0] for pair in matches):
++            raise ValueError("selected candidate round not uniquely attributable")
++        return matches[0]
++
++
++def upper_bound(trace, windows):
++    rows = guarded_trace_rows(trace)
++    result = {}
++    for row in rows:
++        if row["kind"] != "event" or row["id"] not in windows:
++            raise ValueError("unknown packing input identity")
++        result[row["id"]] = [(0, len(windows[row["id"]]["text"]))]
++    return result
++
++
++def original_turn_hits(spans, windows, labels):
++    """Independent half-open interval projection excluding repeated date prefixes."""
++    if not isinstance(spans, dict) or not set(spans).issubset(windows):
++        raise ValueError("unknown source coordinate")
++    by_session = defaultdict(list)
++    for wid, pairs in spans.items():
++        window = windows[wid]
++        dev.merged_length(pairs, len(window["text"]))  # validates all coordinates
++        prefix, offset = window["prefix_chars"], window["body_start"]
++        by_session[window["session_id"]].extend(
++            (offset + max(lo, prefix) - prefix, offset + hi - prefix)
++            for lo, hi in pairs if hi > prefix)
++    hits = []
++    for sid, turns in labels.items():
++        for lo, hi in turns:
++            if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi:
++                raise ValueError("invalid label coordinates")
++            intersection = [(max(lo, a)-lo, min(hi, b)-lo) for a, b in by_session[sid]
++                            if max(lo, a) < min(hi, b)]
++            hits.append((dev.merged_length(intersection, hi-lo), hi-lo))
++    return hits
++
++
++def classify(c, u, d, size):
++    if not (0 <= c <= u <= size and 0 <= d <= u):
++        raise ValueError("inconsistent stage coverage")
++    if d == size:
++        return "delivered_full"
++    if u == 0:
++        return "absent_from_packing_input_windows"
++    if u < size:
++        return "packing_input_windows_insufficient_for_full_turn"
++    if c == size:
++        return "candidate_full_but_not_delivered_full"
++    return "available_window_bound_not_exact_candidate_full"
++
++
++async def retrieve_case(question, windows, db):
++    from agent_memory.composition import build_local_kernel
++    from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
++    from agent_memory.retrieval.packing import token_estimate
++    from .reader_context import core_reader_context
++
++    scope = MemoryScope("public-development-retrieval", session_id="one-case")
++    recorder = RecordingReranker(windows)
++    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True)
++    started = perf_counter()
++    try:
++        await kernel.initialize()
++        for wid, row in windows.items():
++            saved = await kernel.ingest_event(MemoryEvent(scope=scope, event_type="agent.memory",
++                content=row["text"], id=wid, idempotency_key=wid,
++                occurred_at=datetime.fromisoformat(row["occurred_at"])))
++            if saved.event_id != wid or saved.duplicate or saved.claim_ids:
++                raise ValueError("unexpected ingestion")
++        ingest = perf_counter() - started
++        started = perf_counter()
++        bundle = await kernel.retrieve(MemoryQuery(scope, question, limit=dev.ITEM_LIMIT,
++            token_budget=dev.TOKEN_BUDGET, include_current_state=False))
++        context = core_reader_context(bundle, {wid: wid for wid in windows},
++            token_budget=dev.TOKEN_BUDGET, item_limit=dev.ITEM_LIMIT)
++        delivery = dev.evidence_result(context.delivered, windows, token_estimate)
++        # Trace collection adds overhead. This is instrumented latency, not a speedup result.
++        elapsed = perf_counter() - started
++        stages = bundle.retrieval_metadata["retrieval_stages"]
++        candidate, ranked = recorder.selected(stages)
++        return {"delivery": delivery, "stages": {"candidate_exact": candidate,
++            "reranked_exact": ranked, "packing_input_upper_bound": upper_bound(stages["packing_input"], windows),
++            "delivered_exact": delivery["window_spans"]}, "ingest_seconds": ingest,
++            "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds)}
++    finally:
++        await kernel.close()
++
++
++async def retrieve(prepared, output):
++    from .core import core_identity
++    from .public_retrieval import sha, DATASET_SHA256, DATASET_REVISION
++    selected, manifest = dev.pinned_inputs(prepared)
++    queries = dev.read_selected(prepared / "queries.jsonl", selected)
++    corpus = dev.read_selected(prepared / "corpus.jsonl", selected)
++    identity = core_identity()
++    if not identity["git_revision"] or subprocess.check_output([
++        "git", "diff", "--name-only", "HEAD", "--", "src", "experiments/public_longmemeval"], text=True).strip():
++        raise ValueError("clean pinned checkout required")
++    rows = []
++    with tempfile.TemporaryDirectory() as tmp:
++        for i, cid in enumerate(sorted(selected)):
++            q = queries[cid]
++            if set(q) != {"case_id", "question", "question_date"}:
++                raise ValueError("unexpected query fields")
++            windows = dev.make_windows(corpus.pop(cid), window_mode="turn-aligned")
++            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3")
++            rows.append({"case_id": cid, **row})
++            print(json.dumps({"completed_cases": i+1}), flush=True)
++    dev.write_new(output, {"protocol": PROTOCOL, "split": "development", "cases": 50,
++        "window_mode": "turn-aligned", "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
++        "prepared_manifest_sha256": manifest, "core_identity": identity, "runner_sha256": sha(Path(__file__)),
++        "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
++        "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0,
++        "rows": rows})
++
++
++def score(prepared, results, data, output):
++    from .answer_turn_coverage import labelled_turn_ranges, turn_coverage
++    from .core import core_identity
++    from .public_retrieval import DATASET_SHA256, DATASET_REVISION, sha, stable, timestamp
++    selected, manifest = dev.pinned_inputs(prepared, score=True)
++    run = json.loads(results.read_text(encoding="utf-8"))
++    expected = {"protocol": PROTOCOL, "split": "development", "cases": 50, "window_mode": "turn-aligned",
++        "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
++        "prepared_manifest_sha256": manifest, "core_identity": core_identity(), "runner_sha256": sha(Path(__file__)),
++        "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
++        "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0}
++    if any(run[k] != v for k,v in expected.items()) or sha(data) != DATASET_SHA256:
++        raise ValueError("run identity mismatch")
++    rows = {row["case_id"]: row for row in run["rows"]}
++    if len(rows) != len(run["rows"]) or set(rows) != selected:
++        raise ValueError("incomplete cohort")
++    gold = dev.read_selected(prepared / "gold.evaluator-only.jsonl", selected)
++    raw = json.loads(data.read_text(encoding="utf-8"))
++    cases = {}
++    for record in raw:
++        cid = "case-" + stable(record["question_id"])[:24]
++        if cid in selected:
++            if cid in cases:
++                raise ValueError("duplicate evaluator case")
++            cases[cid] = record
++    if set(cases) != selected:
++        raise ValueError("incomplete raw evaluator cases")
++    del raw
++    summaries = []
++    excluded = Counter()
++    for cid in sorted(selected):
++        record, row = cases.pop(cid), rows[cid]
++        if gold[cid]["split"] != "development":
++            raise ValueError("holdout not eligible")
++        labels, unusable = labelled_turn_ranges(record)
++        sessions = [{"source_id": f"session-{i:04d}", "occurred_at": timestamp(date),
++                     "turns": [{"role": t["role"], "content": t["content"]} for t in turns
++                               if t["role"] in {"user", "assistant"}]}
++                    for i,(date,turns) in enumerate(zip(record["haystack_dates"], record["haystack_sessions"], strict=True))]
++        windows = dev.make_windows({"case_id": cid, "sessions": sessions}, window_mode="turn-aligned")
++        final = turn_coverage(row["delivery"], windows, labels)
++        if set(row["stages"]) != set(STAGES) or row["stages"]["delivered_exact"] != row["delivery"]["window_spans"]:
++            raise ValueError("stage mismatch")
++        hits = {stage: original_turn_hits(row["stages"][stage], windows, labels) for stage in STAGES}
++        if gold[cid]["abstention"] or unusable or not labels:
++            excluded["abstention" if gold[cid]["abstention"] else "unusable" if unusable else "missing"] += 1
++            continue
++        counts = Counter()
++        for c,r,u,d in zip(*(hits[s] for s in STAGES), strict=True):
++            if len({c[1],r[1],u[1],d[1]}) != 1 or c != r:
++                # Default RRF cannot introduce or drop coverage. Fail rather than misattribute.
++                raise ValueError("unexpected RRF coverage change")
++            counts[classify(c[0],u[0],d[0],d[1])] += 1
++        stages = {s: {"any": sum(h>0 for h,n in v)/len(v), "full": sum(h==n for h,n in v)/len(v),
++                      "characters": sum(h for h,n in v)/sum(n for h,n in v)} for s,v in hits.items()}
++        if abs(stages["delivered_exact"]["full"] - final["labelled_turn_full_fraction"]) > 1e-12:
++            raise ValueError("independent final scorer disagreement")
++        summaries.append({"case_id": cid, "question_type": gold[cid]["question_type"],
++                          "stages": stages, "labelled_turns": len(hits["delivered_exact"]), "attribution": dict(counts)})
++    def aggregate(values):
++        counts = Counter()
++        for row in values:
++            counts.update(row["attribution"])
++        return {"cases": len(values), "labelled_turns": sum(row["labelled_turns"] for row in values),
++                "stages": {s:{m:sum(row["stages"][s][m] for row in values)/len(values)
++                               for m in ("any", "full", "characters")} for s in STAGES}, "attribution": dict(counts)}
++    dev.write_new(output, {**expected, "rankings_sha256": sha(results), "excluded": dict(excluded),
++        "aggregate": aggregate(summaries), "by_type": {t: aggregate([x for x in summaries if x["question_type"]==t])
++            for t in sorted({x["question_type"] for x in summaries})}, "per_case": summaries,
++        "limitations": ["Packing input is an optimistic whole-window upper bound, not exact candidate text.",
++                        "Candidate-full but final-incomplete does not prove avoidable packing loss under budget.",
++                        "No QA, no holdout, no dense or paid calls, instrumented latency is not a performance baseline."]})
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    sub = p.add_subparsers(dest="command", required=True)
++    for name in ("retrieve", "score"):
++        a = sub.add_parser(name)
++        a.add_argument("--prepared", type=Path, required=True)
++        a.add_argument("--output", type=Path, required=True)
++        if name == "score":
++            a.add_argument("--results", type=Path, required=True)
++            a.add_argument("--data", type=Path, required=True)
++    args = p.parse_args()
++    if args.command == "retrieve":
++        asyncio.run(retrieve(args.prepared, args.output))
++    else:
++        score(args.prepared, args.results, args.data, args.output)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/public_longmemeval/tests/test_candidate_attribution.py b/experiments/public_longmemeval/tests/test_candidate_attribution.py
+new file mode 100644
+index 0000000..8d7f6f2
+--- /dev/null
++++ b/experiments/public_longmemeval/tests/test_candidate_attribution.py
+@@ -0,0 +1,72 @@
++import random
++import tempfile
++from pathlib import Path
++import unittest
++
++from experiments.public_longmemeval import candidate_attribution as diag
++from experiments.public_longmemeval import development_retrieval as dev
++
++
++class AttributionContracts(unittest.TestCase):
++    def test_union_projection_excludes_prefix_and_duplicate_occurrences(self):
++        windows = {"a": {"text": "date:abcdef", "session_id": "s", "prefix_chars": 5, "body_start": 0},
++                   "b": {"text": "date:ghijkl", "session_id": "s", "prefix_chars": 5, "body_start": 6},
++                   "c": {"text": "date:abcdef", "session_id": "t", "prefix_chars": 5, "body_start": 0}}
++        spans = {"a": [(0,8),(6,10)], "b": [(5,8)], "c": [(0,11)]}
++        self.assertEqual(diag.original_turn_hits(spans, windows, {"s": [(0,12)]}), [(8,12)])
++        for invalid in ({"a": [(0,12)]}, {"a": [(True,5)]}, {"missing": [(0,1)]}):
++            with self.assertRaises(ValueError):
++                diag.original_turn_hits(invalid, windows, {"s": [(0,12)]})
++
++    def test_randomized_character_oracle(self):
++        rng = random.Random(42)
++        for _ in range(500):
++            windows, spans, actual = {}, {}, set()
++            pos = 0
++            for i in range(4):
++                prefix = "日期🙂" * rng.randint(1,4)
++                body = "中xé🙂" * rng.randint(1,5)
++                wid = str(i)
++                text = prefix + body
++                windows[wid] = {"text": text, "session_id": "s", "prefix_chars": len(prefix), "body_start": pos}
++                spans[wid] = [tuple(sorted(rng.sample(range(len(text)+1),2))) for _ in range(rng.randrange(5))]
++                for lo,hi in spans[wid]:
++                    actual.update(pos+j-len(prefix) for j in range(max(lo,len(prefix)),hi))
++                pos += len(body)
++            lo,hi = sorted(rng.sample(range(pos+1),2))
++            self.assertEqual(diag.original_turn_hits(spans,windows,{"s": [(lo,hi)]}),
++                             [(len(actual.intersection(range(lo,hi))),hi-lo)])
++
++    def test_conservative_attribution(self):
++        self.assertEqual(diag.classify(0,0,0,10), "absent_from_packing_input_windows")
++        self.assertEqual(diag.classify(3,5,3,10), "packing_input_windows_insufficient_for_full_turn")
++        self.assertEqual(diag.classify(10,10,5,10), "candidate_full_but_not_delivered_full")
++        self.assertEqual(diag.classify(3,10,5,10), "available_window_bound_not_exact_candidate_full")
++        self.assertEqual(diag.classify(0,10,10,10), "delivered_full")
++        for args in ((2,1,0,10),(1,2,3,10),(1,11,0,10)):
++            with self.assertRaises(ValueError):
++                diag.classify(*args)
++
++    def test_no_partial_or_unauthorized_trace(self):
++        trace = {"identity_guard": "current_authorized_snapshot", "truncated": False,
++                 "count": 1, "items": [{"id":"a", "kind":"event"}]}
++        self.assertEqual(diag.upper_bound(trace, {"a":{"text":"abc"}}), {"a":[(0,3)]})
++        for change in ({"count":2},{"truncated":True},{"identity_guard":"other"}):
++            with self.assertRaises(ValueError):
++                diag.upper_bound({**trace,**change}, {"a":{"text":"abc"}})
++
++
++class ActualKernelIntegration(unittest.IsolatedAsyncioTestCase):
++    async def test_recorder_preserves_real_native_delivery(self):
++        windows = dev.make_windows({"case_id":"fixture", "sessions": [
++            {"source_id":f"session-{i:04d}", "occurred_at":"2025-01-01T00:00:00+00:00",
++             "turns":[{"role":"user", "content":f"Orchid caretaker record {i}. " * 30}]}
++            for i in range(12)]}, window_mode="turn-aligned")
++        with tempfile.TemporaryDirectory() as tmp:
++            baseline = await dev.native_arm("orchid caretaker", windows, Path(tmp)/"baseline.db")
++            report = await diag.retrieve_case("orchid caretaker", windows, Path(tmp)/"instrumented.db")
++        for key in ("ranking","window_spans","delivered_items","estimated_content_tokens","delivered_window_chars"):
++            self.assertEqual(baseline[key], report["delivery"][key])
++        self.assertTrue(report["stages"]["candidate_exact"])
++        self.assertEqual(report["stages"]["delivered_exact"], baseline["window_spans"])
++        self.assertEqual(report["stages"]["candidate_exact"],report["stages"]["reranked_exact"])

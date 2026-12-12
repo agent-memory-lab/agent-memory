@@ -1,0 +1,152 @@
+--- a/packages/postgres/src/agent_memory_postgres/semantic.py
++++ b/packages/postgres/src/agent_memory_postgres/semantic.py
+@@ -7,6 +7,10 @@
+ from agent_memory.ports import EmbeddingProvider, MemoryProvider
+ 
+ from .vector import PgVectorIndex
++
++
++class StaleIndexSourceError(ValueError):
++    """A snapshot is no longer the visible current primary block."""
+ 
+ 
+ class PgVectorBlockMemory:
+@@ -47,8 +51,13 @@
+ 
+     async def index_block(self, block: MemoryBlock) -> None:
+         text = self._block_text(block)
++        if self._require_content_binding:
++            # Admission checks narrow the stale-source window; they do not
++            # coordinate primary erasure with index publication atomically.
++            await self._require_current_source(block)
+         embedding = await self._embed_one(text)
+         if self._require_content_binding:
++            await self._require_current_source(block)
+             await self._index.upsert(
+                 block.id, block.scope, embedding, model=self._model,
+                 embedding_input_sha256=sha256(text.encode("utf-8")).hexdigest(),
+@@ -111,6 +120,18 @@
+             await self._index.delete(block_id, scope=scope)
+         return result
+ 
++    async def _require_current_source(self, snapshot: MemoryBlock) -> None:
++        current = await self._provider.read_block(snapshot.scope, snapshot.id)
++        if (
++            current is None
++            or current.id != snapshot.id
++            or current.scope != snapshot.scope
++            or current.version != snapshot.version
++            or self._block_text(current) != self._block_text(snapshot)
++        ):
++            # Never include source content, fingerprints or identities in errors.
++            raise StaleIndexSourceError("index source is no longer current and visible")
++
+     async def _embed_one(self, text: str) -> tuple[float, ...]:
+         vectors = await self._embedding_provider.embed((text,))
+         if len(vectors) != 1:
+diff --git a/packages/postgres/tests/test_vector_publication_admission.py b/packages/postgres/tests/test_vector_publication_admission.py
+new file mode 100644
+--- /dev/null
++++ b/packages/postgres/tests/test_vector_publication_admission.py
+@@ -0,0 +1,101 @@
++"""Unexecuted live regression for the narrow source admission research overlay.
++Requires authorized disposable PostgreSQL with pgvector and the real SQLite Kernel.
++Does not establish atomic erasure or absence of physical residuals/backups.
++"""
++import asyncio
++import os
++from urllib.parse import unquote, urlsplit
++from uuid import uuid4
++
++import pytest
++from agent_memory.composition import build_local_kernel
++from agent_memory.domain import ForgetMode, MemoryBlock, MemoryEvent, MemoryScope
++from agent_memory_postgres.semantic import PgVectorBlockMemory, StaleIndexSourceError
++from agent_memory_postgres.vector import PgVectorIndex
++from psycopg import AsyncConnection, sql
++from psycopg.rows import dict_row
++from psycopg_pool import AsyncConnectionPool
++
++
++class BarrierEmbeddings:
++    dimensions = 8
++
++    def __init__(self):
++        self.pause = False
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++        self.calls = 0
++
++    async def embed(self, texts):
++        self.calls += 1
++        if self.pause:
++            self.entered.set()
++            await self.release.wait()
++        return tuple((1., 0., 0., 0., 0., 0., 0., 0.) for _ in texts)
++
++
++@pytest.mark.parametrize('mode', list(ForgetMode))
++def test_live_pgvector_rejects_late_embedding_after_primary_forget(tmp_path, mode):
++    async def scenario():
++        dsn = os.getenv('AGENT_MEMORY_TEST_POSTGRES_DSN', '').strip()
++        if not dsn:
++            pytest.skip('AGENT_MEMORY_TEST_POSTGRES_DSN is not configured')
++        parsed = urlsplit(dsn)
++        if parsed.scheme not in {'postgres', 'postgresql'} or 'test' not in unquote(parsed.path).casefold():
++            pytest.fail('AGENT_MEMORY_TEST_POSTGRES_DSN must name a disposable test database')
++        schema = f'vector_admission_{uuid4().hex}'
++        scope = MemoryScope('tenant', session_id='one')
++        async with await AsyncConnection.connect(dsn, autocommit=True) as connection:
++            cursor = await connection.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
++            if await cursor.fetchone() is None:
++                pytest.skip('the disposable PostgreSQL server does not provide pgvector')
++            await connection.execute('CREATE EXTENSION IF NOT EXISTS vector')
++            await connection.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
++            try:
++                async with AsyncConnectionPool(
++                    dsn, kwargs={'row_factory': dict_row, 'options': f'-csearch_path={schema},public'},
++                    min_size=1, max_size=2, open=False,
++                ) as pool:
++                    index = PgVectorIndex(pool, 8)
++                    await index.initialize()
++                    primary = build_local_kernel(tmp_path / 'primary.db')
++                    await primary.initialize()
++                    try:
++                        embeddings = BarrierEmbeddings()
++                        writer = PgVectorBlockMemory(primary, index, embeddings,
++                            model='test-v1', require_content_binding=True)
++                        forgetter = PgVectorBlockMemory(primary, index, BarrierEmbeddings(),
++                            model='test-v1', require_content_binding=True)
++                        event = MemoryEvent(scope=scope, event_type='user.message', content='orchard')
++                        await primary.ingest_event(event)
++                        block = await writer.write_block(MemoryBlock(scope=scope, title='Note',
++                            content='orchard', event_ids=(event.id,)))
++                        assert await writer.search(scope, 'orchard') == (block,)
++                        embeddings.pause = True
++                        task = asyncio.create_task(writer.index_block(block))
++                        try:
++                            await asyncio.wait_for(embeddings.entered.wait(), 5)
++                            forgotten = await forgetter.forget_block(scope, block.id, mode=mode)
++                            assert forgotten.affected_artifacts > 0
++                            assert await primary.read_block(scope, block.id) is None
++                            embeddings.release.set()
++                            with pytest.raises(StaleIndexSourceError):
++                                await asyncio.wait_for(task, 5)
++                            async with pool.connection() as conn:
++                                cursor = await conn.execute('SELECT count(*) AS n FROM agent_memory_vectors WHERE memory_id = %s AND partition_key = %s',
++                                    (block.id, scope.partition_key()))
++                                assert (await cursor.fetchone())['n'] == 0
++                            before = embeddings.calls
++                            with pytest.raises(StaleIndexSourceError):
++                                await writer.reindex([block])
++                            assert embeddings.calls == before
++                        finally:
++                            embeddings.release.set()
++                            if not task.done():
++                                task.cancel()
++                            await asyncio.gather(task, return_exceptions=True)
++                    finally:
++                        await primary.close()
++            finally:
++                await connection.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
++    asyncio.run(scenario())

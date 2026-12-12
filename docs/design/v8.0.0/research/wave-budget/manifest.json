@@ -1,0 +1,98 @@
+{
+  "base_commit": "87154e98511c06a38b223b85f53365e6633f0983",
+  "base_ci": {
+    "run_id": 48732560807,
+    "status": "completed",
+    "conclusion": "success",
+    "verified_by_connector": true
+  },
+  "source_blobs": {
+    "evidence_research.py": "5f4355d5cc330486067d6f01614b5c06b51a16f4",
+    "evidence_research_contracts.py": "cac9c33cfb30bf003e903c773145e44c97477cf6",
+    "modified_evidence_research.py": "cd8bf40535f0923a01250982866a17b1f7bb65b3"
+  },
+  "environment": {
+    "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "real_repo_checkout": false,
+    "raw_dataset_available": false,
+    "budget_ledger_verified": false
+  },
+  "experiment_type": "source-exact isolated contract regression with deterministic doubles; NOT benchmark or actual SQLite integration",
+  "policy": "opt-in reserve_research_budget, open current multi-requirement native-only; initial half, residual fair share, min64",
+  "test_count": 13,
+  "tests_passed": 13,
+  "allocator_random_cases": 250,
+  "case": {
+    "original": {
+      "status": "partial",
+      "reason": "evidence_budget_exhausted",
+      "calls": 4,
+      "model_calls": 0,
+      "model_call_reservations": 1,
+      "transport_reserved_units": 3942,
+      "search_caps": [
+        [
+          null,
+          256,
+          4
+        ],
+        [
+          "B",
+          256,
+          4
+        ]
+      ]
+    },
+    "modified": {
+      "status": "answered",
+      "reason": "supported_by_delivered_evidence",
+      "calls": 7,
+      "model_calls": 0,
+      "model_call_reservations": 2,
+      "transport_reserved_units": 5512,
+      "search_caps": [
+        [
+          null,
+          128,
+          2
+        ],
+        [
+          "B",
+          128,
+          2
+        ]
+      ],
+      "final_unique_estimated_content_tokens": 192,
+      "final_unique_items": 3
+    }
+  },
+  "qa_accuracy": null,
+  "session_recall": null,
+  "full_turn_macro": null,
+  "p50_ms": null,
+  "p95_ms": null,
+  "new_paid_api_calls": 0,
+  "new_model_tokens": 0,
+  "new_paid_api_cost_usd": 0,
+  "github_writes": 0,
+  "actions_triggers": 0,
+  "dataset_revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+  "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "frozen_dev": 50,
+  "frozen_holdout": 450,
+  "portfolio_acceptance_bundle": {
+    "name": "agent_memory_portfolio_acceptance_gate_20261211.zip",
+    "sha256": "9878b16056e29587d2d35903444fac3356fecb972ada1d1980dd862c3de21d15",
+    "applied": false
+  },
+  "native_integration_test": "prepared only, NOT executed",
+  "limitations": [
+    "fixed split can reduce initial recall or increase reader rounds",
+    "lower search limit can affect candidate generation; separate experiment from fixed-top60 portfolio",
+    "only exact two source blobs reconstructed, not full checkout",
+    "domain, backend, reader, guard and canonical JSON are doubles in isolated tests",
+    "content estimates differ from actual reader/model token count",
+    "no real PostgreSQL, no new QA, no confirmed live ledger"
+  ]
+}

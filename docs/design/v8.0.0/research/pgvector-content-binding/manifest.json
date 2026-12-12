@@ -1,0 +1,67 @@
+{
+  "date": "2026-12-12",
+  "base_commit": "87154e98511c06a38b223b85f53365e6633f0983",
+  "base_blob_sha": {
+    "semantic.py": "dfca40af8bd849adde18fb5de8283f78a4239234",
+    "vector.py": "893624e33b8e9bbc916b2c83f1f8c466afe81326"
+  },
+  "main_ci": {
+    "run_id": 48732560807,
+    "status": "completed",
+    "conclusion": "success",
+    "new_patch_tested": false
+  },
+  "open_pr": 0,
+  "open_issue": 0,
+  "dataset_revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+  "dataset_accessed": false,
+  "real_model_calls": 0,
+  "real_model_tokens": 0,
+  "paid_api_calls": 0,
+  "paid_api_usd": 0,
+  "github_writes": 0,
+  "actions_triggered": 0,
+  "quality": {
+    "qa_accuracy": null,
+    "recall": null,
+    "turn_full": null,
+    "query_p50_ms": null,
+    "query_p95_ms": null
+  },
+  "isolated_contracts": {
+    "passed": 10,
+    "failed": 0,
+    "paired_stale_scenarios": 3,
+    "paired_reindex_recovery": 3,
+    "real_pg_executed": false,
+    "full_kernel_executed": false,
+    "fake_embedding": true,
+    "fake_index": true,
+    "sql_recording_only": true,
+    "explicit_remaining_limitations_tested": true
+  },
+  "patch_files": 3,
+  "patch_insertions": 181,
+  "patch_deletions": 7,
+  "patch_sha256": "813c1759d45409b7a1ca9e13f54a4ee1408660b1cf97c1ef278f6548c0753cf4",
+  "sources": {
+    "base/packages/postgres/src/agent_memory_postgres/semantic.py": "eb5012c374147b4325b454c1431b58d01f9ba5485149c3d1483d14137c2a338d",
+    "base/packages/postgres/src/agent_memory_postgres/vector.py": "2e650bc6f9fa3bef3bf80d7c4753d5698c34e5bc6e827885b4d4de525636ad31",
+    "check/packages/postgres/src/agent_memory_postgres/semantic.py": "718a26f8c001b0059ac75da7e21f4c1ce358c988d80fd35c4e7b699dba2aa097",
+    "check/packages/postgres/src/agent_memory_postgres/vector.py": "d915ecf34890b90666daa3ba31edb6b4353e9c78ed445128eea210f4b281c4af"
+  },
+  "test_log_sha256": "bdc3881a01a893cc87d67e821003b3561bb5feb69d8674bd700c1984a37f9a8c",
+  "test_source_sha256": "4dd4f4b75571f41734da9c9637df22b95c05992d9905a6c821fb7cc4b26e9450",
+  "limitations": [
+    "not a complete checkout",
+    "no real PostgreSQL/pgvector or Kernel integration",
+    "SQL unexecuted",
+    "schema migration and old-writer behavior require real validation",
+    "no model isolation fix",
+    "stale top-k underfill persists",
+    "digest privacy/erasure/restore/rollback pending",
+    "no fresh QA or real latency",
+    "fixed raw dataset/networked executor/ledger unavailable"
+  ],
+  "prior_portfolio_bundle_sha256": "9878b16056e29587d2d35903444fac3356fecb972ada1d1980dd862c3de21d15"
+}

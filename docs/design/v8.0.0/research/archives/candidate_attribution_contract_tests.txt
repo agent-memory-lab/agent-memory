@@ -1,0 +1,9 @@
+test_conservative_attribution (experiments.public_longmemeval.tests.test_candidate_attribution.AttributionContracts.test_conservative_attribution) ... ok
+test_no_partial_or_unauthorized_trace (experiments.public_longmemeval.tests.test_candidate_attribution.AttributionContracts.test_no_partial_or_unauthorized_trace) ... ok
+test_randomized_character_oracle (experiments.public_longmemeval.tests.test_candidate_attribution.AttributionContracts.test_randomized_character_oracle) ... ok
+test_union_projection_excludes_prefix_and_duplicate_occurrences (experiments.public_longmemeval.tests.test_candidate_attribution.AttributionContracts.test_union_projection_excludes_prefix_and_duplicate_occurrences) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.017s
+
+OK

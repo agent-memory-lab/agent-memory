@@ -1,0 +1,11 @@
+test_default_mode_is_unchanged (test_publication_gate.PublicationContracts.test_default_mode_is_unchanged) ... ok
+test_intervening_update_does_not_displace_correct_new_index (test_publication_gate.PublicationContracts.test_intervening_update_does_not_displace_correct_new_index) ... ok
+test_late_embedding_after_forget_resurrects_derived_vector (test_publication_gate.PublicationContracts.test_late_embedding_after_forget_resurrects_derived_vector) ... ok
+test_residual_read_to_publish_race_is_not_fixed (test_publication_gate.PublicationContracts.test_residual_read_to_publish_race_is_not_fixed) ... ok
+test_scope_version_and_body_checks_and_valid_reindex (test_publication_gate.PublicationContracts.test_scope_version_and_body_checks_and_valid_reindex) ... ok
+test_stale_reindex_snapshot_is_rejected_before_embedding (test_publication_gate.PublicationContracts.test_stale_reindex_snapshot_is_rejected_before_embedding) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.026s
+
+OK

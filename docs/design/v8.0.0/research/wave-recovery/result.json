@@ -1,0 +1,840 @@
+{
+  "base_main": "87154e98511c06a38b223b85f53365e6633f0983",
+  "pr_head": "db7ea6f5eeb4329ae65333cc1474fc37f0abdc10",
+  "pr_source_blob": "cd8bf40535f0923a01250982866a17b1f7bb65b3",
+  "prior_postimage_sha256": "1d2a9e05e5b52bd1ace8f5f473cc1fc7dc6c8bfb90370278f6b1860462e0dd67",
+  "new_postimage_sha256": "8fc6e21237340dbdf763e0035eb8b379be3ad1b376d284394a5d41c1d705484b",
+  "new_postimage_git_blob": "3f4bf2707073ca050b08d74897dd9b8fa8c594a8",
+  "upstream_archive_sha256": "395e0ffc02eed20e9333c058fd4c1a1e7e03352e3ca0b69e602b5ca1fc85bcc0",
+  "experiment": "actual source loop and contract with deterministic backend/domain/reader/guard doubles; not actual QA or native integration",
+  "cases": [
+    {
+      "case": "duplicate_target",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 8,
+          "model_calls": 0,
+          "reservations": 2,
+          "transport_reserved_units": 5855,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "empty_target",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 8,
+          "model_calls": 0,
+          "reservations": 2,
+          "transport_reserved_units": 5855,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "no_progress_after_recovery",
+      "arms": {
+        "legacy": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2982,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ],
+            [
+              "B",
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 5,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3069,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "call_cap_7",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3128,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2725,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2725,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "only_two_rounds",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "model_cap_1",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "normal_target_success",
+      "arms": {
+        "legacy": {
+          "status": "partial",
+          "reason": "evidence_budget_exhausted",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3942,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ],
+            [
+              "B",
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "reservations": 2,
+          "transport_reserved_units": 5512,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 7,
+          "model_calls": 0,
+          "reservations": 2,
+          "transport_reserved_units": 5512,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "full_first_search_suffices",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2649,
+          "evidence_items": 2,
+          "content_estimate": 128,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2521,
+          "evidence_items": 2,
+          "content_estimate": 128,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2521,
+          "evidence_items": 2,
+          "content_estimate": 128,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "changed_pool_union_over_cap",
+      "arms": {
+        "legacy": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2982,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ],
+            [
+              "B",
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "evidence_budget_exhausted",
+          "calls": 5,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3069,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "revoked_during_recovery",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "evidence_changed_before_reader",
+          "calls": 6,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3069,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    },
+    {
+      "case": "revoked_before_final_delivery",
+      "arms": {
+        "legacy": {
+          "status": "answered",
+          "reason": "supported_by_delivered_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 3129,
+          "evidence_items": 3,
+          "content_estimate": 192,
+          "search_caps": [
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_admission": {
+          "status": "partial",
+          "reason": "no_new_evidence",
+          "calls": 4,
+          "model_calls": 0,
+          "reservations": 1,
+          "transport_reserved_units": 2726,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ]
+          ],
+          "recovery_events": []
+        },
+        "v8_recovery": {
+          "status": "partial",
+          "reason": "evidence_changed_before_delivery",
+          "calls": 8,
+          "model_calls": 0,
+          "reservations": 2,
+          "transport_reserved_units": 5855,
+          "evidence_items": 0,
+          "content_estimate": 0,
+          "search_caps": [
+            [
+              null,
+              128,
+              2
+            ],
+            [
+              "B",
+              128,
+              2
+            ],
+            [
+              null,
+              256,
+              4
+            ]
+          ],
+          "recovery_events": [
+            "scheduled_after_no_progress",
+            "original_query_full_cap"
+          ]
+        }
+      },
+      "default_matches_legacy": true
+    }
+  ],
+  "admission_checks": 120,
+  "paid_model_calls": 0,
+  "paid_api_cost_usd": 0,
+  "real_QA": null,
+  "real_recall": null,
+  "real_full_turn": null,
+  "real_p50_ms": null,
+  "real_p95_ms": null,
+  "limitations": [
+    "full-cap retry may return incompatible new windows; union is checked, no eviction",
+    "additional round, calls and conservative byte reservation; not calibrated",
+    "only open native fact queries; no temporal recovery",
+    "no actual database or raw dataset; no end-to-end score",
+    "no GitHub writes or workflow triggers"
+  ]
+}

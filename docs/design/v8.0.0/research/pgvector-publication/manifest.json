@@ -1,0 +1,43 @@
+{
+  "date": "2026-12-12",
+  "base_main": "87154e98511c06a38b223b85f53365e6633f0983",
+  "original_blobs": {
+    "semantic.py": "dfca40af8bd849adde18fb5de8283f78a4239234",
+    "vector.py": "893624e33b8e9bbc916b2c83f1f8c466afe81326"
+  },
+  "prior_bundle_sha256": "69fccb0ef863076b672f8ee22f146825c545e6845533b098f02adc744b7c7817",
+  "patch_order": [
+    {
+      "path": "pgvector_content_binding_research.patch",
+      "sha256": "813c1759d45409b7a1ca9e13f54a4ee1408660b1cf97c1ef278f6548c0753cf4"
+    },
+    {
+      "path": "publish_gate_overlay.patch",
+      "sha256": "9b10b5f57f995333a6ca5f90d23fc539b93b368845f1d378a0db0fed1b0d9bf6"
+    }
+  ],
+  "verification": {
+    "test_methods_passed": 6,
+    "test_methods_failed": 0,
+    "scope": "exact-source independent doubles; includes explicit remaining race counterexample",
+    "partial_tree_sequential_patch_apply": "passed",
+    "postimage_byte_comparison_files": 4,
+    "compileall_gated": "passed",
+    "real_pg": "not_run",
+    "full_checkout_ci": "not_run",
+    "atomic_erasure": "not_fixed"
+  },
+  "metrics": {
+    "QA_accuracy": null,
+    "recall": null,
+    "full_turn": null,
+    "P50_ms": null,
+    "P95_ms": null,
+    "real_model_calls": 0,
+    "paid_API_cost_USD": 0,
+    "real_model_tokens": 0
+  },
+  "dataset": "no data used; keep frozen LongMemEval-S developer/holdout unchanged",
+  "github_writes": 0,
+  "next": "retain overlay as research only; prioritize actual frozen anchored quality experiment; real lifecycle fence and PostgreSQL regression before enabling Dense correctness patch"
+}

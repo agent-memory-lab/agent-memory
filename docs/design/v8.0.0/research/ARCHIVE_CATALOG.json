@@ -1,0 +1,232 @@
+{
+  "schema": 2,
+  "date": "2026-12-12",
+  "base_main": "87154e98511c06a38b223b85f53365e6633f0983",
+  "v8_pr_head": "db7ea6f5eeb4329ae65333cc1474fc37f0abdc10",
+  "notes": [
+    "All 13 original research ZIPs available in the authorized workspace were uploaded as exact original bytes, not rebuilt ZIPs. Every returned Git blob SHA was compared with the independently computed local Git object hash; the local archives passed ZIP integrity checks. Selected readable copies are also available. Historical test status is preserved, not reclassified as new QA or CI evidence.",
+    "Three directly accessible additional ZIPs preserve the original resume checkpoint and two historical GitHub result artifacts. The full original ZIPs, including nested archives, are authoritative for reproducing older studies.",
+    "The research archive excludes private credentials, raw benchmark corpus, holdout examples and the private budget ledger. A recursive known-credential-pattern scan of the 13 packages found no matching patterns; this is not a formal security audit.",
+    "Original studies and negative results remain unchanged. No production code, workflow, package release or default policy change is introduced by the archive commit."
+  ],
+  "archives": [
+    {
+      "name": "agent_memory_budget_bounds_20261211.zip",
+      "bytes": 36422,
+      "sha256": "0511ae54fc43ef3150341070694a312765ab4f7ad7a9fa109bc51c0930610d55",
+      "description": "candidate-budget bounds / proxy diagnostics",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_budget_bounds_20261211.zip",
+      "git_blob_sha": "4bfef27a878c62f71dfc7ca63fb4caf670287e7a",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_pgvector_content_binding_20261212.zip",
+      "bytes": 24133,
+      "sha256": "69fccb0ef863076b672f8ee22f146825c545e6845533b098f02adc744b7c7817",
+      "description": "content-binding research patch / 10 contract tests",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_pgvector_content_binding_20261212.zip",
+      "git_blob_sha": "60ba592c820e96c3e419b49087fa3fde16eea965",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_pgvector_publication_gate_20261212.zip",
+      "bytes": 34591,
+      "sha256": "72ff71d59934c0857dfd9c15d87c5747205e5c8c790abadcf5f115695cd58fc9",
+      "description": "source publication admission / residual race / 6 contract tests",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_pgvector_publication_gate_20261212.zip",
+      "git_blob_sha": "323307ab8a3685db0e5b58e48df3a7d8f2689992",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_portfolio_acceptance_gate_20261211.zip",
+      "bytes": 227840,
+      "sha256": "9878b16056e29587d2d35903444fac3356fecb972ada1d1980dd862c3de21d15",
+      "description": "anchored + gate + checkpoint; next real evaluation input",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_portfolio_acceptance_gate_20261211.zip",
+      "git_blob_sha": "e2bc8a9a204f3d0c863300b7d76b60d4cd184da7",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_portfolio_quality_bounds_20261211.zip",
+      "bytes": 218328,
+      "sha256": "1e8ac6f169a45efc7395c6283e2a3562745a4f6297eb9343efc952e89c8974a8",
+      "description": "logical label-signature quality bounds",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_portfolio_quality_bounds_20261211.zip",
+      "git_blob_sha": "9ca1a9b5aa645d9450e955c8cf3c50cdfbf31ac2",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_rank_frontier_20261211.zip",
+      "bytes": 8754,
+      "sha256": "044ce38ec35ff2b35f5e7d91c9f97628c2f9eb579d1fc3ee9b367a8a3f6ae1b0",
+      "description": "historical candidate-rank witness frontier",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_rank_frontier_20261211.zip",
+      "git_blob_sha": "2b6e00c668c6792df5fe1b0ffc0c6501e91a1eb8",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_rank_portfolio_20261211.zip",
+      "bytes": 30573,
+      "sha256": "58f3629c3e7a812876db77055b73fc17b7e80ec54a0ad248df0684c985cd90fd",
+      "description": "superseded unanchored optimizer",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_rank_portfolio_20261211.zip",
+      "git_blob_sha": "1f576b1bcd2a0332f0edd016cc279741f63b3c8f",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_rank_portfolio_anchored_20261211.zip",
+      "bytes": 32334,
+      "sha256": "9f690b7e921a03c5150d13ea5407ae4d41fc1fe308155f270daab7f4cf13c0a8",
+      "description": "anchored optimizer and tests",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_rank_portfolio_anchored_20261211.zip",
+      "git_blob_sha": "eccf7f3137621c337541f008ab3765403b28b679",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_rank_utility_20261211.zip",
+      "bytes": 16851,
+      "sha256": "87f02f06115a6d0890bd0340d4502f9059d3f5227caa1b86ccd4a94a17e3ee02",
+      "description": "historic bundle selector replay, 83.3333% not new retrieval",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_rank_utility_20261211.zip",
+      "git_blob_sha": "d1f62b9a3ba7493b2aefb49468d81bfaf5c786f9",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_v8_budgeted_research_20261212.zip",
+      "bytes": 32839,
+      "sha256": "fc606c7ce37bd7e66fbffc41caf0d34a84d3603062da7ba1da937b352114d12d",
+      "description": "original wave budget study, exact source and test harness",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_v8_budgeted_research_20261212.zip",
+      "git_blob_sha": "da6d26a83e03569f4ce68f94f63bf3bb7255cf12",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_v8_wave_admission_20261212.zip",
+      "bytes": 46528,
+      "sha256": "395e0ffc02eed20e9333c058fd4c1a1e7e03352e3ca0b69e602b5ca1fc85bcc0",
+      "description": "admission patch, postimage, original test and full case results",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_v8_wave_admission_20261212.zip",
+      "git_blob_sha": "f0d91069155d2bcd771f89cd8718a665462d6ca6",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_v8_wave_recovery_20261212.zip",
+      "bytes": 62671,
+      "sha256": "ba97a7d5833593447a2ac5baa0735fe41aa1b469facbc88a8ec0e6178b9a597c",
+      "description": "one-shot recovery patch, postimage, original test and full case results",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_v8_wave_recovery_20261212.zip",
+      "git_blob_sha": "4c3af8e3f76da3a10af85de2f471fc11cfe1f953",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "agent_memory_weekly_evidence_20261211.zip",
+      "bytes": 154242,
+      "sha256": "67bc6b004e0002a233494df4d194932b5483753a4dfd602cc9904c360c267921",
+      "description": "weekly real dual-backend evidence audit",
+      "github_coverage": "original_zip_complete",
+      "original_zip_bytes_uploaded": true,
+      "local_zip_integrity": "passed",
+      "github_path": "archives/agent_memory_weekly_evidence_20261211.zip",
+      "git_blob_sha": "c8cfedee1192c679c34d5e569da07e918b6de83e",
+      "git_blob_sha_verified": true
+    }
+  ],
+  "supplemental_archives": [
+    {
+      "name": "agent_memory_resume_checkpoint_20261211.zip",
+      "bytes": 184620,
+      "sha256": "0bae17466d7ffbe5837b8d9f35aa644cdeb7022c2ffce6a6b87e53c989edf6e7",
+      "git_blob_sha": "4eeccd0e9ee8684bf4c30a91dc0c55e713af5295",
+      "description": "Original resume checkpoint (also inside acceptance gate archive); original #47/#48 artifacts and audit.",
+      "github_path": "archives/agent_memory_resume_checkpoint_20261211.zip",
+      "original_zip_bytes_uploaded": true,
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "github-actions-artifact-16478881508.zip",
+      "bytes": 63131,
+      "sha256": "ed1c1314462a8d23db6c05f568ae6a7a5142a234bf5810fc4791ef2598e52eb1",
+      "git_blob_sha": "104ba758e418b3edaa5263a771f0b64815a75cd0",
+      "description": "Historical atomic packing diagnostic, rejected.",
+      "github_path": "archives/github-actions-artifact-16478881508.zip",
+      "original_zip_bytes_uploaded": true,
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "github-actions-artifact-16480484546.zip",
+      "bytes": 63502,
+      "sha256": "12fd510abf86380e097dbdb9bb5d3c1048961596f3a3696dd2feb7a64a4651a1",
+      "git_blob_sha": "08da996d737854a36846d8028d651a493849567d",
+      "description": "Historical turn-aligned retrieval diagnostic.",
+      "github_path": "archives/github-actions-artifact-16480484546.zip",
+      "original_zip_bytes_uploaded": true,
+      "git_blob_sha_verified": true
+    }
+  ],
+  "supplemental_files": [
+    {
+      "name": "aligned_quality_uncertainty.json",
+      "github_path": "archives/aligned_quality_uncertainty.json",
+      "sha256": "1bf73797e6845facfe845dd2cea6bcae323e1ab1ad677f4dc0ec0af420ceb000",
+      "git_blob_sha": "b45bb2ae6413d9752a07caa6332838cb373ec87b",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "aligned_quality_uncertainty.py",
+      "github_path": "archives/aligned_quality_uncertainty.py",
+      "sha256": "066fd465ea48dcfc41879262e575d244980be12849badc897ab718fe8253844b",
+      "git_blob_sha": "4fc3541ac5abdf8b14b7db25ff9b2a223de8dd07",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "candidate_attribution.patch",
+      "github_path": "archives/candidate_attribution.patch",
+      "sha256": "c48e17cecbb2e46b6ef972c60fb2df479f74d05ef90cdd79c036d391048fcc37",
+      "git_blob_sha": "5a6ba23de4bc340f83b2f21e949e621484cec934",
+      "git_blob_sha_verified": true
+    },
+    {
+      "name": "candidate_attribution_contract_tests.txt",
+      "github_path": "archives/candidate_attribution_contract_tests.txt",
+      "sha256": "64d6b85d920325f650b497de429e1da4dcceaf550b0b8f8e39a2f09f5c4b3c8f",
+      "git_blob_sha": "1ab8d78e8d5e37f71c4ac317d6e0a06da38f9a8e",
+      "git_blob_sha_verified": true
+    }
+  ]
+}
