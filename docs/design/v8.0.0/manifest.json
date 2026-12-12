@@ -1,0 +1,29 @@
+{
+  "manifest_schema_version": 1,
+  "document_id": "AM-DESIGN-V8-RESEARCH",
+  "version": "8.0.0",
+  "date": "2026-12-12",
+  "status": "PROPOSED_RESEARCH",
+  "versioning_scope": "architecture_design_only",
+  "predecessor_design": "7.3.0",
+  "implementation_baseline_commit": "87154e98511c06a38b223b85f53365e6633f0983",
+  "accepted_design_registry_changed": false,
+  "software_version_changed": false,
+  "default_policy_changed": false,
+  "real_model_quality_cost_acceptance": false,
+  "implementation_validation": "validation.md",
+  "historical_research_manifest": "wave-budget-research.json",
+  "source_blobs": {
+    "src/agent_memory/retrieval/evidence_research.py": "cd8bf40535f0923a01250982866a17b1f7bb65b3",
+    "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723"
+  },
+  "sha256": "8e288b7afc4ab46aae85619c6abb032f603a462c7b0fab90bbcc72c6ea351555",
+  "document_hashes": {
+    "docs/design/AGENT_MEMORY_DESIGN_V8.0.0.md": "8e288b7afc4ab46aae85619c6abb032f603a462c7b0fab90bbcc72c6ea351555",
+    "docs/design/v8.0.0/plan.md": "aa94ab7da1d5aa2e79c0a456e97a554aadecec44356d49129538f37556840233",
+    "docs/design/v8.0.0/task.md": "07b5d65ade2f2fe7a1018120e79825bcc0209bb68d12261de936010102313bb1",
+    "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
+    "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
+    "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396"
+  }
+}

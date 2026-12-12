@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from time import monotonic
 from uuid import uuid4
@@ -189,6 +189,80 @@ class _Session:
         )
 
 
+def _reserve_waves(contract, backend, *, planner=False, temporal_resolver=False):
+    """Only open, current, native-only evidence acquisition is eligible.
+
+    The host opt-in promises that its adapter respects smaller search queries.
+    Never change census fingerprints, registered views, current-state delivery,
+    historical coordinates or the exact-reader packing contract.
+    """
+    query, limits = contract.query, contract.limits
+    temporal_calls = 2 if temporal_resolver and any(
+        r.kind == "temporal" for r in contract.requirements
+    ) else 0
+    return (
+        getattr(backend, "guard_reader_input", False) is True
+        and getattr(backend, "reader_budget", None) is None
+        and contract.registered_question is None
+        and query.valid_at is None and query.known_at is None
+        and not query.include_current_state
+        and limits.max_rounds > 1
+        and limits.max_calls >= 7 + 2 * int(planner) + temporal_calls
+        and limits.max_model_calls >= 2 + int(planner)
+        and query.token_budget >= 128 and query.limit >= 2
+        and limits.max_evidence_items >= 2
+        and len(contract.requirements) > 1
+        and all(r.kind in ("fact", "temporal") and r.allowed_routes == ("native",)
+                for r in contract.requirements)
+    )
+
+
+def _wave_contract(contract, records, *, initial, searches_left):
+    """Bound each search by residual *unique-evidence* budget.
+
+    Reserve half for a follow-up on the first wave; divide residual capacity
+    among remaining gaps in a later wave. The MemoryQuery floor is 64.
+    The outer contract remains authoritative for the reader and final guard.
+    """
+    tokens = contract.query.token_budget - sum(token_estimate(r.text) for r in records)
+    items = contract.limits.max_evidence_items - len(records)
+    if tokens < 64 or items < 1:
+        return None
+    divisor = 2 if initial else searches_left
+    return replace(contract, query=replace(
+        contract.query,
+        token_budget=min(tokens, max(64, tokens // divisor)),
+        limit=min(contract.query.limit, items, max(1, items // divisor)),
+    ))
+
+
+def _can_recover_wave(session, records, round_index):
+    """Admission for one append-only retry of the original open fact query.
+
+    These are lower bounds on work still required, not a promise that a
+    reader of the expanded evidence will fit the transport/time budget.
+    Session.call and the normal aggregate and delivery guards remain binding.
+    """
+    contract = session.contract
+    limits = contract.limits
+    # Search + input guard + reader + final guard, and two optional journal
+    # calls. No new planner/temporal call is needed for a successful fact retry.
+    minimum_calls = 4 + 2 * int(session.sink is not None)
+    minimum_transport = (
+        len(canonical_json((contract.fingerprint, contract.query.text)).encode())
+        + contract.query.token_budget + limits.reader_output_tokens
+    )
+    return (
+        all(req.kind == "fact" for req in contract.requirements)
+        and round_index + 1 < limits.max_rounds
+        and session.calls + minimum_calls <= limits.max_calls
+        and session.models + 1 <= limits.max_model_calls
+        and session.tokens + minimum_transport <= limits.max_reserved_tokens
+        and len(records) < limits.max_evidence_items
+        and sum(token_estimate(r.text) for r in records) < contract.query.token_budget
+    )
+
+
 class EvidenceResearchLoop:
     """A host-owned query, one initial recall, then at most N bounded waves.
 
@@ -207,7 +281,11 @@ class EvidenceResearchLoop:
         temporal_resolver=None,
         view=None,
         decision_sink=None,
+        reserve_research_budget=False,
     ):
+        if type(reserve_research_budget) is not bool:
+            raise ValueError("invalid_reserve_research_budget")
+        self.reserve_research_budget = reserve_research_budget
         self.backend, self.reader, self.planner = backend, reader, planner
         self.temporal_resolver, self.view, self.decision_sink = (
             temporal_resolver,
@@ -247,27 +325,65 @@ class EvidenceResearchLoop:
             ) and not getattr(self.backend, "supports_history", False):
                 return session.result("partial", "historical_research_unsupported", missing=missing)
 
+            budgeted = self.reserve_research_budget and _reserve_waves(
+                contract, self.backend, planner=self.planner is not None,
+                temporal_resolver=self.temporal_resolver is not None,
+            )
+            if self.reserve_research_budget:
+                session.events.append(ResearchEvent(
+                    "wave_budget", "enabled" if budgeted else "ineligible_legacy"
+                ))
             pending = (None,)
             attempted = set()
+            recovery_used = False
+            recovery_pending = False
             for round_index in range(contract.limits.max_rounds):
+                recovering = recovery_pending
+                recovery_pending = False
                 before = {r.key for r in records}
                 before_receipts = {r.signature for r in receipts}
-                for gap in pending:
+                for gap_index, gap in enumerate(pending):
                     requirement = requirements[gap.requirement_id] if gap else None
                     route = gap.route if gap else "native"
+                    search_contract = contract
+                    if budgeted and recovering:
+                        # Use the original query and full original cap exactly
+                        # once. The unique union must still fit the global cap;
+                        # never drop previously observed inputs to make room.
+                        session.events.append(ResearchEvent(
+                            "wave_recovery", "original_query_full_cap"
+                        ))
+                    elif budgeted:
+                        search_contract = _wave_contract(
+                            contract, records, initial=round_index == 0,
+                            searches_left=len(pending) - gap_index,
+                        )
+                        if search_contract is None:
+                            session.events.append(ResearchEvent(
+                                "wave_budget", "context_capacity_exhausted"
+                            ))
+                            # Fresh evidence may already support the other gaps.
+                            # Assess it before ending; do not mark unrun routes tried.
+                            if before != {r.key for r in records}:
+                                break
+                            raise _Stop("evidence_budget_exhausted")
+                        session.events.append(ResearchEvent(
+                            "wave_budget",
+                            f"tokens={search_contract.query.token_budget};items={search_contract.query.limit}",
+                        ))
                     batch = await session.call(
                         "retrieve_" + route,
-                        lambda a, r=requirement, p=route: self.backend.search(
-                            contract,
+                        lambda a, r=requirement, p=route, c=search_contract: self.backend.search(
+                            c,
                             r,
                             p,
                             a,
                         ),
                         inputs=(
-                            contract.fingerprint,
+                            search_contract.fingerprint,
                             requirement.search_text if requirement else contract.query.text,
                         ),
-                        output=contract.query.token_budget,
+                        output=search_contract.query.token_budget,
                         models=1
                         if route == "semantic" and getattr(self.backend, "semantic_model_calls", 0)
                         else 0,
@@ -276,6 +392,15 @@ class EvidenceResearchLoop:
                         raise _Stop("invalid_retrieval_batch")
                     if type(batch.receipts) is not tuple or len(batch.receipts) > 1:
                         raise _Stop("invalid_coverage_receipts")
+                    if budgeted:
+                        # A search-local fingerprint cannot authorize closed coverage.
+                        if batch.receipts:
+                            raise _Stop("unexpected_wave_coverage_receipt")
+                        local = evidence_records((batch.bundle,))
+                        if (len(local) > search_contract.query.limit
+                                or sum(token_estimate(r.text) for r in local)
+                                > search_contract.query.token_budget):
+                            raise _Stop("bounded_search_contract_exceeded")
                     if batch.partial_reason:
                         session.events.append(
                             ResearchEvent("retrieve_" + route, batch.partial_reason)
@@ -306,6 +431,16 @@ class EvidenceResearchLoop:
                     and before == {r.key for r in records}
                     and before_receipts == {r.signature for r in receipts}
                 ):
+                    if budgeted and not recovery_used and _can_recover_wave(
+                        session, records, round_index
+                    ):
+                        recovery_used = True
+                        recovery_pending = True
+                        pending = (None,)
+                        session.events.append(ResearchEvent(
+                            "wave_recovery", "scheduled_after_no_progress"
+                        ))
+                        continue
                     raise _Stop("no_new_evidence")
                 await session.record("evidence", "acquired", records)
                 await self._guard_model_input(session, "reader", records, bundles, receipts)
