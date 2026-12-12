@@ -2,6 +2,10 @@
 
 本文件记录架构方案变化，不是软件功能发布日志。软件变更仍见仓库根目录 CHANGELOG.md。
 
+## 8.0.0 — 2026-12-12（PROPOSED_RESEARCH）
+
+新增[证据充分性驱动的自适应运行时](AGENT_MEMORY_DESIGN_V8.0.0.md)研究方案，继承 V7.3 及 V7 生命周期合同。预算感知多轮检索显式启用；Evidence Portfolio、Query Compiler、充分性判断、长期知识及 Learned Memory Policy 的独立验收顺序见[计划](v8.0.0/plan.md)。已有 13 项源代码级替身合同测试，不是实际 QA 或真实后端验收。保留旧设计登记和软件版本；研究版清单见 [manifest](v8.0.0/manifest.json)。
+
 ## 7.2.0 — 2026-10-10
 
 [生命周期闭环](AGENT_MEMORY_DESIGN_V7.2.0.md)增加自动原文项目交接、明确保存/独立核验业务政策、
