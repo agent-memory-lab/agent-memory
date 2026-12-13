@@ -14,6 +14,8 @@
   "implementation_validation": "phase-01.md",
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
+    "experiments/public_longmemeval/tests/test_v8_preflight.py": "46a1cf062cede3a36da4a7e1c566a24b9f80ed82",
+    "experiments/public_longmemeval/v8_preflight.py": "b9bc3ca2494e8f17c44ea7dccd475695d5428b75",
     "packages/mcp-server/src/agent_memory_mcp/cli.py": "273660151da652d3102efa5249ed61e155473135",
     "packages/mcp-server/tests/test_restore_cli.py": "f06f3475dfddfa19d590510799592d56e51d9ccc",
     "packages/postgres/src/agent_memory_postgres/semantic.py": "99fbe1e2318ba909fafa13fa2967f87c9083194f",
@@ -84,12 +86,14 @@
     "docs/design/v8.0.0/phase-01.md": "767b9b279a30c5193611a430c8a86bffe5deb9c65078748d7dadae6eea411633",
     "docs/design/v8.0.0/phase-01d-validation.json": "583b9a1842739cf154fe33b35620bff6529a9bd05d5ab76c647f87d4c95da62d",
     "docs/design/v8.0.0/phase-01e-validation.json": "ee717eef2b49d375cbe2d15b8016c12dd1494a1abfe84a3b34a63fe1a1cbff5f",
-    "docs/design/v8.0.0/plan.md": "960dec7b36c8fdefeea2ba87da8a7dcf961c084581a9aeb4370d3d79db60ef65",
+    "docs/design/v8.0.0/phase-02-preflight.json": "3f8cb57c0e7466edc18f776e214e74fa91281a78181003c5d1ebb14bcfe50d82",
+    "docs/design/v8.0.0/plan.md": "be10261e8edb2861b13c889e353ad83c67a034f25fa9783bda61a65ea0144485",
     "docs/design/v8.0.0/requirements.md": "646b967358193c60600e410e97dbf9cc3b33789261dfd0a7f4aa15f2fe45767a",
-    "docs/design/v8.0.0/task.md": "ce81d22dad646f978b63cd15a6502682ba0b9fe3915159ad3441680b6626183d",
+    "docs/design/v8.0.0/task.md": "96172c42aad1fd45d549a0c44c703364c95cd5a40f496e1bec2610ff944938ad",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
+    "experiments/public_longmemeval/README.md": "11918270a74fddc52afd45e8dfa6015bfb96dc9933140a65b01afbadb5b20dcc",
     "packages/mcp-server/README.md": "70b7005b56b9f22b3ea8de473cadc209eedb5fb5f3d6d1f4f866c87d17e9df51",
     "packages/postgres/README.md": "b19fc4f0b5ef941269509a96489d8e2a08e85da055f42529693f11da49eccd47"
   },
@@ -102,5 +106,6 @@
   "implementation_batch": "01E-V8-17-18-sqlite-handoff-V8-08-vector-binding",
   "implementation_batch_base": "3785f0c829ffde4b7f3963933761b8ef390b1129",
   "requirements": "requirements.md",
-  "implementation_batch_validation": "phase-01e-validation.json"
+  "implementation_batch_validation": "phase-01e-validation.json",
+  "evaluation_preflight": "phase-02-preflight.json"
 }
