@@ -2,9 +2,13 @@
 
 本文件记录架构方案变化，不是软件功能发布日志。软件变更仍见仓库根目录 CHANGELOG.md。
 
+## 8.0.0 · 2026-12-13 · 修订 2（PROPOSED_RESEARCH）
+
+[架构复核版](AGENT_MEMORY_DESIGN_V8.0.0.md)将历史纠错、访问控制与交付一致性列为第一阶段，后续独立验证组合选证、按需读取和经验学习。新增 [PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf)及[交付实验](v8.0.0/Memory_Delivery_Lab.py)。[计划](v8.0.0/plan.md)记录新旧阶段映射，[台账](v8.0.0/task.md)保留原任务编号。[初版及验证快照](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/manifest.json)固定在 0fb07806。
+
 ## 8.0.0 — 2026-12-12（PROPOSED_RESEARCH）
 
-新增[证据充分性驱动的自适应运行时](AGENT_MEMORY_DESIGN_V8.0.0.md)研究方案，继承 V7.3 及 V7 生命周期合同。预算感知多轮检索显式启用；Evidence Portfolio、Query Compiler、充分性判断、长期知识及 Learned Memory Policy 的独立验收顺序见[计划](v8.0.0/plan.md)。已有 13 项源代码级替身合同测试，不是实际 QA 或真实后端验收。保留旧设计登记和软件版本；研究版清单见 [manifest](v8.0.0/manifest.json)。
+新增[证据充分性驱动的自适应运行时](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/AGENT_MEMORY_DESIGN_V8.0.0.md)研究方案，继承 V7.3 及 V7 生命周期合同。预算感知多轮检索显式启用；Evidence Portfolio、Query Compiler、充分性判断、长期知识及 Learned Memory Policy 的独立验收顺序见[计划](v8.0.0/plan.md)。已有 13 项源代码级替身合同测试，不是实际 QA 或真实后端验收。保留旧设计登记和软件版本；研究版清单见 [manifest](v8.0.0/manifest.json)。
 
 ## 7.2.0 — 2026-10-10
 
