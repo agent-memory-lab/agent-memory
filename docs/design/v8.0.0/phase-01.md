@@ -243,3 +243,22 @@ python3.13 -m pytest -q tests/test_v8_census_restore.py tests/test_v8_restore_ke
 - 嵌入调用前后检查主存。索引冲突条件拒绝低版本、同版本不同摘要及无绑定写入覆盖已绑定行。可选向量表升级、重复初始化、同一块并发更新和精确范围清理见[真实 PG 用例](../../../packages/postgres/tests/test_vector.py)。
 - 独立运行时在模型等待期间撤权再重授，旧结果必须以 `model_input_changed` 拒绝，头部和正文均过期。下一次调用重新计算，随后才能复用缓存，见[双后端参数化回归](../../../tests/test_source_embedding_runtime_isolation.py)。
 - 现有设计每个块只保留一个向量。主库与向量索引分开提交，末次检查后发生删除可能留下不可读的孤立向量。尚未测量批量回填、跨库清理延迟或召回率影响。
+
+## 01E 回归修复 · 历史能力与并发版本
+
+[首次完整 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/49122845165) 在 `634abfc9` 暴露两项未被定向测试覆盖的问题。
+
+1. 缺少双时态实现的提供方已经拒绝历史请求，但恢复检查会在拒绝之前打开并创建 SQLite 文件。现在在进入数据库之前先判定历史能力。状态、普通问题和合同问题均验证拒绝后没有数据库文件。受支持的查询仍须经过恢复检查。注册事实保留独立的时间查询路径。
+2. 同一键的六次写入中，业务生效最晚的值为 6，提交版本按实际写入排序。原测试只约束两组先后，组内却假定值 6 固定第三个提交。强制它第一个提交时，在本批和旧基线均可复现。现在分别验证自由竞争、最晚事实第一个提交、最晚事实第三个提交。每次检查六行、连续版本、唯一活动行、完整前后关系，以及返回事实与持久行的 ID 和版本一致。保留原来第三个提交的精确版本断言，不改变生产写入顺序。
+
+云工作区使用 Python 3.13.5 运行下列回归，97 项通过，33 项因缺少 PostgreSQL 测试环境跳过。另对三种调度各重复 20 次，60 次都满足六行及当前值约束。远端完整验收按修复提交的 [PR 检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks) 核对。
+
+```bash
+python3.13 -m pytest -q tests/test_provider_configuration_contract.py tests/test_regressions.py \
+  tests/test_v8_history_routing.py tests/test_v8_historical_projection.py \
+  tests/test_v8_restore_kernel_guard.py tests/test_registered_fact_lookup.py \
+  tests/test_memory_retrieval_regression.py tests/test_v8_census_handoff.py \
+  tests/test_bitemporal_claims.py
+```
+
+另做同库交接压力检查。16 个独立实例、8 个不同请求，每个请求并发确认 16 次。累计首次接收 8 次，重复 120 次。撤权重授后，旧请求的 128 次确认和 128 次读取都被拒绝。SQLite 完整性检查返回 `ok`。这次临时演练单独记录，不计入仓库测试数量。

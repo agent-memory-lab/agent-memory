@@ -138,6 +138,7 @@ def test_provider_cannot_register_unimplemented_protocol_stubs(tmp_path):
 def test_repository_history_stub_is_not_advertised_or_called(tmp_path, monkeypatch):
     from agent_memory.domain import MemoryQuery
     from agent_memory.ports import BitemporalMemoryRepository
+    from agent_memory.retrieval.evidence_research_contracts import QueryContract
     from agent_memory.sqlite import SQLiteMemoryRepository
 
     monkeypatch.setattr(SQLiteMemoryRepository, "claims_at", BitemporalMemoryRepository.claims_at)
@@ -148,6 +149,11 @@ def test_repository_history_stub_is_not_advertised_or_called(tmp_path, monkeypat
         asyncio.run(kernel.get_state_at(SCOPE, valid_at=now, known_at=now))
     with pytest.raises(NotImplementedError, match="bitemporal"):
         asyncio.run(kernel.retrieve(MemoryQuery(SCOPE, "history", valid_at=now)))
+    contract = QueryContract.for_question(
+        MemoryQuery(SCOPE, "history", valid_at=now, known_at=now, request_id="history")
+    )
+    with pytest.raises(NotImplementedError, match="bitemporal"):
+        asyncio.run(kernel.retrieve_for_contract(contract, reader_budget=BUDGET))
     assert not (tmp_path / "memory.db").exists()
 
 

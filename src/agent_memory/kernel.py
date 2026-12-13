@@ -674,18 +674,15 @@ class MemoryKernel:
     async def get_state_at(
         self, scope: MemoryScope, *, valid_at: datetime, known_at: datetime
     ) -> tuple[Claim, ...]:
-        async with self.serving_access(scope):
-            return await self._get_state_at(scope, valid_at=valid_at, known_at=known_at)
-
-    async def _get_state_at(
-        self, scope: MemoryScope, *, valid_at: datetime, known_at: datetime
-    ) -> tuple[Claim, ...]:
+        # Capability checks are pure. Unsupported operations must fail before
+        # the native serving fence opens (and may create) a SQLite file.
         history = self._claim_history()
-        atoms, _ = await AdmissionEngine(self._repository).state(
-            scope, valid_at=valid_at, known_at=known_at,
-        )
-        legacy = await history.claims_at(scope, valid_at=valid_at, known_at=known_at)
-        return (await self._legacy_state(scope, legacy)) + atoms
+        async with self.serving_access(scope):
+            atoms, _ = await AdmissionEngine(self._repository).state(
+                scope, valid_at=valid_at, known_at=known_at,
+            )
+            legacy = await history.claims_at(scope, valid_at=valid_at, known_at=known_at)
+            return (await self._legacy_state(scope, legacy)) + atoms
 
     async def guard_pipeline_delivery(
         self, query: MemoryQuery, bundle: MemoryBundle,
@@ -742,8 +739,16 @@ class MemoryKernel:
         return text.strip() in self._fact_questions
 
     async def retrieve(self, query: MemoryQuery) -> MemoryBundle:
+        return await self._guarded_retrieve(query)
+
+    async def _guarded_retrieve(self, query, **options):
+        # Registered fact questions use the fact store's own temporal route.
+        historical = query.valid_at is not None or query.known_at is not None
+        history = None
+        if historical and not self.handles_fact_question(query.text):
+            history = self._claim_history()
         async with self.serving_access(query.scope):
-            return await self._retrieve(query)
+            return await self._retrieve(query, history=history, **options)
 
     async def retrieve_for_contract(
         self, contract, *, reader_budget: LosslessBudget
@@ -757,11 +762,10 @@ class MemoryKernel:
             raise ValueError(
                 "question packing and configured lossless packing are separate policies"
             )
-        async with self.serving_access(contract.query.scope):
-            return await self._retrieve(
-                contract.query, plan=plan, reader_budget=reader_budget,
-                contract_id=contract.fingerprint if contract.query.trace_enabled else None,
-            )
+        return await self._guarded_retrieve(
+            contract.query, plan=plan, reader_budget=reader_budget,
+            contract_id=contract.fingerprint if contract.query.trace_enabled else None,
+        )
 
     async def _rank_and_pack(self, query, current, candidates, plan, reader_budget, historical, requirements):
         """Rank, expand and select one bounded pool before final authorization."""
@@ -850,7 +854,7 @@ class MemoryKernel:
         }
 
     async def _retrieve(
-        self, query, *, plan=None, reader_budget=None, contract_id=None,
+        self, query, *, history, plan=None, reader_budget=None, contract_id=None,
     ) -> MemoryBundle:
         group = self._fact_questions.get(query.text.strip())
         bundle_id = (
@@ -876,8 +880,7 @@ class MemoryKernel:
                 bundle_id,
             )
         now = utc_now()
-        historical = query.valid_at is not None or query.known_at is not None
-        history = self._claim_history() if historical else None
+        historical = history is not None
         valid_at, known_at = query.valid_at or now, query.known_at or now
         atoms, atom_info = await AdmissionEngine(self._repository).state(
             query.scope, valid_at=valid_at, known_at=known_at,
