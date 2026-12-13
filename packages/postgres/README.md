@@ -28,10 +28,11 @@ the deployment role is authorized to install it.
 
 ## Durable semantic MemoryBlock search
 
-`PgVectorBlockMemory` is an optional sidecar for semantic MemoryBlock retrieval. It stores
-only vectors, block ids, and scope columns in pgvector. Block text, evidence, versions, and
-authorization remain in the selected `MemoryProvider`; every vector hit is read again through
-that provider before it is returned.
+`PgVectorBlockMemory` is an optional sidecar for semantic MemoryBlock retrieval. Each vector
+records its owner, block ID, model, block version, and a SHA-256 digest binding those fields
+to the exact title and content. The index stores no block text or evidence. Search filters
+by model and visible scope before applying the result limit. Each hit must still match a
+visible block, its version, and its digest in the selected `MemoryProvider`.
 
 ```python
 from agent_memory_postgres import PgVectorBlockMemory, PgVectorIndex
@@ -47,16 +48,29 @@ await semantic_blocks.write_block(block)
 relevant_blocks = await semantic_blocks.search(scope, "deployment preferences")
 ```
 
-Use `reindex(blocks)` for an explicit, operator-controlled backfill. This sidecar is not loaded
-by SQLite or by the core package, and it retains no vectors in the agent process.
+For an upgrade, stop older vector writers and run `initialize()` with the table owner or a
+role allowed to alter the table. Under the shared migration lock it adds two nullable columns,
+`block_version` and `block_sha256`. Existing vectors remain searchable through the low-level
+index. The sidecar skips them until an operator calls `reindex(blocks)` with current blocks.
+Use a stable, versioned model identifier. Omitting `model` on low-level `search` searches all
+models. Low-level writes without a binding can update only other unbound rows.
+
+There is one vector per block ID. A bound write can replace an unbound row, advance the
+block version, or retry the same version and digest. To rotate models on an unchanged
+block, stop old writers, delete its vector in the exact owning scope, then reindex.
+The sidecar checks the primary before and after embedding. A stale block or conflicting
+index write raises `ValueError`. Primary writes and vector updates are separate commits.
+A concurrent deletion can still leave an orphan if it lands after the final check and
+before insertion. Provider checks keep absent blocks out of results. Monitor orphan counts
+and retry exact-scope cleanup. The sidecar retains no vectors in the agent process.
 
 Direct index deletion requires `await index.delete(block_id, scope=scope)` with the exact
 owning scope. Upsert rejects an existing block id owned by another scope; it never moves
 that vector. `PgVectorBlockMemory.forget_block` removes the sidecar after the primary
 provider confirms an affected artifact, or confirms the block is absent on an idempotent
 retry. A still-visible block or primary-store exception preserves its vector. Exact-scope
-cleanup also works after a sidecar restart. These vector API changes require no vector-table
-migration; erasure fencing adds a separate typed identity-only table at initialization.
+cleanup also works after a sidecar restart. Erasure fencing adds a separate typed
+identity-only table at initialization.
 
 ## Controlled background consolidation
 

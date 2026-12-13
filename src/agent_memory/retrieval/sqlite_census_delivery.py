@@ -23,6 +23,16 @@ class CensusTicket:
     result_sha256: str
 
 
+def _valid_ticket(ticket):
+    return type(ticket) is CensusTicket and not any(
+        type(value) is not str or len(value) != length
+        or any(char not in "0123456789abcdef" for char in value)
+        for value, length in (
+            (ticket.store_id, 32), (ticket.attempt_id, 32), (ticket.result_sha256, 64),
+        )
+    )
+
+
 def _initialize(db):
     db.execute(
         "CREATE TABLE IF NOT EXISTS research_delivery_store ("
@@ -138,7 +148,7 @@ class SQLiteCensusDelivery:
             "census-registration/1", store, access, grant[0], contract.fingerprint,
             receipt.snapshot_sha256, receipt.evidence_keys,
         ))
-        return binding, digest((binding, answer))
+        return binding, digest((binding, answer)), len(receipt.source_versions)
 
     async def prepare(self, contract, *, actor, purpose, ttl_seconds=60):
         """Return an opaque reference. Retries neither replace nor extend an attempt."""
@@ -153,7 +163,7 @@ class SQLiteCensusDelivery:
         resolved = self._resolve(db, contract, access, store) if store else None
         if resolved is None:
             raise PermissionError("census_decision_unavailable")
-        binding, result = resolved
+        binding, result, _ = resolved
         row = db.execute(
             "SELECT attempt_id,binding,result_sha256,issued_ns,expires_ns "
             "FROM research_delivery_attempts WHERE request_key=?", (request,),
@@ -172,13 +182,7 @@ class SQLiteCensusDelivery:
 
     async def commit(self, ticket, contract, *, actor, purpose):
         """Return a status only. Re-check even a previously accepted request."""
-        if type(ticket) is not CensusTicket or any(
-            type(value) is not str or len(value) != length
-            or any(char not in "0123456789abcdef" for char in value)
-            for value, length in (
-                (ticket.store_id, 32), (ticket.attempt_id, 32), (ticket.result_sha256, 64),
-            )
-        ):
+        if not _valid_ticket(ticket):
             return "invalid_ticket"
         contract = deepcopy(contract)
         try:
@@ -187,26 +191,31 @@ class SQLiteCensusDelivery:
             return "invalid_context"
         return await self._transaction(self._commit, ticket, contract, request, access)
 
-    def _commit(self, db, ticket, contract, request, access):
+    def _validate(self, db, ticket, contract, request, access):
         store = _store(db)
         if not store or store != ticket.store_id:
-            return "wrong_store"
+            return "wrong_store", None, None
         row = db.execute(
             "SELECT binding,result_sha256,issued_ns,expires_ns,registered_ns "
             "FROM research_delivery_attempts "
             "WHERE request_key=? AND attempt_id=?", (request, ticket.attempt_id),
         ).fetchone()
         if row is None or row[1] != ticket.result_sha256:
-            return "invalid_ticket"
+            return "invalid_ticket", None, None
         if not row[2] <= time_ns() < row[3]:
-            return "expired"
-        if self._resolve(db, contract, access, store) != (row[0], row[1]):
-            return "stale_decision"
+            return "expired", None, None
+        resolved = self._resolve(db, contract, access, store)
+        if resolved is None or resolved[:2] != (row[0], row[1]):
+            return "stale_decision", None, None
         now = time_ns()
         if not row[2] <= now < row[3]:
-            return "expired"
-        if row[4] is not None:
-            return "already_registered"
+            return "expired", None, None
+        return ("already_registered" if row[4] is not None else "prepared"), resolved[2], now
+
+    def _commit(self, db, ticket, contract, request, access):
+        status, _, now = self._validate(db, ticket, contract, request, access)
+        if status != "prepared":
+            return status
         updated = db.execute(
             "UPDATE research_delivery_attempts SET registered_ns=? "
             "WHERE request_key=? AND registered_ns IS NULL", (now, request),

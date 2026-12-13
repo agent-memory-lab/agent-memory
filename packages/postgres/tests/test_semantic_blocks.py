@@ -15,6 +15,7 @@ class Block:
     scope: MemoryScope
     title: str
     content: str
+    version: int = 1
 
 
 class FakeEmbeddings:
@@ -36,14 +37,18 @@ class FakeIndex:
     async def initialize(self, *, install_extension=False):
         return None
 
-    async def upsert(self, memory_id, scope, embedding, *, model):
+    async def upsert(self, memory_id, scope, embedding, *, model, block_version, block_sha256):
         self.upserts.append((memory_id, scope, tuple(embedding), model))
-        self.rows[memory_id] = (scope, tuple(embedding), model)
+        self.rows[memory_id] = (scope, tuple(embedding), model, block_version, block_sha256)
 
-    async def search(self, scope, embedding, *, limit):
+    async def search(self, scope, embedding, *, limit, model, require_binding):
         assert tuple(embedding) == (1.0, 0.0)
         assert limit == 6
-        return (VectorHit("missing", 0.01), VectorHit("block-1", 0.02))
+        assert model == "test-v1"
+        assert require_binding
+        return (VectorHit("missing", 0.01),) + tuple(
+            VectorHit(identity, 0.02, row[3], row[4]) for identity, row in self.rows.items()
+        )
 
     async def delete(self, memory_id, *, scope):
         self.delete_attempts.append((memory_id, scope))
@@ -84,12 +89,102 @@ def test_pgvector_block_sidecar_indexes_and_rechecks_provider_visibility():
         saved = await sidecar.write_block(block)
         assert saved == block
         assert index.upserts == [("block-1", scope, (1.0, 0.0), "test-v1")]
+        assert index.rows[block.id][3] == 1
+        assert len(index.rows[block.id][4]) == 64
+        assert block.content not in repr(index.rows)
 
         assert await sidecar.search(scope, "release plan", limit=2) == (block,)
         assert await sidecar.forget_block(scope, block.id) == ForgetResult(
             0, 0, 1, ForgetMode.ARCHIVE
         )
         assert index.deleted == [("block-1", scope)]
+
+    asyncio.run(scenario())
+
+
+def test_sidecar_rechecks_version_content_and_owner_on_every_hit():
+    async def scenario():
+        scope = MemoryScope("tenant", session_id="session")
+        block = Block("block", scope, "Title\nline", "Body")
+        provider, index = FakeProvider(block), FakeIndex()
+        sidecar = PgVectorBlockMemory(provider, index, FakeEmbeddings(), model="test-v1")
+        await sidecar.index_block(block)
+        saved = index.rows[block.id]
+        for changed in (
+            replace(block, version=2),
+            replace(block, content="Changed"),
+            replace(block, title="Title", content="line\nBody"),
+            replace(block, scope=MemoryScope("tenant")),
+        ):
+            provider.block = changed
+            assert await sidecar.search(changed.scope, "query", limit=2) == ()
+            with pytest.raises(ValueError, match="no longer current"):
+                await sidecar.index_block(block)
+            assert index.rows[block.id] == saved
+        provider.block = block
+        index.rows[block.id] = (*saved[:3], None, None)
+        assert await sidecar.search(scope, "query", limit=2) == ()
+        assert await sidecar.reindex([block]) == 1
+        assert index.rows[block.id] == saved
+        assert await sidecar.search(scope, "query", limit=2) == (block,)
+
+    asyncio.run(scenario())
+
+
+def test_sidecar_rejects_late_embedding_after_primary_replacement():
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class SlowEmbeddings(FakeEmbeddings):
+            async def embed(self, texts):
+                started.set()
+                await release.wait()
+                return await super().embed(texts)
+
+        scope = MemoryScope("tenant")
+        initial = Block("block", scope, "Title", "First")
+        provider, index = FakeProvider(initial), FakeIndex()
+        slow = PgVectorBlockMemory(provider, index, SlowEmbeddings(), model="test-v1")
+        fast = PgVectorBlockMemory(provider, index, FakeEmbeddings(), model="test-v1")
+        pending = asyncio.create_task(slow.index_block(initial))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            provider.block = replace(initial, content="Second", version=2)
+            await fast.index_block(provider.block)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="no longer current"):
+            await asyncio.wait_for(pending, 5)
+        assert len(index.upserts) == 1 and index.rows[initial.id][3] == 2
+        assert await fast.search(scope, "query", limit=2) == (provider.block,)
+
+    asyncio.run(scenario())
+
+
+def test_sidecar_stale_hit_after_direct_primary_edit_requires_reindex(tmp_path):
+    async def scenario():
+        provider = build_local_kernel(tmp_path / "memory.db")
+        await provider.initialize()
+        try:
+            scope = MemoryScope("tenant", user_id="owner")
+            event = MemoryEvent(scope=scope, event_type="user.message", content="Stored note.")
+            await provider.ingest_event(event)
+            sidecar = PgVectorBlockMemory(provider, FakeIndex(), FakeEmbeddings(), model="test-v1")
+            first = await sidecar.write_block(
+                MemoryBlock(scope=scope, title="Note", content="First", event_ids=(event.id,))
+            )
+            assert await sidecar.search(scope, "note", limit=2) == (first,)
+            second = await provider.write_block(
+                replace(first, content="Revised"), expected_version=first.version
+            )
+            assert second.version == first.version + 1
+            assert await sidecar.search(scope, "note", limit=2) == ()
+            with pytest.raises(ValueError, match="no longer current"):
+                await sidecar.reindex([first])
+            assert await sidecar.reindex([second]) == 1
+            assert await sidecar.search(scope, "note", limit=2) == (second,)
+        finally:
+            await provider.close()
 
     asyncio.run(scenario())
 
