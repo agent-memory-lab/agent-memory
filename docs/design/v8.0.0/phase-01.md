@@ -164,3 +164,60 @@ python3.13 -m pytest -q tests/test_v8_*.py tests/test_evidence_research.py
 ```
 
 **未验证**　当前工作流没有进行外部发送或付费模型问答。原生进程中断试验不覆盖整库回滚、分布式授权、日志回收、跨服务消息去重及 PostgreSQL 新能力。登记行保留摘要和时间，仍需确定容量、保留和清理机制。CI 通过不能代替上述验收。
+
+## 01D · V8-19 SQLite 恢复屏障与派发、发布检查
+
+基线为 [9c753c40](https://github.com/agent-memory-lab/agent-memory/commit/9c753c4063d69cac8ecf3563983920110e94e29c)。本批在完整仓库和 Python 3.13.5 开发环境中通过 pytest 收集运行，使用实际 SQLite 存储和原生工作单元。模型阶段使用受控本地回调或既有 RuleBased 适配器；没有执行外部模型。
+
+### 基线问题与修复
+
+用 `sqlite3.Connection.backup` 制作带有旧清单授权、交付票和既有恢复回执的备份。外部删除日志保持空集，head 为 0。随后在当前库撤权，旧票得到 `stale_decision`；打开该备份并使用相同外部 pin 和旧 `RestoreReadiness`，旧票又得到 `accepted`。这说明已有删除日志就绪检查不能单独识别整库恢复带回的权限与票据。
+
+[新恢复接口](../../../src/agent_memory/operations/sqlite_restore_readiness.py)在原生库内保存恢复代次与 pending 状态，复用既有删除日志，不引入第二套存储。begin 同事务轮换清单 store 身份并停用旧清单授权，保留请求去重历史。complete 同事务核验全部日志、回执和分区覆盖后写 ready。宿主必须使用新的外部恢复 ID，重放最新日志后显式重授当前权限，旧票仍不可用。
+
+| 原生验收场景 | 本批行为 |
+| --- | --- |
+| 空日志、已有回执、恢复旧备份 | pending 期间拒绝使用；ready 后缺 gate 或旧票仍拒绝。当前授权与新请求正常。 |
+| 同 ID 重试、普通重启、新代次替代旧代次 | 相同 ID 不重复轮换/撤权；缺失或错误 ID 不可服务；已被替代的旧 ID 不可重新激活。 |
+| 另一事件分区、显式空范围或共享父范围遗漏 pin | complete 拒绝，不能用部分 manifest 开放整个服务实例。 |
+| 日志截断、pin 前移、当前来源修订被擦除 | 无部分重放；使用新日志后才可服务；旧修订不复活。 |
+| begin / complete 提交前后退出进程 | 4 项 spawn + os._exit 试验验证事务回滚或持久提交，重开数据库后按原 ID 重试。 |
+| 普通读取遗漏 gate，或读取中开始恢复 | 已接入的 kernel 路径拒绝，旧结果不返回。 |
+| 同步抽取、typed admission、幂等重试、审核和撤回 | 入口及实际写事务检查。恢复期间不写入事件/原子事实；恢复后正确配置的正常操作成功。 |
+| 生成完成后开始恢复，或 checkpoint 后开始恢复 | 不再派发审核；已有旧材料不能继续原子/分批发布。 |
+| 刷新快照后开始恢复，或工具核验中开始恢复 | 内容、head 和 coverage 在真实事务中回滚；过期核验不调用 publisher。换成新 gate 不能放行旧任务。 |
+
+### 测试与可复核证据
+
+恢复部分新增四个核心测试模块，共 57 项。
+
+| 模块 | 项数 | 主要范围 |
+| --- | ---: | --- |
+| [test_v8_census_restore.py](../../../tests/test_v8_census_restore.py) | 27 | 真实备份、生命周期、pin、全分区与进程退出 |
+| [test_v8_restore_kernel_guard.py](../../../tests/test_v8_restore_kernel_guard.py) | 9 | 普通读取、重开实例与返回边界 |
+| [test_v8_restore_dispatch.py](../../../tests/test_v8_restore_dispatch.py) | 9 | 同步派发、typed 写入与实际提交竞态 |
+| [test_v8_restore_worker_guard.py](../../../tests/test_v8_restore_worker_guard.py) | 12 | 后台抽取、刷新、分批发布与工具核验 |
+
+复跑初版补丁后，原有 828 项通过。复核又找到两类缺陷，新增的五个用例在修复前全部失败。
+
+1. 备份只含第 1 版，第 2 版在备份之后写入并擦除。日志只有删除目标 ID，不能推断它替代了哪个来源。完整重放后，旧逻辑仍可把第 1 版当作当前记录。现在首次开放和已开放后的增量日志都核对同一分区内的归档行或删除凭据。无法对应时抛出 `purge_restore_identity_missing`。另测正常归档、整分区擦除和不同分区的同名删除凭据。
+2. 外部清单在授权、准备或登记写入后、事务提交前变更。原逻辑向调用方报错，却提交了本地写入。现在事务退出前再次确认进入时的清单，失败即回滚。恢复完成标志也在写入后、提交前复核。提交后的清单变化仍由服务边界拦截。
+
+修复后，53 个模块联合运行 **835 passed / 0 failed / 0 skipped / 377 deselected**。排除项由 `-k 'not postgres'` 选择器明确排除。完整命令、版本、源文件校验和测试计数见 [phase-01d-validation.json](phase-01d-validation.json)。不同轮次的重叠测试不相加。
+
+MCP 包独立运行 **50 passed**，含 [6 个新增场景](../../../packages/mcp-server/tests/test_restore_cli.py)。覆盖真实备份和 stdio 子进程、运行中撤下清单、HTTP 启动配置、重复分区、错误恢复代次和旧版兼容。
+
+一次中间联合运行得到 525 passed / 1 failed。唯一失败用例把 SQLite 读取、恢复检查和 Reader 一共限制为 50 ms，可能在 Reader 启动前就正确返回 deadline_exceeded。该用例现为 Reader 等待事件并在 finally 记录取消，给予 1000 ms 总预算；继续断言只派发一次、无重试、无答案返回，并新增实际取消断言。这里验证取消语义，未将 1000 ms 定为产品延迟指标，也未改变生产超时配置。
+
+```bash
+python3.13 -m pytest -q tests/test_v8_census_restore.py tests/test_v8_restore_kernel_guard.py tests/test_v8_restore_dispatch.py tests/test_v8_restore_worker_guard.py
+```
+
+完整联合命令见验证 JSON；不选择 PostgreSQL 参数，因为本工作区没有可用的真实 PG 服务。远端 [CI #235](https://github.com/agent-memory-lab/agent-memory/actions/runs/49088504942) 的 24 个作业已通过，含 postgres-live；该结果仅对应本批基线。
+
+### 保留边界
+
+- 这是 V8-19 的 SQLite 部分实现。宿主须先将备份保持离线；恢复 ID 在内容备份之外保存。不能检测未声明的文件替换、旧程序回退、外部 pin 权威回滚或宿主违规复用 ID。
+- 正常读取边界使用只读检查，实际写入复核复用已有事务。新增检查的 P50/P95、吞吐和锁竞争尚未测量。历史去重摘要的容量与回收协议仍待设计。
+- 恢复管理由可信 Python 宿主执行。MCP 已支持外部检查点与恢复 ID 共同配置。直接调用派生服务时，按[接入说明](requirements.md)显式使用同 repository 的 gate.access 上下文。
+- PostgreSQL 对等实现、角色交接、外部授权同步与发送/接收去重待验收。没有变更软件版本、默认检索策略或阶段验收状态，也没有新增真实问答、成本或 SOTA 成绩。

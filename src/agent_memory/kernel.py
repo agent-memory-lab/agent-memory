@@ -70,7 +70,11 @@ from .operations.consolidation_outbox import (
     drain_consolidation_cancellations,
     drain_consolidation_outbox,
 )
-from .operations.restore_readiness import RestoreReadiness
+from .operations.restore_readiness import (
+    RestoreReadiness,
+    native_restore_access,
+    native_restore_fence,
+)
 from .ports import (
     BitemporalMemoryRepository,
     ClaimExtractor,
@@ -172,13 +176,17 @@ class MemoryKernel:
             ),
         )
 
+    def _native_restore_access(self):
+        return native_restore_access(self._repository, self.restore_readiness)
+
     @asynccontextmanager
     async def serving_access(self, scope):
-        if self.restore_readiness is None:
-            yield
-        else:
-            async with self.restore_readiness.access(self._repository, scope):
+        async with self._native_restore_access():
+            if self.restore_readiness is None:
                 yield
+            else:
+                async with self.restore_readiness.access(self._repository, scope):
+                    yield
 
     @property
     def retrieval_options(self) -> NativeRetrievalOptions:
@@ -186,16 +194,18 @@ class MemoryKernel:
 
     @asynccontextmanager
     async def forwarding_read(self, scope):
-        if self.restore_readiness is None:
-            yield
-        else:
-            async with self.restore_readiness.forwarding_read(self._repository, scope):
+        async with self._native_restore_access():
+            if self.restore_readiness is None:
                 yield
+            else:
+                async with self.restore_readiness.forwarding_read(self._repository, scope):
+                    yield
 
     async def initialize(self) -> None:
         await self._repository.initialize()
-        if self.restore_readiness is not None:
-            await self.restore_readiness.verify(self._repository)
+        async with self._native_restore_access():
+            if self.restore_readiness is not None:
+                await self.restore_readiness.verify(self._repository)
         if self._consolidation_scheduler is not None:
             self._require_consolidation_outbox()
             await self.retry_consolidation(limit=64)
@@ -231,31 +241,33 @@ class MemoryKernel:
         lease_seconds: int = 60,
     ) -> dict[str, int]:
         """Retry committed scheduling intents; the scheduler deduplicates event identity."""
-        if self._consolidation_scheduler is None:
-            raise RuntimeError("no consolidation scheduler is configured")
-        self._require_consolidation_outbox()
-        cancellations = await drain_consolidation_cancellations(
-            self._repository,
-            self._consolidation_scheduler,
-            scope=scope,
-            limit=limit,
-        )
-        deliveries = await drain_consolidation_outbox(
-            self._repository,
-            self._consolidation_scheduler,
-            scope=scope,
-            limit=limit,
-            lease_seconds=lease_seconds,
-            before_dispatch=self._check_restore_dispatch if self.restore_readiness else None,
-        )
-        return {
-            **deliveries,
-            **{f"cancellation_{key}": value for key, value in cancellations.items()},
-        }
+        async with self.serving_access(scope):
+            if self._consolidation_scheduler is None:
+                raise RuntimeError("no consolidation scheduler is configured")
+            self._require_consolidation_outbox()
+            cancellations = await drain_consolidation_cancellations(
+                self._repository,
+                self._consolidation_scheduler,
+                scope=scope,
+                limit=limit,
+            )
+            deliveries = await drain_consolidation_outbox(
+                self._repository,
+                self._consolidation_scheduler,
+                scope=scope,
+                limit=limit,
+                lease_seconds=lease_seconds,
+                before_dispatch=self._check_restore_dispatch,
+            )
+            return {
+                **deliveries,
+                **{f"cancellation_{key}": value for key, value in cancellations.items()},
+            }
 
     async def _check_restore_dispatch(self, scope):
-        if self.restore_readiness is not None:
-            await self.restore_readiness.verify(self._repository, scope)
+        async with self._native_restore_access():
+            if self.restore_readiness is not None:
+                await self.restore_readiness.verify(self._repository, scope)
 
     async def _save_consolidation_intent(
         self,
@@ -279,7 +291,7 @@ class MemoryKernel:
             scope=event.scope,
             event_id=event.id,
             limit=1,
-            before_dispatch=self._check_restore_dispatch if self.restore_readiness else None,
+            before_dispatch=self._check_restore_dispatch,
         )
         state = await self._repository.consolidation_intent_state(event.scope, event.id)
         status = (
@@ -343,12 +355,17 @@ class MemoryKernel:
         )
 
     async def ingest_event(self, event: MemoryEvent) -> IngestResult:
+        async with self.serving_access(event.scope):
+            return await self._ingest_event(event)
+
+    async def _ingest_event(self, event: MemoryEvent) -> IngestResult:
         if event.event_type in ATOM_EVENT_TYPES:
             raise ValueError("typed atom events require admit_event or resolve_atom")
         duplicate_result = None
         stored_event = None
         if event.idempotency_key:
             async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
                     self._check_lifecycle_duplicate(stored, event)
@@ -362,8 +379,7 @@ class MemoryKernel:
         drafts: Sequence[ClaimDraft] = ()
         diagnostic = ExtractionDiagnostic("skipped")
         if not is_memory_context(event) and await self._policy.should_extract(event):
-            if self.restore_readiness:
-                await self._check_restore_dispatch(event.scope)
+            await self._check_restore_dispatch(event.scope)
             report = await self._extract_with_diagnostic(event)
             accepted: list[ClaimDraft] = []
             seen_drafts: set[tuple[ScopeLevel, str]] = set()
@@ -390,6 +406,7 @@ class MemoryKernel:
             )
 
         async with self._repository.unit_of_work() as uow:
+            await native_restore_fence(self._repository, uow)
             if event.idempotency_key:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
@@ -545,11 +562,9 @@ class MemoryKernel:
         authority: SourceAuthority, policy: AdmissionPolicy,
     ) -> AtomExtractionReceipt:
         async with self.serving_access(event.scope):
-            options = (
-                {"before_dispatch": self._check_restore_dispatch} if self.restore_readiness else {}
-            )
             return await pipeline.process(
-                self._repository, event, authority=authority, policy=policy, **options
+                self._repository, event, authority=authority, policy=policy,
+                before_dispatch=self._check_restore_dispatch,
             )
 
     async def extraction_status(
@@ -564,17 +579,20 @@ class MemoryKernel:
         self, event: MemoryEvent, drafts: Sequence[AtomDraft], *,
         authority: SourceAuthority, policy: AdmissionPolicy,
     ) -> AdmissionReceipt:
-        return await AdmissionEngine(self._repository).admit(
-            event, drafts, authority=authority, policy=policy,
-        )
+        async with self.serving_access(event.scope):
+            return await AdmissionEngine(self._repository).admit(
+                event, drafts, authority=authority, policy=policy,
+            )
 
     async def retract_atom(self, scope: MemoryScope, candidate_id: str, **termination: Any):
-        return await AdmissionEngine(self._repository).retract(scope, candidate_id, **termination)
+        async with self.serving_access(scope):
+            return await AdmissionEngine(self._repository).retract(scope, candidate_id, **termination)
 
     async def resolve_atom(
         self, scope: MemoryScope, candidate_id: str, **review: Any,
     ) -> AdmissionReceipt:
-        return await AdmissionEngine(self._repository).resolve(scope, candidate_id, **review)
+        async with self.serving_access(scope):
+            return await AdmissionEngine(self._repository).resolve(scope, candidate_id, **review)
 
     async def admission_status(
         self, scope: MemoryScope, candidate_id: str,
@@ -747,8 +765,7 @@ class MemoryKernel:
 
     async def _rank_and_pack(self, query, current, candidates, plan, reader_budget, historical, requirements):
         """Rank, expand and select one bounded pool before final authorization."""
-        if self.restore_readiness:
-            await self._check_restore_dispatch(query.scope)
+        await self._check_restore_dispatch(query.scope)
         ranked = await self._reranker.rerank(query, candidates)
 
         from .retrieval.candidate_selection import stage_summary
@@ -785,8 +802,7 @@ class MemoryKernel:
         options = self.retrieval_options
         if plan is None and options.passage_reranker is not None:
             from .retrieval.passage_reranking import rerank_passages
-            if self.restore_readiness:
-                await self._check_restore_dispatch(query.scope)
+            await self._check_restore_dispatch(query.scope)
             passage_options["passages"] = await rerank_passages(
                 query, packing_input, options.passage_reranker,
             )
@@ -989,6 +1005,7 @@ class MemoryKernel:
                 delivery_stage="pre_delivery",
             )
             async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
                 bundle = replace(bundle, bundle_id=await persist_trace(uow, trace))
         # This is deliberately the last awaited boundary. Reranking, context
         # expansion and even trace persistence can yield to a completed erase.
@@ -997,8 +1014,10 @@ class MemoryKernel:
         return await self._finalize_retrieval(query, bundle, reader_budget=reader_budget)
 
     async def propose(self, proposal: MemoryProposal) -> ProposalResult:
-        async with self._repository.unit_of_work() as uow:
-            return await self._propose_in_uow(uow, proposal)
+        async with self.serving_access(proposal.scope):
+            async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
+                return await self._propose_in_uow(uow, proposal)
 
     async def _propose_in_uow(
         self,
@@ -1133,61 +1152,69 @@ class MemoryKernel:
         self,
         result: ConsolidationResult,
     ) -> tuple[ProposalResult, ...]:
-        async with self._repository.unit_of_work() as uow:
-            sourced = (*result.claims, *result.episodes, *result.procedures)
-            for item in sourced:
-                source_event_ids = (
-                    item.source_event_ids
-                    if isinstance(item, MemoryProposal)
-                    else item.provenance.source_event_ids
-                )
-                if not source_event_ids or not await uow.events_exist(
-                    item.scope, source_event_ids
-                ):
-                    raise ValueError(
-                        "source evidence is missing or outside the authorized scope"
+        async with self.serving_access(None):
+            async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
+                sourced = (*result.claims, *result.episodes, *result.procedures)
+                for item in sourced:
+                    source_event_ids = (
+                        item.source_event_ids
+                        if isinstance(item, MemoryProposal)
+                        else item.provenance.source_event_ids
                     )
-            proposal_results = tuple(
-                [await self._propose_in_uow(uow, proposal) for proposal in result.claims]
-            )
-            for episode in result.episodes:
-                await uow.save_episode(episode)
-            for procedure in result.procedures:
-                await uow.save_procedure(procedure)
-            return proposal_results
+                    if not source_event_ids or not await uow.events_exist(
+                        item.scope, source_event_ids
+                    ):
+                        raise ValueError(
+                            "source evidence is missing or outside the authorized scope"
+                        )
+                proposal_results = tuple(
+                    [await self._propose_in_uow(uow, proposal) for proposal in result.claims]
+                )
+                for episode in result.episodes:
+                    await uow.save_episode(episode)
+                for procedure in result.procedures:
+                    await uow.save_procedure(procedure)
+                return proposal_results
 
     async def record_episode(self, episode: Episode) -> str:
-        async with self._repository.unit_of_work() as uow:
-            if not episode.provenance.source_event_ids or not await uow.events_exist(
-                episode.scope, episode.provenance.source_event_ids
-            ):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            await uow.save_episode(episode)
-        return episode.id
+        async with self.serving_access(episode.scope):
+            async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
+                if not episode.provenance.source_event_ids or not await uow.events_exist(
+                    episode.scope, episode.provenance.source_event_ids
+                ):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                await uow.save_episode(episode)
+            return episode.id
 
     async def publish_procedure(self, procedure: Procedure) -> str:
-        async with self._repository.unit_of_work() as uow:
-            if not procedure.provenance.source_event_ids or not await uow.events_exist(
-                procedure.scope, procedure.provenance.source_event_ids
-            ):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            await uow.save_procedure(procedure)
-        return procedure.id
+        async with self.serving_access(procedure.scope):
+            async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
+                if not procedure.provenance.source_event_ids or not await uow.events_exist(
+                    procedure.scope, procedure.provenance.source_event_ids
+                ):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                await uow.save_procedure(procedure)
+            return procedure.id
 
     async def write_block(self, block: MemoryBlock, expected_version: int = 0) -> MemoryBlock:
-        self._require_block_capability()
-        if expected_version < 0:
-            raise ValueError("expected_version must be zero or greater")
-        if _token_estimate(f"{block.title}\n{block.content}") > block.token_budget:
-            raise ValueError("memory block content exceeds its token_budget")
-        candidate = replace(
-            block,
-            provenance=replace(block.provenance, source_event_ids=block.event_ids),
-        )
-        async with self._repository.unit_of_work() as uow:
-            if not await uow.events_exist(block.scope, block.event_ids):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            return await uow.save_block(candidate, expected_version)
+        async with self.serving_access(block.scope):
+            self._require_block_capability()
+            if expected_version < 0:
+                raise ValueError("expected_version must be zero or greater")
+            if _token_estimate(f"{block.title}\n{block.content}") > block.token_budget:
+                raise ValueError("memory block content exceeds its token_budget")
+            candidate = replace(
+                block,
+                provenance=replace(block.provenance, source_event_ids=block.event_ids),
+            )
+            async with self._repository.unit_of_work() as uow:
+                await native_restore_fence(self._repository, uow)
+                if not await uow.events_exist(block.scope, block.event_ids):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                return await uow.save_block(candidate, expected_version)
 
     async def read_block(self, scope: MemoryScope, block_id: str) -> MemoryBlock | None:
         self._require_block_capability()
@@ -1255,6 +1282,7 @@ class MemoryKernel:
         ):
             raise ValueError("evaluation source is not authorized by the host")
         async with self._repository.unit_of_work() as uow:
+            await native_restore_fence(self._repository, uow)
             if record_type == "decision" and isinstance(record, DecisionRecord):
                 await self._validate_decision_bundle(uow, record)
             existing = await uow.find_feedback_record(record.id, record_type)
@@ -1412,18 +1440,19 @@ class MemoryKernel:
         return comparable
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
-        result = await self._repository.forget(request)
-        if self._consolidation_scheduler is not None:
-            try:
-                await self._consolidation_scheduler.cancel_forget(request)
-            except Exception:
-                pass
-            await drain_consolidation_cancellations(
-                self._repository,
-                self._consolidation_scheduler,
-                limit=64,
-            )
-        return result
+        async with self.serving_access(request.scope):
+            result = await self._repository.forget(request)
+            if self._consolidation_scheduler is not None:
+                try:
+                    await self._consolidation_scheduler.cancel_forget(request)
+                except Exception:
+                    pass
+                await drain_consolidation_cancellations(
+                    self._repository,
+                    self._consolidation_scheduler,
+                    limit=64,
+                )
+            return result
 
     async def forget_block(
         self,
@@ -1431,13 +1460,14 @@ class MemoryKernel:
         block_id: str,
         mode: ForgetMode = ForgetMode.ARCHIVE,
     ) -> ForgetResult:
-        self._require_block_capability()
-        block = await self._repository.read_block(scope, block_id)
-        if block is None:
-            return ForgetResult(0, 0, 0, mode)
-        return await self._repository.forget(
-            ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
-        )
+        async with self.serving_access(scope):
+            self._require_block_capability()
+            block = await self._repository.read_block(scope, block_id)
+            if block is None:
+                return ForgetResult(0, 0, 0, mode)
+            return await self._repository.forget(
+                ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
+            )
 
     def manifest(self) -> ProviderManifest:
         return self._manifest

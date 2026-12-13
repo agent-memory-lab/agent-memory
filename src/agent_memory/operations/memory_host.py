@@ -7,7 +7,7 @@ queues, ledgers and deletion fences remain the durable owners.
 
 import asyncio
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict
 from functools import partial
 from ipaddress import ip_address
@@ -17,6 +17,7 @@ from ..domain import utc_now
 from ..retrieval.model_contracts import ModelError
 from .extraction_worker import DurableAtomHandler, ExtractionQueue, processing_configuration_sha256
 from .refresh_host import RefreshHost
+from .restore_readiness import native_restore_access, native_restore_fence
 from .retention import DurableReceiver, RetentionError
 from .worker_runtime import BoundedWorker
 from .worker_tasks import WorkerLimits
@@ -145,16 +146,20 @@ class MemoryHost:
     async def initialize(self):
         if not self._initialized:
             await self.repository.initialize()
-            self._initialized = True
-        if self.restore_readiness is not None:
-            await self.restore_readiness.verify(self.repository, self.scope)
+        async with self._serving_access():
+            pass
+        self._initialized = True
         return self
 
     async def submit(self, event, *, request_id, producer_id):
         if event.scope != self.scope:
             raise ValueError("host capture scope mismatch")
         await self.initialize()
-        async with self.repository.unit_of_work() as uow:
+        async with (
+            self._serving_access(),
+            self.repository.unit_of_work() as uow,
+        ):
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(self.scope)
             ticket = await self.receiver.issue_ticket(
                 event,
@@ -172,6 +177,7 @@ class MemoryHost:
             )
             if not receipt.duplicate and await self.on_accept(uow, event) is not True:
                 raise PermissionError("host rejected source acceptance")
+            await native_restore_fence(self.repository, uow)
         return receipt
 
     async def submit_project(self, event, drafts, *, request_id, membership_ids=None):
@@ -183,7 +189,11 @@ class MemoryHost:
         if self.questions is None or event.scope != self.scope:
             raise ValueError("configured exact-scope project host required")
         await self.initialize()
-        async with self.repository.unit_of_work() as uow:
+        async with (
+            self._serving_access(),
+            self.repository.unit_of_work() as uow,
+        ):
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(self.scope)
             receipt = await self.questions.admission.stage_source(
                 event,
@@ -195,18 +205,21 @@ class MemoryHost:
             )
             if not receipt.duplicate and await self.on_accept(uow, event) is not True:
                 raise PermissionError("host rejected project source acceptance")
+            await native_restore_fence(self.repository, uow)
         return receipt
 
     async def preview(self, event_id):
         """Model preview may incur audited calls; it does not publish candidates."""
         await self.initialize()
-        if self.restore_readiness is not None:
-            async with self.restore_readiness.access(self.repository, self.scope):
-                return await self._preview(
-                    event_id,
-                    before_dispatch=partial(self.restore_readiness.verify, self.repository),
-                )
-        return await self._preview(event_id)
+        async with self._serving_access() as gate:
+            return await self._preview(
+                event_id, before_dispatch=partial(self._before_dispatch, gate)
+            )
+
+    async def _before_dispatch(self, gate, scope):
+        async with native_restore_access(self.repository, gate):
+            if gate is not None:
+                await gate.verify(self.repository, scope)
 
     async def _preview(self, event_id, **dispatch):
         async with self.repository.unit_of_work() as uow:
@@ -217,7 +230,7 @@ class MemoryHost:
             source, authority=self.source_authority, policy=self.policy, **dispatch
         )
 
-    async def _schedule_verification(self):
+    async def _schedule_verification(self, gate=None):
         self._verification_backpressured = False
         if self.verification is None:
             return 0
@@ -233,6 +246,7 @@ class MemoryHost:
         count = 0
         for row in rows:
             try:
+                await self._before_dispatch(gate, self.scope)
                 if (
                     self.project_bridge is not None
                     and not self.project_bridge.verification_eligible(row)
@@ -256,6 +270,8 @@ class MemoryHost:
                     )
                     count += 1
             except Exception as error:
+                if isinstance(error, RetentionError) and error.code.startswith("purge_restore_"):
+                    raise
                 if isinstance(error, ModelError) and error.code == "verification_capacity":
                     # Leave this row for the next cycle; claim/refresh still run.
                     self._verification_backpressured = True
@@ -288,17 +304,16 @@ class MemoryHost:
 
         async def stage(name, call, fallback=None):
             try:
-                async with self._serving_access():
-                    return await call()
+                async with self._serving_access() as gate:
+                    return await call(gate)
             except Exception as error:
-                if (self.restore_readiness and isinstance(error, RetentionError)
-                        and error.code.startswith("purge_restore_")):
+                if isinstance(error, RetentionError) and error.code.startswith("purge_restore_"):
                     raise
                 # Detailed provider exceptions may repeat private source bodies.
                 self._stage_errors[name] = f"memory_host_{name}_failed"
                 return fallback
 
-        async def extract():
+        async def extract(gate):
             if not self._extraction_initialized:
                 await self.queue.initialize()
                 self._extraction_initialized = True
@@ -309,11 +324,10 @@ class MemoryHost:
         verification = (
             await stage(
                 "verification",
-                lambda: self.verification.run_once(
+                lambda gate: self.verification.run_once(
                     self.worker_id + ":verify",
                     lease_seconds=max(30, self.verification.timeout + 10),
-                    **({"before_dispatch": partial(self.restore_readiness.verify, self.repository)}
-                       if self.restore_readiness else {}),
+                    before_dispatch=partial(self._before_dispatch, gate),
                 ),
                 "failed",
             )
@@ -321,7 +335,7 @@ class MemoryHost:
             else "disabled"
         )
 
-        async def discover_evolution():
+        async def discover_evolution(gate):
             total = 0
             for evolution in self.evolutions:
                 if (
@@ -330,11 +344,14 @@ class MemoryHost:
                     or evolution.queue is not self.refresh.queue
                 ):
                     raise ValueError("evolution registration changed")
+                await self._before_dispatch(gate, self.scope)
                 total += len(await evolution.discover_changes())
             return total
 
         evolved = await stage("evolution", discover_evolution, 0) if self.evolutions else 0
-        refresh = await stage("refresh", self.refresh.run_once) if self.refresh else None
+        refresh = (
+            await stage("refresh", lambda gate: self.refresh.run_once()) if self.refresh else None
+        )
         self._last_error = "memory_host_stage_failed" if self._stage_errors else None
         return {
             "extraction": asdict(extraction) if extraction is not None else None,
@@ -352,10 +369,14 @@ class MemoryHost:
         async with self._serving_access():
             return await self._metrics()
 
-    def _serving_access(self):
-        if self.restore_readiness is None:
-            return nullcontext()
-        return self.restore_readiness.access(self.repository, self.scope)
+    @asynccontextmanager
+    async def _serving_access(self):
+        gate = self.restore_readiness
+        async with (
+            native_restore_access(self.repository, gate),
+            gate.access(self.repository, self.scope) if gate is not None else nullcontext(),
+        ):
+            yield gate
 
     async def _metrics(self):
         backlog = await self.verification.backlog() if self.verification else None
@@ -381,7 +402,11 @@ class MemoryHost:
         self._stop.clear()
         if self.refresh:
             # Restart the owned refresh host, preserving its durable queue.
-            self.refresh = RefreshHost(self.refresh.queue, worker_id=self.worker_id + ":refresh")
+            self.refresh = RefreshHost(
+                self.refresh.queue,
+                worker_id=self.worker_id + ":refresh",
+                restore_readiness=self.restore_readiness,
+            )
         try:
             while not self._stop.is_set():
                 try:

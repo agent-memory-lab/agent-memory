@@ -80,9 +80,14 @@ class SQLiteCensusDelivery:
         self.scope = backend.bound_scope
 
     async def _transaction(self, callback, *args):
+        gate = self.backend.kernel.restore_readiness
         async with self.backend.serving_access(self.scope):
             async with self.backend.repository.unit_of_work() as uow:
-                return await uow.run_sync(callback, *args)
+                await self.backend._check_restore_in_uow(uow)
+                result = await uow.run_sync(callback, *args)
+                if gate is not None:
+                    gate.confirm_active(self.backend.repository)
+                return result
 
     async def set_access(self, *, actor, purpose, domain, allowed):
         """Trusted administrative operation. A grant binds the exact registered policy."""

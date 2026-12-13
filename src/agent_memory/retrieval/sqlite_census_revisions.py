@@ -100,8 +100,9 @@ async def observe(backend, domain, *, source_id, revision, content, occurred_at,
     if (len(content) > limits.max_event_characters
             or len(canonical_json(event.metadata).encode()) > limits.max_metadata_bytes):
         raise ValueError("census_event_too_large")
-    async with backend.kernel.serving_access(scope):
+    async with backend.serving_access(scope):
         async with backend.repository.unit_of_work() as uow:
+            await backend._check_restore_in_uow(uow)
             head = await uow.run_sync(_head, backend._census_keys, identity)
             if head is not None:
                 prior = await uow.get_source_event(scope, head[1])

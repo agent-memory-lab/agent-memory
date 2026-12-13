@@ -1,8 +1,8 @@
-# V8.0.0 任务台账 · 修订 2
+# V8.0.0 任务台账 · 修订 3
 
 2026-12-13　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
 
-**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。V8-17 已接入受限清单的原生持久登记。仍需扩展到外部审批、摘要缓存、恢复与其他后端。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
+**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。V8-17 已接入受限清单的原生持久登记；V8-19 本批接入 SQLite 恢复代次、持久阻断和删除重放。仍需扩展到外部审批、摘要缓存和其他后端。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
 
 ## 01　可信状态
 
@@ -15,11 +15,11 @@
 | V8-05 | 01B | 部分实现 | [时间连接](../../../src/agent_memory/retrieval/temporal_join.py)和[身份连接](../../../src/agent_memory/retrieval/identity_join.py)仅覆盖受限场景。[Orion 注册事实回放](../../../tests/test_v8_orion.py)覆盖更正、幂等重放、跨会话隔离和擦除。仍需通用四时态编译及全输入隔离。 |
 | V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
 | V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 |
-| V8-16 | 01C | SQLite 部分实现 | [身份索引](../../../tests/test_v8_identity_epoch.py)、[范围版本](../../../tests/test_v8_census_epochs.py)、[来源修订](../../../tests/test_v8_census_revision_inputs.py)和[时间窗](../../../tests/test_v8_census_windows.py)覆盖同值恢复、幂等重放、并发冲突、跨窗更正和输入隔离。待验收恢复版本、授权同步、大规模代价及 PostgreSQL。 |
-| V8-17 | 01C | SQLite 部分实现 | [原生登记](../../../src/agent_memory/retrieval/sqlite_census_delivery.py)覆盖受限计数和空清单，绑定请求、主体、用途、范围、期限及摘要。[测试](../../../tests/test_v8_census_delivery.py)覆盖并发、撤权、重启、进程退出。待接入恢复代次、外部授权、发送去重、其他回答类型与 PostgreSQL。 |
+| V8-16 | 01C | SQLite 部分实现 | [身份索引](../../../tests/test_v8_identity_epoch.py)、[范围版本](../../../tests/test_v8_census_epochs.py)、[来源修订](../../../tests/test_v8_census_revision_inputs.py)和[时间窗](../../../tests/test_v8_census_windows.py)覆盖同值恢复、幂等重放、并发冲突、跨窗更正和输入隔离。清单恢复接入 V8-19；其他身份库恢复、外部授权同步、大规模代价及 PostgreSQL 待验收。 |
+| V8-17 | 01C | SQLite 部分实现 | [原生登记](../../../src/agent_memory/retrieval/sqlite_census_delivery.py)覆盖受限计数和空清单，绑定请求、主体、用途、范围、期限及摘要。[测试](../../../tests/test_v8_census_delivery.py)覆盖并发、撤权、重启、进程退出。SQLite 恢复代次已接入 V8-19；外部授权、发送去重、其他回答类型与 PostgreSQL 待验收。 |
 | V8-08 | 01C | 待真实 PG | PostgreSQL 派生索引按模型、内容和访问域隔离。过期发布、并发撤权和迟到写入不能穿过事务检查。 |
 | V8-18 | 01D | 待实施 | 私有记录、团队交接与用途隔离。跨角色仅传播授权结论、适用范围、分歧和证据引用。 |
-| V8-19 | 01D | 待实施 | 撤权先阻断、擦除清理派生物、旧备份恢复先重放。逐种存储测试故障恢复，禁止交付零误放行且正例通过。 |
+| V8-19 | 01D | SQLite 部分实现 | [恢复门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)复用原生删除日志，持久 pending、恢复代次、旧清单授权/票据失效和全分区验收。覆盖真实备份、丢 gate 的普通读取、同步/typed 写入、后台派发/发布、进程中断、缺失修订拒绝、提交前清单变动回滚、MCP 恢复重启及恢复后新授权正例，见[本批验证](phase-01.md)。PostgreSQL、外部授权与完整跨角色链路仍待验收。 |
 
 ## 02—04　质量、成本与迁移
 

@@ -8,6 +8,7 @@ This adapter supports host-approved local generators and exact-scope outputs.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -17,6 +18,7 @@ from ..consolidation.admission import authority_to_payload
 from ..domain import utc_now
 from ..serialization import to_jsonable
 from .reprocessing import checked_records
+from .restore_readiness import native_restore_access, native_restore_fence
 from .retention import DurableReceiver, RetentionError, _identity, _time
 from .source_revisions import source_is_current
 from .worker_tasks import WorkerLease, WorkerQueueError, WorkerTask, WorkerTaskStatus
@@ -168,9 +170,11 @@ class ExtractionQueue:
         if len(encoded.encode()) > 160_000 or set(value) != {"prepared", "input_manifest"}:
             raise ValueError("invalid or oversized extraction checkpoint")
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             row = await self.checked(uow, lease.task.id, lease.token)
             row.update(json.loads(encoded))
             await uow.retention_update(self.scope, lease.task.id, row)
+            await native_restore_fence(self.repository, uow)
 
     async def complete(self, lease):
         async with self.repository.unit_of_work() as uow:
@@ -375,14 +379,22 @@ class DurableAtomHandler:
     async def __call__(self, task, checkpoint):
         if task.scope != self.queue.scope:
             raise stale()
-        if self.restore_readiness is not None:
-            async with self.restore_readiness.access(self.queue.repository, task.scope):
-                return await self._process(task, checkpoint)
-        return await self._process(task, checkpoint)
+        gate = self.restore_readiness
+        async with (
+            native_restore_access(self.queue.repository, gate),
+            gate.access(self.queue.repository, task.scope) if gate is not None else nullcontext(),
+        ):
+            return await self._process(task, checkpoint, gate)
 
-    async def _process(self, task, checkpoint):
+    async def _before_dispatch(self, gate, scope):
+        async with native_restore_access(self.queue.repository, gate):
+            if gate is not None:
+                await gate.verify(self.queue.repository, scope)
+
+    async def _process(self, task, checkpoint, gate):
         self._check_config()
         async with self.queue.repository.unit_of_work() as uow:
+            await native_restore_fence(self.queue.repository, uow)
             row = await self.queue.checked(uow, task.id, task.payload["fence"])
             source = await uow.get_source_event(task.scope, row["event_id"])
             if source is None or source.id != row["event_id"]:
@@ -426,11 +438,7 @@ class DurableAtomHandler:
             if prepared is not None and row.get("input_manifest") != manifest:
                 raise ValueError("saved stage input changed")
         if prepared is None:
-            dispatch = {}
-            if self.restore_readiness is not None:
-                dispatch["before_dispatch"] = partial(
-                    self.restore_readiness.verify, self.queue.repository
-                )
+            dispatch = {"before_dispatch": partial(self._before_dispatch, gate)}
             prepared = await self.pipeline.prepare(
                 source, authority=self.authority, policy=self.policy, **dispatch
             )
@@ -457,6 +465,7 @@ class DurableAtomHandler:
             await initial(self, task, source, prepared)
             return
         async with self.queue.repository.unit_of_work() as uow:
+            await native_restore_fence(self.queue.repository, uow)
             row = await self.queue.checked(uow, task.id, task.payload["fence"])
             current = await uow.get_source_event(task.scope, source.id)
             if current is None or current.content_hash != source.content_hash:
@@ -538,6 +547,7 @@ class DurableAtomHandler:
             await self.pipeline.validate_prepared_source(
                 source, prepared, authority=self.authority, policy=self.policy, unit_of_work=uow
             )
+            await native_restore_fence(self.queue.repository, uow)
             if project_fence is not None:
                 project_fence()
             self._publication_guard(task, row)

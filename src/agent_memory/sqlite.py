@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -1883,6 +1883,18 @@ class SQLiteMemoryRepository:
 
     def unit_of_work(self) -> SQLiteMemoryUnitOfWork:
         return SQLiteMemoryUnitOfWork(self)
+
+    async def guard_restore_state(self, generation):
+        """Native serving check; recovery maintenance uses the raw UoW separately."""
+        from .operations.sqlite_restore_state import require_generation
+
+        def read():
+            # A boundary check need not acquire a write lock on normal reads.
+            # Census writes/registration additionally check inside their own UoW.
+            with closing(self._connect()) as connection:
+                return require_generation(connection, generation)
+
+        return await asyncio.to_thread(read)
 
     @staticmethod
     def _admission_publication_time(

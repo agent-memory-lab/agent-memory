@@ -212,6 +212,73 @@ status = await ledger.commit(ticket, contract, actor="Lin", purpose="audit")
 
 [原生登记](../../../src/agent_memory/retrieval/sqlite_census_delivery.py) · [并发与故障注入测试](../../../tests/test_v8_census_delivery.py)
 
-## 7　下一批验收
+## 7　V8-19 · SQLite 显式恢复与服务阻断
 
-先验证旧备份恢复前阻止服务，重放最新删除与权限变更，使旧凭据不可复用。再验证外部发送前核权和接收端去重，补齐 PostgreSQL 对等事务。上述验收与真实模型质量、成本验收分开记录。
+新接口 `SQLiteRestoreReadiness(latest, recovery_id=...)` 继承现有 `RestoreReadiness`，继续使用 `PurgeRestore` 的完整流验证、签名校验、原子删除重放与恢复回执。恢复元数据写在同一个原生数据库，不增加独立日志或依赖存储。
+
+### 宿主流程
+
+1. 将内容备份保持离线，初始化原生 repository。可信宿主在备份之外登记新的 `recovery_id`，并取得所有写入分区的最新删除 pin 与日志。实际物理恢复必须新建 ID，重试和普通服务重启复用本次 ID。
+2. `await gate.begin(repository)` 在一个原生事务中登记 `pending`、轮换交付 store 身份、停用备份内全部清单授权。旧请求登记保留，不能通过恢复清空去重历史。相同 ID 重试不再次轮换；被新代次替代的旧 ID 禁止重新激活。
+3. 对 manifest 内的每个分区调用既有 `gate.replay(operator, stream, reason=...)`。日志流必须完整、与外部 pin 一致。缺页、篡改或错误重放合同不产生部分删除。已有 checkpoint 回执的重试保留原 actor/reason 合同。
+4. `await gate.complete(repository)` 在同一个 SQLite 工作单元中完整复核全部日志、恢复回执、水位、时钟下界和分区覆盖，然后写入 ready。显式登记的空范围、共享父分区和数据库中已有事件/删除分区同样必须有 pin。
+5. 以同一个外部恢复 ID 和当前 pin 读取器配置所有服务进程。只有当前可信宿主重新 `set_access` 后，新请求才允许准备和登记；备份中的旧票仍拒绝。
+
+```python
+from agent_memory import AgentMemory
+from agent_memory.operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+from agent_memory.sqlite import SQLiteMemoryRepository
+
+# restore_id, latest_pins 和逐分区的 operator/日志由可信离线恢复宿主提供。
+repository = SQLiteMemoryRepository(restored_path)
+await repository.initialize()
+gate = SQLiteRestoreReadiness(latest_pins, recovery_id=restore_id)
+await gate.begin(repository)
+for operator, journal in pinned_partition_journals:
+    await gate.replay(operator, journal, reason="offline-recovery")
+await gate.complete(repository)
+
+async with AgentMemory.local(restored_path, scope=scope, restore_readiness=gate) as memory:
+    # 之后初始化原有 census backend，再由宿主按当前权限显式授权。
+    ...
+```
+
+### 阻断与兼容性
+
+恢复状态由已接入的原生 kernel、宿主与 worker 入口检查。恢复开始后，遗漏 gate、只挂旧版 `RestoreReadiness`、使用错误恢复 ID 都不能绕过这些入口的恢复屏障。普通查询、注册事实、状态读取、研究查询与清单登记均检查。读取期间若进入新的恢复代次，已经计算出的旧结果也不能返回。清单观察写入、版本登记和交付登记额外在各自原生写事务中复核。
+
+同步写入及 typed admission 的幂等重试、审核、撤回，同样在实际写事务中核对捕获的恢复代次。抽取生成后进入恢复时不再派发审核；审核后进入恢复时不提交原子事实。后台 `MemoryHost`、`DurableAtomHandler`、`RefreshHost` 和 `DomainVerificationQueue` 在派发与发布处复用同一套检查，分批发布也逐批检查。已完成的旧 checkpoint 不能穿过新代次继续发布。Observation、Question、QuestionPage、Evolution 的内容、head 和 coverage 由既有工作单元共同回滚。
+
+读取边界只做原生只读状态检查，不为普通读取额外申请写锁。真正的写入检查放在调用方已经持有的工作单元中，避免为门禁另开嵌套写事务。异步任务在开始时捕获恢复代次；运行中更换宿主 gate 不能使旧任务借新代次通过验证。
+
+恢复后若绕过 kernel/host，直接调用 `QuestionService` 等底层派生服务，可信宿主必须显式包裹相同 gate 的访问上下文，并让服务使用同一个 repository 实例：
+
+```python
+async with gate.access(repository, scope):
+    # 在此调用已经绑定 repository 的派生服务。
+    ...
+```
+
+上述上下文同时验证当前外部 pin 并捕获代次。仅手工比较 `ready` 字段不满足此合同。原生底层工作单元与离线恢复管理接口仍供可信维护程序使用，不能将任意裸 SQL 操作当作已经接入的服务路径。
+
+没有执行过恢复的新库保持原有行为。数据库一旦进入该恢复流程，后续重启须继续配置匹配的 gate。`ready` 只是本地恢复状态；每次使用仍须验证当前外部 pin，并按当前业务权限授权。恢复不会调用模型、发送消息或授权外部工具执行。
+
+### 恢复后服务入口
+
+MCP 的 stdio 与 HTTP 入口都接受 `--restore-checkpoints <外部清单> --restore-recovery-id <本次恢复标识>`，示例见 [MCP 部署说明](../../../packages/mcp-server/README.md#serving-a-restored-sqlite-database)。只提供清单沿用旧模式，已经使用恢复代次的库必须同时配置两项。CLI 只负责检查和服务，不能执行离线重放或代替授权。
+
+如果备份早于某个后来被删除的修订，删除日志仅含目标 ID，不能恢复其来源键。首次验收及后续增量重放要求每个定向删除都能对应同一分区的删除凭据，归档也可由已归档记录证明。无法确认时返回 `purge_restore_identity_missing` 并拒绝服务。应换用包含相关修订或删除凭据的备份，再以新恢复 ID 执行离线恢复。历史上删除不存在的目标也可能触发此保护。整分区删除按原范围重放，无法由此重建备份后所有写入和幂等键。
+
+清单授权、准备、登记和恢复完成操作在提交前再次确认外部清单。该检查能回滚已经观察到清单变动的事务。外部权威与 SQLite 仍需宿主协调，清单变化与数据库提交之间没有跨服务原子保证。
+
+### 仍需单独验收
+
+该接口只实现 SQLite；未声称 PostgreSQL 新能力对等。宿主必须先保持备份离线并调用 begin，代码无法自动识别未经声明的文件替换、宿主复用过期恢复 ID，或外部 pin 服务回滚。不得把恢复 ID 保存在将被覆盖的同一内容备份里当作唯一权威。
+
+历史交付登记中的摘要仍属于治理数据，本批保留去重历史，尚未定义其回收协议。外部权限同步、真实发送与接收端幂等、旧程序回退运行和大规模恢复成本分别验收。普通读取新增恢复状态检查，暂未测量 P50/P95 或锁竞争，不能据此声明更快或更省。
+
+`complete` 的数据库事务与外部 pin 服务不是分布式事务。若 pin 在本地提交后前移，方法仍可能返回 pin 变化错误；服务随后会按新 pin 拒绝使用，必须重放新日志后重新验收。对 ready 状态重试 begin 也重新检查完整 manifest，不把本地状态当作外部删除权威。
+
+## 8　下一批验收
+
+按同一组失效和正常对照推进 PostgreSQL 恢复、角色交接、外部发送前核权和接收端去重。复用现有删除日志、依赖存储与队列，分别记录 SQLite 工作区验证、对应提交 CI、双后端验收及真实模型质量和成本结果。

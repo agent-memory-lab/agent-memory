@@ -168,11 +168,12 @@ class SQLiteResearchBackend:
         # silently fall back to issuing versionless receipts.
         self._census_keys = ()
         kinds = tuple(sorted({p.event_type for p in self.policies.values()}))
-        async with self.kernel.serving_access(scope):
+        async with self.serving_access(scope):
             self._census_keys = await asyncio.to_thread(
                 register_ranges, self.repository, scope, kinds,
                 revisions=any(p.current_revisions for p in self.policies.values()),
                 restricted=any(p.restricted for p in self.policies.values()),
+                recovery_generation=self._recovery_generation(),
             )
 
     async def observe_census_revision(
@@ -199,11 +200,22 @@ class SQLiteResearchBackend:
                 return True
         return False
 
+    def _recovery_generation(self):
+        from ..operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+
+        gate = self.kernel.restore_readiness
+        return gate.recovery_generation if type(gate) is SQLiteRestoreReadiness else None
+
+    async def _check_restore_in_uow(self, uow):
+        from ..operations.restore_readiness import native_restore_fence
+
+        return await native_restore_fence(self.repository, uow)
+
     def serving_access(self, scope):
         return self.kernel.serving_access(scope)
 
     async def search(self, contract, requirement, route, allowance):
-        async with self.kernel.serving_access(contract.query.scope):
+        async with self.serving_access(contract.query.scope):
             return await self._search(contract, requirement, route, allowance)
 
     async def _search(self, contract, requirement, route, allowance):
@@ -365,7 +377,7 @@ class SQLiteResearchBackend:
         return RetrievalBatch(bundle, (receipt,))
 
     async def finalize(self, contract, bundles, receipts, allowance):
-        async with self.kernel.serving_access(contract.query.scope):
+        async with self.serving_access(contract.query.scope):
             return await asyncio.to_thread(self._finalize, contract, bundles, receipts)
 
     def _finalize(self, contract, bundles, receipts):
@@ -389,7 +401,7 @@ class SQLiteResearchBackend:
                     return None
                 return self._check_snapshot(connection, contract, bundles, receipts)
 
-        async with self.kernel.serving_access(contract.query.scope):
+        async with self.serving_access(contract.query.scope):
             return await asyncio.to_thread(check)
 
     def _check_snapshot(self, connection, contract, bundles, receipts):

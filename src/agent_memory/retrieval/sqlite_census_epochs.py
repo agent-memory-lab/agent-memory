@@ -72,11 +72,16 @@ def _install(connection, table, expected):
             connection.execute(sql)
 
 
-def register_ranges(repository, scope, event_types, *, revisions=False, restricted=False):
+def register_ranges(
+    repository, scope, event_types, *, revisions=False, restricted=False, recovery_generation=None,
+):
     """Call during host setup, before issuing receipts. Repeatable across restarts."""
     keys = tuple(sorted(visible_partitions(scope)))
     with closing(repository._connect()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
+        from ..operations.sqlite_restore_state import require_generation
+
+        require_generation(connection, recovery_generation)
         connection.execute(_TABLE)
         if restricted:
             connection.execute(

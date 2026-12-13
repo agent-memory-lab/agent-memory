@@ -542,6 +542,9 @@ class AtomExtractionPipeline:
         )
 
         async def guard(uow, committed_audit=None):
+            from ..operations.restore_readiness import native_restore_fence
+
+            await native_restore_fence(repository, uow)
             checked = (
                 prepared
                 if committed_audit is None
@@ -674,6 +677,9 @@ class AtomExtractionPipeline:
         engine = AdmissionEngine(repository)
 
         async def reuse_guard(uow, stored, audit):
+            from ..operations.restore_readiness import native_restore_fence
+
+            await native_restore_fence(repository, uow)
             await self.validate_prepared_source(
                 event, {"audit": audit}, authority=authority, policy=policy, unit_of_work=uow
             )

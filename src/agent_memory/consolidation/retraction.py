@@ -7,6 +7,7 @@ from hashlib import sha256
 from .. import domain
 from ..domain import EvidenceSupport, canonical_json
 from ..lifecycle import is_memory_context
+from ..operations.restore_readiness import native_restore_fence
 from ..serialization import to_jsonable
 from .admission import authority_to_payload, draft_from_payload
 
@@ -59,6 +60,7 @@ async def retract(
         content_hash="",
     )
     async with engine.repository.unit_of_work() as uow:
+        await native_restore_fence(engine.repository, uow)
         await uow.lock_admission_scope(scope)
         row = await uow.get_admission_record(scope, identity)
         saved = await uow.find_event_by_idempotency(scope, event.idempotency_key)
