@@ -1,6 +1,4 @@
-"""Prepared integration: real ontology registry/store and native SQLite memory.
-Run only on a full checkout with the temporal-join patch and this patch applied.
-"""
+"""Reviewed joins over the ontology registry, store and native SQLite memory."""
 import asyncio
 
 import pytest
@@ -8,7 +6,8 @@ import pytest
 from agent_memory import AgentMemory, MemoryScope, SQLiteOntologyRegistry
 from agent_memory.domain import MemoryQuery
 from agent_memory.ontology.store import SQLiteOntologyStore
-from agent_memory.retrieval.evidence_research import EvidenceResearchLoop
+from agent_memory.retrieval.evidence_research import EvidenceResearchLoop, ResearchLimits
+from agent_memory.retrieval.requirement_graph import EvidenceRequirementGraph
 from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
 from agent_memory.retrieval.identity_join import (
     EntityEventRequest, HostIdentityReview, ReviewedDayJoinReader,
@@ -24,7 +23,8 @@ class Approval:
 
 
 @pytest.mark.parametrize('mutation', ['none','alias-withdrawal','source-erasure'])
-def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mutation):
+@pytest.mark.parametrize('reader_model_calls', [0, 1])
+def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mutation, reader_model_calls):
     async def run():
         scope=MemoryScope('v8-reviewed-join',user_id='alice',session_id='one')
         catalog=SQLiteOntologyRegistry(tmp_path/'registry.db')
@@ -52,7 +52,8 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
             assert dict(snap.candidates)['Alex'].entity_ids==('person:a','person:b')
             assert snap.endpoint(0)==('candidate',('person:a',))
             reviewed=compile_reviewed_day_join(snap,HostIdentityReview(snap.fingerprint,
-                                              ('person:a','person:a'),'fixture-host-review'))
+                                              ('person:a','person:a'),'fixture-host-review'),
+                                              limits=ResearchLimits(max_model_calls=0 if reader_model_calls == 0 else 8))
             # Authored event-date semantics independently known by this test host.
             def witnesses(plan,records):
                 out=[]
@@ -63,7 +64,10 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                                                         offset=r.text.index(day),day=day))
                 return tuple(out)
             typed=ReviewedDayJoinReader(reviewed,witnesses,catalog=catalog,store=store)
+            reader_allowances=[]
             async def reader(c,records,allowance):
+                reader_allowances.append(allowance.max_model_calls)
+                assert allowance.max_model_calls == reader_model_calls
                 assessment=await typed(c,records,allowance)
                 if len(assessment.supports)==3:
                     if mutation=='alias-withdrawal':
@@ -71,9 +75,16 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                     elif mutation=='source-erasure':
                         await memory.forget(memory_ids=(second.event_id,),erase=True)
                 return assessment
+            plan=reviewed.plan
+            graph=EvidenceRequirementGraph.for_contract(plan.contract, (
+                (plan.relation_id, tuple(rid for rid, _ in plan.operands)),
+            )) if reader_model_calls == 0 else None
             result=await EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory),reader,
-                      temporal_resolver=typed.resolve).answer(reviewed.plan.contract)
+                      temporal_resolver=typed.resolve, reader_model_calls=reader_model_calls,
+                      requirement_graph=graph).answer(plan.contract)
             assert result.model_calls==0 and not result.entailment_verified
+            assert reader_allowances
+            assert result.model_call_reservations == sum(reader_allowances)
             if mutation=='none':
                 assert result.status=='answered'
                 assert '2 calendar days (2024-02-28 to 2024-03-01)' in result.answer

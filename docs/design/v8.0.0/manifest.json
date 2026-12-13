@@ -11,27 +11,37 @@
   "software_version_changed": false,
   "default_policy_changed": false,
   "real_model_quality_cost_acceptance": false,
-  "implementation_validation": "validation.md",
+  "implementation_validation": "phase-01.md",
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
-    "src/agent_memory/retrieval/evidence_research.py": "3f4bf2707073ca050b08d74897dd9b8fa8c594a8",
+    "src/agent_memory/retrieval/evidence_proof.py": "5774285b14c994520bcce29d7ecebb46e358b836",
+    "src/agent_memory/retrieval/evidence_research.py": "e29bf53397e33e3942d4f517e4d3428b778449bf",
+    "src/agent_memory/retrieval/requirement_graph.py": "215e2f48b03128c504ac455069f9568d860818f6",
+    "tests/test_v8_delivery_inputs.py": "7dc2fcc6af07b9d60bb82dcce529db32464457e5",
+    "tests/test_v8_deterministic_reader.py": "d5591728ae22b4d6317cd5c343dde543b5775373",
+    "tests/test_v8_evidence_proof.py": "d63382cb5b3646d77da80f04061d205b9f31b221",
+    "tests/test_v8_evidence_proof_integration.py": "5e4832ba70f9771385df12d616bf3148b10b015e",
+    "tests/test_v8_identity_join_integration.py": "2929d83959f5109cc3ffc098a41126834712ebb3",
+    "tests/test_v8_requirement_graph.py": "ec7418bc257c5f94bc159f16b3b138c7d276c266",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723"
   },
   "sha256": "e3396dafb7b943eeb00cf2d7701205a5fd2125fa05b6b15d740b01981b3573a0",
   "document_hashes": {
     "docs/design/AGENT_MEMORY_DESIGN_V8.0.0.md": "e3396dafb7b943eeb00cf2d7701205a5fd2125fa05b6b15d740b01981b3573a0",
     "docs/design/v8.0.0/plan.md": "8f903217f5f6e3d77dd36d5bc360334f6623a41f11140b94070191a910a64895",
-    "docs/design/v8.0.0/task.md": "bc9ffa17e3557d310565708ae34bb26aa48d78c42aad3e9ee754c6f4125acf4f",
+    "docs/design/v8.0.0/task.md": "7245fd4cc6e2f524f5c7b9ab92d99459408f799d00d3ce9668f75a721b943c10",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/Agent-Memory-Architecture-20261213.pdf": "6ba2c354d086d4ba129e2def48ed5133c08f7a85d70205c09aea4043ff03f806",
     "docs/design/v8.0.0/Memory_Delivery_Lab.py": "be17f9064cdcec1605cea1f82dc55b5f0f9564b22c7eaaa906f549f78e0b2419",
-    "docs/design/v8.0.0/followup-2026-12-12.md": "3f716988966fa3b7293358755a1d140444ad1156c388f1462ebdc73ff31aece6"
+    "docs/design/v8.0.0/followup-2026-12-12.md": "3f716988966fa3b7293358755a1d140444ad1156c388f1462ebdc73ff31aece6",
+    "docs/design/v8.0.0/phase-01.md": "73302952c3144d0c96126c04faf9d7bc2f33ee95bca795e057075572e4759494"
   },
   "revision": 2,
   "previous_manifest": "https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/manifest.json",
   "revision_baseline_commit": "0fb07806a00b2fa7ea122eff6e95d4dea24715c0",
   "active_phase": "01",
-  "phase_acceptance": false
+  "phase_acceptance": false,
+  "historical_implementation_validation": "validation.md"
 }
