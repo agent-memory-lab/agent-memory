@@ -131,12 +131,16 @@ class IdentitySnapshot:
         return ('conflict' if not ids else 'candidate' if len(ids) == 1 else 'ambiguous'), ids
 
 
-async def read_identity_snapshot(query, requests, *, actor, ontology_id, catalog, store, max_scan=512):
+async def read_identity_snapshot(
+    query, requests, *, actor, ontology_id, catalog, store, max_scan=512, backend=None,
+):
     """Use the existing exact-partition lookup. No historical interpretation.
 
     Activation and index ID are checked before and after the bounded reads.
     This is NOT a common multi-store transaction or an authorization snapshot.
-    The host must supply its correctly scoped, authorized catalog and store.
+    Supply the same native SQLiteResearchBackend here and to the reader
+    to bind visible source revisions before review. Without it a SQLite
+    snapshot is for candidate discovery only and cannot pass delivery.
     """
     _validate_query(query)
     bounded_text(actor, 'identity_actor', 128)
@@ -152,12 +156,24 @@ async def read_identity_snapshot(query, requests, *, actor, ontology_id, catalog
     bounded_text(index_id, 'ontology_index_id', 256)
     refs = sorted({ref for req in requests for ref in req.references})
     source_binding = None
+    if backend is not None and type(store) is not SQLiteOntologyStore:
+        raise ValueError("sqlite_identity_store_required")
     if type(store) is SQLiteOntologyStore:
         from .sqlite_identity_guard import read_candidates
 
-        results, source_binding = await asyncio.to_thread(
-            read_candidates, store, query.scope, ontology_id, activation.version, refs, max_scan,
-        )
+        args = (store, query.scope, ontology_id, activation.version, refs, max_scan)
+        if backend is None:
+            results, source_binding = await asyncio.to_thread(read_candidates, *args)
+        else:
+            from .evidence_research_adapters import SQLiteResearchBackend
+
+            if (type(backend) is not SQLiteResearchBackend
+                    or getattr(backend, "bound_scope", query.scope) != query.scope):
+                raise ValueError("identity_backend_scope_mismatch")
+            async with backend.serving_access(query.scope):
+                results, source_binding = await asyncio.to_thread(
+                    read_candidates, *args, repository=backend.repository,
+                )
     else:
         results = []
         for ref in refs:
@@ -246,12 +262,13 @@ def compile_reviewed_day_join(snapshot, review, *, operation='elapsed_days', lim
     return ReviewedDayJoin(snapshot, review, replace(plan, contract=bound))
 
 
-async def identity_snapshot_is_current(snapshot, *, catalog, store):
+async def identity_snapshot_is_current(snapshot, *, catalog, store, backend=None):
     if type(snapshot) is not IdentitySnapshot:
         raise ValueError('typed_identity_snapshot_required')
     current = await read_identity_snapshot(snapshot.query, snapshot.requests,
                                            actor=snapshot.actor, ontology_id=snapshot.ontology_id,
-                                           catalog=catalog, store=store, max_scan=snapshot.max_scan)
+                                           catalog=catalog, store=store, max_scan=snapshot.max_scan,
+                                           backend=backend)
     return current == snapshot
 
 
@@ -266,12 +283,12 @@ class ReviewedDayJoinReader:
     backend that verifies this review at the final source check. When wrapping
     resolve, pass this reader as identity_reader to EvidenceResearchLoop.
     """
-    def __init__(self, reviewed, witness_provider, *, catalog, store):
+    def __init__(self, reviewed, witness_provider, *, catalog, store, backend=None):
         if type(reviewed) is not ReviewedDayJoin or not callable(witness_provider):
             raise ValueError('reviewed_join_and_witness_provider_required')
         self.reviewed = reviewed
         self.witness_provider = witness_provider
-        self.catalog, self.store = catalog, store
+        self.catalog, self.store, self.backend = catalog, store, backend
 
     def _assessment(self, contract, records):
         plan = self.reviewed.plan
@@ -312,7 +329,9 @@ class ReviewedDayJoinReader:
             raise ValueError('model_free_temporal_allowance_required')
         if type(contract) is not QueryContract or contract.fingerprint != self.reviewed.plan.contract.fingerprint:
             raise ValueError('identity_query_binding_mismatch')
-        if not await identity_snapshot_is_current(self.reviewed.snapshot, catalog=self.catalog, store=self.store):
+        if not await identity_snapshot_is_current(
+            self.reviewed.snapshot, catalog=self.catalog, store=self.store, backend=self.backend,
+        ):
             raise ValueError('identity_snapshot_changed')
         assessed, _ = self._assessment(contract, records)
         return (assessed.resolution,) if assessed.resolution is not None else ()

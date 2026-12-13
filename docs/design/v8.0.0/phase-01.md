@@ -92,3 +92,20 @@ python3.13 -m pytest -q tests/test_v8_*.py tests/test_evidence_research.py
 [时间投影测试](../../../tests/test_v8_historical_projection.py) · [历史路由和合同测试](../../../tests/test_v8_history_routing.py) · [SQLite 身份终验](../../../tests/test_v8_identity_join_integration.py) · [终验实现](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)
 
 范围限制包括外部审批活性、相同来源撤回再原样重建、PostgreSQL 对等实现、摘要缓存隔离与恢复。未运行真实问答、独立留出或费用实验。V8-15 保留部分实现状态。
+
+## 01C · V8-16 身份范围版本与 V8-15 输入复核
+
+以 [ee4af7ef](https://github.com/agent-memory-lab/agent-memory/commit/ee4af7ef8efd22754220018c1c14bbc0f8e23691) 为对照，在受审核日期连接中重现以下问题。正文日期和已选实体编号保持不变。上节关于同值恢复的限制已在 SQLite 身份索引内解决。
+
+| 场景 | 基线表现 | 本批验证 |
+| --- | --- | --- |
+| 终验时第三方连接申请记忆库写入 | 分库时可以获得写锁 | 三个文件分别拒绝竞争写者。已有写者时旧答案不交付。共享文件正常。 |
+| 本体版本号一致但类别定义不同 | 仍能给出日期差 | 在 Reader 收到输入前停止。 |
+| 身份映射撤回后原样重建 | 依据摘要与旧值相同，旧审核仍可用 | 版本前移，旧结果失效。不同作用域写入保持正常交付。 |
+| 审核后、首次读取前或候选日志写入时改写身份来源正文及内容哈希 | 保持相同事件编号时仍能交付 | 分别在 Reader 输入前、交付前识别修订。未绑定来源版本的审核也不向 Reader 提供输入。 |
+
+[版本单测](../../../tests/test_v8_identity_epoch.py)覆盖旧库初始化、重复初始化、空范围、同值更新、跨分区迁移、版本隔离和事务回滚。[集成用例](../../../tests/test_v8_identity_join_integration.py)对 23 个场景分别预留 0 和 1 次 Reader 模型调用。这里检查预算路径，不调用外部模型。
+
+**Python 3.13 工作区验证**　11 个 unittest 模块共 112 个测试通过。四个 SQLite 集成文件按参数直接执行 53 个实例，含身份连接 46 个。另直接执行原有检索回归 20 个实例，均通过。以上是本批完整重跑，不能和上节相加。完整仓库复现命令同上。CI 结果按 [PR #49 的当前提交](https://github.com/agent-memory-lab/agent-memory/pull/49/checks) 单列。
+
+**操作边界**　旧 SQLite 本体索引需先执行常规初始化，再取得新的审核快照。复核只在短事务中核对输入与交付候选。外部发送、通用空集证明、撤权后恢复与 PostgreSQL 对等能力仍待验证。未测真实问答效果、写入开销或锁冲突率。

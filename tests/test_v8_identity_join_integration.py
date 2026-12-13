@@ -31,6 +31,8 @@ class Approval:
     'none', 'alias-withdrawal', 'source-erasure', 'late-withdrawal',
     'late-ambiguity', 'late-erasure', 'stale-index', 'same-id-new-basis', 'shared-file', 'unavailable-guard',
     'wrapped', 'unguarded-wrapper', 'writer-race', 'writer-busy', 'late-generation', 'other-review',
+    'memory-busy', 'schema-drift', 'restore-alias', 'other-scope', 'late-revision',
+    'pre-reader-revision', 'unbound-sources',
 ])
 @pytest.mark.parametrize('reader_model_calls', [0, 1])
 def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mutation, reader_model_calls):
@@ -42,7 +44,12 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
         await catalog.initialize()
         await catalog.register(scope,SCHEMA)
         await store.initialize()
-        await store.register_schema(SCHEMA)
+        indexed = SCHEMA
+        if mutation == 'schema-drift':
+            indexed = replace(SCHEMA, classes=(
+                replace(SCHEMA.classes[0], label='Product'), *SCHEMA.classes[1:],
+            ))
+        await store.register_schema(indexed)
         await catalog.activate(scope,SCHEMA.ontology_id,SCHEMA.version,
                                expected_generation=0,reason='test host prepared index',authorizer=Approval())
         async with AgentMemory.local(tmp_path/'memory.db',scope=scope) as memory:
@@ -57,8 +64,10 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                               include_current_state=False,token_budget=2048,limit=8)
             reqs=(EntityEventRequest(('Alex','alex-lab'),'rehearsal','cobalt rehearsal'),
                   EntityEventRequest(('person:a',),'launch','amber launch'))
+            backend = SQLiteResearchBackend.from_memory(memory)
+            review_backend = None if mutation == 'unbound-sources' else backend
             snap=await read_identity_snapshot(query,reqs,actor='host',ontology_id=SCHEMA.ontology_id,
-                                               catalog=catalog,store=store)
+                                               catalog=catalog,store=store,backend=review_backend)
             assert dict(snap.candidates)['Alex'].entity_ids==('person:a','person:b')
             assert snap.endpoint(0)==('candidate',('person:a',))
             reviewed=compile_reviewed_day_join(snap,HostIdentityReview(snap.fingerprint,
@@ -73,7 +82,7 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                             out.append(DateWitness.bind(plan,plan.operands[idx][0],r,
                                                         offset=r.text.index(day),day=day))
                 return tuple(out)
-            typed=ReviewedDayJoinReader(reviewed,witnesses,catalog=catalog,store=store)
+            typed=ReviewedDayJoinReader(reviewed,witnesses,catalog=catalog,store=store,backend=review_backend)
             reader_allowances=[]
             async def reader(c,records,allowance):
                 reader_allowances.append(allowance.max_model_calls)
@@ -97,6 +106,16 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
             busy = []
             blocked = []
 
+            def revise_source():
+                with closing(sqlite3.connect(tmp_path / 'memory.db')) as writer, writer:
+                    writer.execute(
+                        "UPDATE events SET content=?, content_hash=? WHERE id=?",
+                        ("New identity source", digest("New identity source"), other.event_id),
+                    )
+
+            if mutation == 'pre-reader-revision':
+                revise_source()
+
             async def decision_sink(record):
                 if record.action != 'research_delivery_candidate':
                     return
@@ -112,11 +131,19 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                 elif mutation == 'stale-index':
                     # A competing Alex is part of the review, not the two day witnesses.
                     await memory.forget(memory_ids=(other.event_id,), erase=True)
-                elif mutation == 'same-id-new-basis':
+                elif mutation == 'late-revision':
+                    # Model a changed upstream revision with the same event ID.
+                    revise_source()
+                elif mutation == 'other-scope':
+                    await store.upsert_projection(projection(
+                        replace(scope, session_id='independent'), identity='person:a',
+                        label='Alex', aliases=('alex-lab',), source='independent',
+                    ))
+                elif mutation in ('same-id-new-basis', 'restore-alias'):
                     await store.invalidate_sources(scope, (first.event_id,))
                     await store.upsert_projection(projection(
                         scope, identity='person:a', label='Alex', aliases=('alex-lab',),
-                        source=other.event_id,
+                        source=first.event_id if mutation == 'restore-alias' else other.event_id,
                     ))
                 elif mutation == 'late-generation':
                     updated = replace(SCHEMA, version='9.0.0')
@@ -129,15 +156,15 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                         scope, SCHEMA.ontology_id, SCHEMA.version, expected_generation=2,
                         reason='return to original', authorizer=Approval(),
                     )
-                elif mutation == 'writer-busy':
-                    busy.append(sqlite3.connect(tmp_path / 'ontology.db', timeout=0))
+                elif mutation in ('writer-busy', 'memory-busy'):
+                    path = 'ontology.db' if mutation == 'writer-busy' else 'memory.db'
+                    busy.append(sqlite3.connect(tmp_path / path, timeout=0))
                     busy[0].execute('BEGIN IMMEDIATE')
                 journal.append(record.action)
 
             async def wrapped(c, records, allowance):
                 return await typed.resolve(c, records, allowance)
 
-            backend = SQLiteResearchBackend.from_memory(memory)
             if mutation == 'unavailable-guard':
                 backend.finalize_reviewed = None
             options = {}
@@ -149,7 +176,7 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                 requirement_graph=graph, proof_context_sha256=digest('host') if graph else None,
                 **options,
             )
-            files = (tmp_path / 'registry.db', tmp_path / 'ontology.db')
+            files = (tmp_path / 'registry.db', tmp_path / 'ontology.db', tmp_path / 'memory.db')
             if mutation == 'writer-race':
                 original = backend._check_snapshot
 
@@ -171,7 +198,7 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
             finally:
                 for connection in busy:
                     connection.close()
-            if mutation in ('writer-race', 'writer-busy'):
+            if mutation in ('writer-race', 'writer-busy', 'memory-busy'):
                 if mutation == 'writer-race':
                     assert blocked == list(files)
                 for path in files:
@@ -182,13 +209,16 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
             if mutation in ('unavailable-guard', 'unguarded-wrapper'):
                 assert not reader_allowances and not journal
                 assert result.reason == 'identity_guard_unavailable'
+            elif mutation in ('schema-drift', 'pre-reader-revision', 'unbound-sources'):
+                assert not reader_allowances and not journal
+                assert result.reason == 'identity_changed_before_reader'
             elif mutation == 'other-review':
                 assert not reader_allowances and not journal
                 assert result.reason == 'identity_guard_mismatch'
-            elif mutation == 'writer-busy':
+            elif mutation in ('writer-busy', 'memory-busy'):
                 assert journal == ['research_delivery_candidate']
                 assert result.reason == 'callback_failed'
-            elif mutation in ('none', 'shared-file', 'wrapped', 'writer-race'):
+            elif mutation in ('none', 'shared-file', 'wrapped', 'writer-race', 'other-scope'):
                 assert journal == ['research_delivery_candidate']
                 assert result.status == 'answered'
                 assert '2 calendar days (2024-02-28 to 2024-03-01)' in result.answer
@@ -205,7 +235,7 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                 assert journal == ['research_delivery_candidate']
                 if mutation in (
                     'late-withdrawal', 'late-ambiguity', 'late-generation',
-                    'stale-index', 'same-id-new-basis',
+                    'stale-index', 'same-id-new-basis', 'restore-alias', 'late-revision',
                 ):
                     assert result.reason == 'identity_changed_before_delivery'
                 else:

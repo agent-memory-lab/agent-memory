@@ -398,7 +398,8 @@ class EvidenceResearchLoop:
             if contract.identity_review_sha256 is not None or self.identity_reader is not None:
                 reader = self.identity_reader
                 final_guard = getattr(self.backend, "finalize_reviewed", None)
-                if reader is None or not callable(final_guard):
+                if (reader is None or not callable(final_guard)
+                        or getattr(self.backend, "guard_reader_input", False) is not True):
                     raise _Stop("identity_guard_unavailable")
                 if reader.reviewed.plan.contract.fingerprint != contract.fingerprint:
                     raise _Stop("identity_guard_mismatch")
@@ -546,6 +547,7 @@ class EvidenceResearchLoop:
                 await session.record("evidence", "acquired", records)
                 await self._guard_model_input(
                     session, "reader", records, bundles, receipts,
+                    finalize=final_guard, guard_options=guard_options,
                     required=reader_model_calls == 0,
                 )
                 # Every wave presents cumulative inputs. A reader can use even
@@ -696,7 +698,10 @@ class EvidenceResearchLoop:
                         raise _Stop("dependency_frontier_exhausted")
                     continue
                 if self.planner is not None:
-                    await self._guard_model_input(session, "planner", records, bundles, receipts)
+                    await self._guard_model_input(
+                        session, "planner", records, bundles, receipts,
+                        finalize=final_guard, guard_options=guard_options,
+                    )
                     plan = await session.call(
                         "planner",
                         lambda a, assessment=assessment, records=records: self.planner(
@@ -743,7 +748,7 @@ class EvidenceResearchLoop:
             return await self.view.read(contract, allowance)
 
     async def _guard_model_input(
-        self, session, stage, records, bundles, receipts, *, required=False
+        self, session, stage, records, bundles, receipts, *, finalize, guard_options, required=False
     ):
         enabled = getattr(self.backend, "guard_reader_input", False)
         if required and enabled is not True:
@@ -752,8 +757,12 @@ class EvidenceResearchLoop:
             return
         checked = await session.call(
             stage + "_input_guard",
-            lambda a: self.backend.finalize(session.contract, tuple(bundles), tuple(receipts), a),
+            lambda a: finalize(
+                session.contract, tuple(bundles), tuple(receipts), a, **guard_options
+            ),
         )
+        if guard_options and checked is None:
+            raise _Stop("identity_changed_before_" + stage)
         if type(checked) is not FinalizedEvidence:
             raise _Stop("invalid_" + stage + "_input_guard")
         if (evidence_records(checked.bundles) != records

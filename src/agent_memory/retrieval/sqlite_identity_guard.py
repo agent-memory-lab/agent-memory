@@ -1,8 +1,8 @@
 """Validate a reviewed identity and its sources at one SQLite read boundary.
 
-Only the native registry and ontology store participate. Reserve their writers
-without waiting, compare the review, then keep both reservations until the
-memory snapshot has been checked. No database changes or external calls here.
+Reserve native registry, ontology and memory writers without waiting.
+Keep all reservations until identity and source checks have completed.
+No database changes or external calls here.
 This does not grant a durable right to perform a later external action.
 """
 
@@ -11,25 +11,41 @@ import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from ..ontology.model import OntologyEntityCandidates
+from ..domain import canonical_json
+from ..ontology.model import OntologyEntityCandidates, _schema_payload
 from ..ontology.registry import SQLiteOntologyRegistry
+from ..ontology.schema import deserialize_ontology_schema, ontology_schema_digest
 from ..ontology.store import SQLiteOntologyStore
 from .evidence_research_contracts import digest
 
 
-def read_candidates(store, scope, ontology, version, references, max_scan):
+def read_candidates(store, scope, ontology, version, references, max_scan, *, repository=None):
     """All spellings and source bindings come from the same bounded scan."""
     with closing(store._connect()) as index:
-        candidates, binding, _ = _candidates(index, scope, ontology, version, references, max_scan)
+        index.execute("BEGIN")
+        candidates, binding, sources = _candidates(
+            index, scope, ontology, version, references, max_scan,
+        )
+        if repository is not None:
+            with closing(repository._connect()) as memory:
+                binding = _bind_revisions(memory, repository, scope, sources, binding)
+                if binding is None:
+                    raise ValueError("identity_sources_unavailable")
         return candidates, binding
 
 
 def _candidates(index, scope, ontology, version, references, max_scan):
+    partition = scope.partition_key()
+    epoch_row = index.execute(
+        "SELECT epoch FROM ontology_identity_epochs WHERE partition_key = ? "
+        "AND ontology_id = ? AND ontology_version = ?", (partition, ontology, version),
+    ).fetchone()
+    epoch = 0 if epoch_row is None else epoch_row[0]
     rows = index.execute(
         "SELECT entity_id, class_id, label, aliases_json, source_event_ids_json "
         "FROM ontology_entities WHERE partition_key = ? AND ontology_id = ? "
         "AND ontology_version = ? AND archived_at IS NULL ORDER BY entity_id LIMIT ?",
-        (scope.partition_key(), ontology, version, max_scan + 1),
+        (partition, ontology, version, max_scan + 1),
     ).fetchall()
     complete = len(rows) <= max_scan
     matches = {ref: [] for ref in references}
@@ -55,7 +71,18 @@ def _candidates(index, scope, ontology, version, references, max_scan):
         (ref, OntologyEntityCandidates(scope, ontology, version, tuple(sorted(ids)), complete))
         for ref, ids in matches.items()
     )
-    return candidates, digest(bindings), sources
+    return candidates, digest(("sqlite-identity/2", epoch, bindings)), sources
+
+
+def _ordered_schema(payload):
+    # The index preserves declaration order. Catalog serialization sorts
+    # classes, parents and properties, and separately includes creation time.
+    data = json.loads(payload)
+    data["classes"].sort(key=lambda item: item["class_id"])
+    for item in data["classes"]:
+        item["parent_ids"].sort()
+    data["properties"].sort(key=lambda item: item["property_id"])
+    return canonical_json(data)
 
 
 def _matches(snapshot, registry, index, memory, repository):
@@ -68,6 +95,23 @@ def _matches(snapshot, registry, index, memory, repository):
     ).fetchone()
     if row is None or tuple(row) != (activation.version, activation.digest, activation.generation):
         return False
+    document = registry.execute(
+        "SELECT document FROM ontology_catalog "
+        "WHERE scope = ? AND ontology = ? AND version = ?",
+        (partition, snapshot.ontology_id, activation.version),
+    ).fetchone()
+    indexed = index.execute(
+        "SELECT schema_json FROM ontology_schemas WHERE ontology_id = ? AND version = ?",
+        (snapshot.ontology_id, activation.version),
+    ).fetchone()
+    if document is None or indexed is None:
+        return False
+    schema = deserialize_ontology_schema(document[0])
+    if (schema.ontology_id != snapshot.ontology_id or schema.version != activation.version
+            or ontology_schema_digest(schema) != activation.digest
+            or _ordered_schema(indexed[0]) != _schema_payload(schema)):
+        return False
+
     row = index.execute(
         "SELECT index_id FROM ontology_index_identity WHERE singleton = 1"
     ).fetchone()
@@ -79,18 +123,25 @@ def _matches(snapshot, registry, index, memory, repository):
         index, scope, snapshot.ontology_id, activation.version,
         (ref for ref, _ in snapshot.candidates), snapshot.max_scan,
     )
-    if (candidates != snapshot.candidates or binding != snapshot.candidate_sources_sha256
-            or not sources or not all(c.complete for _, c in candidates)):
+    if (candidates != snapshot.candidates or not sources
+            or not all(c.complete for _, c in candidates)):
         return False
+    current = _bind_revisions(memory, repository, scope, sources, binding)
+    return current is not None and current == snapshot.candidate_sources_sha256
 
+
+def _bind_revisions(memory, repository, scope, sources, binding):
     # A stale projection may outlive the event that supported an alias.
     where, params = repository._visible_scope_clause(scope)
-    live = memory.execute(
-        f"SELECT COUNT(*) FROM events WHERE {where} AND archived_at IS NULL "
-        "AND id IN (SELECT value FROM json_each(?))",
+    versions = memory.execute(
+        "SELECT id, content_hash, occurred_at FROM events "
+        f"WHERE {where} AND archived_at IS NULL "
+        "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
         (*params, json.dumps(sorted(sources))),
-    ).fetchone()[0]
-    return live == len(sources)
+    ).fetchall()
+    if len(versions) != len(sources):
+        return None
+    return digest(("sqlite-reviewed-sources/1", binding, tuple(tuple(row) for row in versions)))
 
 
 @contextmanager
@@ -114,7 +165,7 @@ def reviewed_snapshot(repository, contract, reviewed, catalog, store):
         registry_path = catalog._path.resolve(strict=True)
         index_path = store._database_path.resolve(strict=True)
         handles = {}
-        for path in sorted({registry_path, index_path}):
+        for path in sorted({registry_path, index_path, memory_path}):
             # One handle when these tables share a file. Never create an
             # absent authority database or wait for a competing writer.
             if path == memory_path:
@@ -126,10 +177,8 @@ def reviewed_snapshot(repository, contract, reviewed, catalog, store):
             connection.execute("BEGIN IMMEDIATE")
             handles[path] = connection
 
-        if not memory.in_transaction:
-            memory.execute("BEGIN")
         if not _matches(
-            reviewed.snapshot, handles[registry_path], handles[index_path], memory, repository
+            reviewed.snapshot, handles[registry_path], handles[index_path], memory, repository,
         ):
             yield None
             return
