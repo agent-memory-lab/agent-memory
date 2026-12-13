@@ -121,6 +121,7 @@ class SQLiteResearchBackend:
         self.semantic_model_calls = getattr(semantic_route, "model_calls_per_search", 0)
         if self.semantic_model_calls not in (0, 1):
             raise ValueError("semantic_route_must_be_single_call")
+        self._census_keys = None
         self._secret = secrets.token_bytes(32)
         self._authority_id = secrets.token_hex(16)
 
@@ -134,6 +135,28 @@ class SQLiteResearchBackend:
         result = cls(provider, repository, **options)
         result.bound_scope = memory.scope
         return result
+
+    async def enable_census_epochs(self, scope):
+        """Opt into range invalidation on a scope-bound backend before serving.
+
+        This installs persistent SQLite triggers and registers at most sixteen
+        visible partitions per policy. Repeat for each new backend instance.
+        """
+        from ..domain import MemoryScope
+        from .sqlite_census_epochs import register_ranges
+
+        if type(scope) is not MemoryScope or getattr(self, "bound_scope", None) != scope:
+            raise ValueError("census_epochs_require_bound_scope")
+        if not self.policies:
+            raise ValueError("census_epochs_require_policies")
+        # Once tracking is requested, a failed or interrupted setup must not
+        # silently fall back to issuing versionless receipts.
+        self._census_keys = ()
+        kinds = tuple(sorted({p.event_type for p in self.policies.values()}))
+        async with self.kernel.serving_access(scope):
+            self._census_keys = await asyncio.to_thread(
+                register_ranges, self.repository, scope, kinds,
+            )
 
     def serving_access(self, scope):
         return self.kernel.serving_access(scope)
@@ -207,13 +230,24 @@ class SQLiteResearchBackend:
             return None, "census_context_budget_exceeded"
         return tuple(dict(r) for r in rows), None
 
-    def _receipt(self, contract, requirement, rows, bundle):
+    def _receipt(self, connection, contract, requirement, rows, bundle):
         versions = tuple((r["id"], digest(r)) for r in rows)
+        snapshot = (requirement.coverage_domain, versions)
+        if self._census_keys is not None:
+            from .sqlite_census_epochs import versions as range_versions
+
+            if not self._census_keys or contract.query.scope != self.bound_scope:
+                return None
+            policy = self.policies[requirement.coverage_domain]
+            counters = range_versions(connection, self._census_keys, policy.event_type)
+            if counters is None:
+                return None
+            snapshot = ("sqlite-census/1", asdict(policy), counters, versions)
         receipt = CoverageReceipt(
             requirement.id,
             contract.fingerprint,
             requirement.coverage_domain,
-            digest((requirement.coverage_domain, versions)),
+            digest(snapshot),
             versions,
             tuple(r.key for r in evidence_records((bundle,))),
             self._authority_id,
@@ -233,7 +267,10 @@ class SQLiteResearchBackend:
             bundle = guard_delivery_snapshot(self.repository, connection, contract.query, bundle)
             if len(bundle.relevant_memories) != len(rows):
                 return RetrievalBatch(bundle, partial_reason="census_rows_not_deliverable")
-            return RetrievalBatch(bundle, (self._receipt(contract, requirement, rows, bundle),))
+            receipt = self._receipt(connection, contract, requirement, rows, bundle)
+            if receipt is None:
+                return RetrievalBatch(_bundle(), partial_reason="census_versions_unavailable")
+            return RetrievalBatch(bundle, (receipt,))
 
     async def finalize(self, contract, bundles, receipts, allowance):
         async with self.kernel.serving_access(contract.query.scope):
@@ -296,7 +333,9 @@ class SQLiteResearchBackend:
             if reason is not None:
                 continue
             bundle = _bundle(tuple(_item(r) for r in rows))
-            expected = self._receipt(contract, req, rows, bundle)
+            expected = self._receipt(connection, contract, req, rows, bundle)
+            if expected is None:
+                continue
             if (
                 hmac.compare_digest(expected.signature, receipt.signature)
                 and expected == receipt
