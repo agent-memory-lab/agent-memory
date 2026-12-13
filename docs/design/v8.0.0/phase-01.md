@@ -142,3 +142,25 @@ python3.13 -m pytest -q tests/test_v8_*.py tests/test_evidence_research.py
 | 微秒边界、超出扫描预算、混入无登记来源、擦除现行版本 | 起点计入，终点排除。无法确认覆盖时拒绝完整结果。擦除后旧版不复活。 |
 
 两个新增 unittest 模块共 22 个用例。[修订测试](../../../tests/test_v8_census_revision_inputs.py)覆盖写入与竞争，[窗口测试](../../../tests/test_v8_census_windows.py)覆盖真实读取和交付。完整命令同上。范围不含历史截止重建、跨库修订、默认检索对旧原文的筛除或外部授权。
+
+## 01C · V8-17 原生 SQLite 交付登记
+
+从 [V8-16 修订与窗口](https://github.com/agent-memory-lab/agent-memory/commit/5d3c97560f23d88e6ac34710870721ab05b5a292) 继续。第 13 章的独立实验保留作教学对照。本批 [17 项测试](../../../tests/test_v8_census_delivery.py) 使用实际 `AgentMemory.local` 事件、SQLite 工作单元和清单校验器。登记只涵盖明确启用的单一清单计数或空结果。授权由可信宿主管理。
+
+| 场景 | 观察结果 |
+| --- | --- |
+| 两个后端同时准备并登记 100 个请求 | 每次得到同一张票。200 次提交共 100 次首次登记和 100 次已登记。库中恰有 100 个不同请求，完整性及外键检查通过。 |
+| 子进程更新登记行后、提交事务前退出 | 原事务回滚。同一张票重试首次登记成功，再试只返回已登记。 |
+| 子进程提交事务后、返回确认前退出 | 按同票重试只返回已登记。单独关闭连接并重新打开也可重试。 |
+| 替换查询、请求号、主体、用途、库标识或结果摘要 | 拒绝替换，原票仍可按其权限使用。相同请求不能另行准备其他查询。 |
+| 撤权再恢复、改变清单策略、跨窗更正、相同计数往返 | 旧票不能登记。重新核权后用新请求重新准备。 |
+| 期限边界与数据最小化 | 重试不续期，到期即拒绝。测试检查授权和登记表不含样例身份、原文及答案明文。 |
+
+**工作区重跑**　Python 3.13 的 15 个 unittest 模块共 164 项通过，其中本轮新增 39 项。四个 SQLite 参数化集成文件按参数直接调用 53 个实例，既有检索回归另直接执行 20 个实例，均保留原断言。以上是本批完整计数。GitHub 完整 CI 按[提交对应的检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks)核对。
+
+```bash
+python3.13 -m pytest -q tests/test_v8_census_revision_inputs.py tests/test_v8_census_windows.py tests/test_v8_census_delivery.py
+python3.13 -m pytest -q tests/test_v8_*.py tests/test_evidence_research.py
+```
+
+**未验证**　当前工作流没有进行外部发送或付费模型问答。原生进程中断试验不覆盖整库回滚、分布式授权、日志回收、跨服务消息去重及 PostgreSQL 新能力。登记行保留摘要和时间，仍需确定容量、保留和清理机制。CI 通过不能代替上述验收。

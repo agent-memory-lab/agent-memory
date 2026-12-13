@@ -347,18 +347,22 @@ class SQLiteResearchBackend:
     def _read_census(self, contract, requirement):
         with self.repository._connection() as connection:
             connection.execute("BEGIN")
-            rows, reason = self._census(connection, contract, requirement)
-            if rows is None:
-                return RetrievalBatch(_bundle(), partial_reason=reason)
-            bundle = _bundle(tuple(_item(r) for r in rows), request_id=contract.query.request_id)
-            # Census raw rows pass the same source/admission/delete guard as recall.
-            bundle = guard_delivery_snapshot(self.repository, connection, contract.query, bundle)
-            if len(bundle.relevant_memories) != len(rows):
-                return RetrievalBatch(bundle, partial_reason="census_rows_not_deliverable")
-            receipt = self._receipt(connection, contract, requirement, rows, bundle)
-            if receipt is None:
-                return RetrievalBatch(_bundle(), partial_reason="census_versions_unavailable")
-            return RetrievalBatch(bundle, (receipt,))
+            return self._census_snapshot(connection, contract, requirement)
+
+    def _census_snapshot(self, connection, contract, requirement):
+        """Use the caller's transaction for native research and durable registration."""
+        rows, reason = self._census(connection, contract, requirement)
+        if rows is None:
+            return RetrievalBatch(_bundle(), partial_reason=reason)
+        bundle = _bundle(tuple(_item(r) for r in rows), request_id=contract.query.request_id)
+        # Census raw rows pass the same source/admission/delete guard as recall.
+        bundle = guard_delivery_snapshot(self.repository, connection, contract.query, bundle)
+        if len(bundle.relevant_memories) != len(rows):
+            return RetrievalBatch(bundle, partial_reason="census_rows_not_deliverable")
+        receipt = self._receipt(connection, contract, requirement, rows, bundle)
+        if receipt is None:
+            return RetrievalBatch(_bundle(), partial_reason="census_versions_unavailable")
+        return RetrievalBatch(bundle, (receipt,))
 
     async def finalize(self, contract, bundles, receipts, allowance):
         async with self.kernel.serving_access(contract.query.scope):

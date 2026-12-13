@@ -2,7 +2,7 @@
 
 2026-12-13　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
 
-**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。仍需扩展到外部审批、摘要缓存和其他后端。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
+**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。V8-17 已接入受限清单的原生持久登记。仍需扩展到外部审批、摘要缓存、恢复与其他后端。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
 
 ## 01　可信状态
 
@@ -16,7 +16,7 @@
 | V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
 | V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 |
 | V8-16 | 01C | SQLite 部分实现 | [身份索引](../../../tests/test_v8_identity_epoch.py)、[范围版本](../../../tests/test_v8_census_epochs.py)、[来源修订](../../../tests/test_v8_census_revision_inputs.py)和[时间窗](../../../tests/test_v8_census_windows.py)覆盖同值恢复、幂等重放、并发冲突、跨窗更正和输入隔离。待验收恢复版本、授权同步、大规模代价及 PostgreSQL。 |
-| V8-17 | 01C | 独立实验 | [登记实验](Memory_Delivery_Lab.py)仅验证独立 SQLite 模型。待集成原生请求、身份、用途及结果绑定，覆盖并发重放、进程退出和发送去重。 |
+| V8-17 | 01C | SQLite 部分实现 | [原生登记](../../../src/agent_memory/retrieval/sqlite_census_delivery.py)覆盖受限计数和空清单，绑定请求、主体、用途、范围、期限及摘要。[测试](../../../tests/test_v8_census_delivery.py)覆盖并发、撤权、重启、进程退出。待接入恢复代次、外部授权、发送去重、其他回答类型与 PostgreSQL。 |
 | V8-08 | 01C | 待真实 PG | PostgreSQL 派生索引按模型、内容和访问域隔离。过期发布、并发撤权和迟到写入不能穿过事务检查。 |
 | V8-18 | 01D | 待实施 | 私有记录、团队交接与用途隔离。跨角色仅传播授权结论、适用范围、分歧和证据引用。 |
 | V8-19 | 01D | 待实施 | 撤权先阻断、擦除清理派生物、旧备份恢复先重放。逐种存储测试故障恢复，禁止交付零误放行且正例通过。 |
