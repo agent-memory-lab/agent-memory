@@ -43,6 +43,7 @@ from .evidence_research_contracts import (
 )
 from .packing import token_estimate
 from .requirement_graph import EvidenceRequirementGraph
+from .temporal_join import DayJoinResolver
 
 
 def evidence_records(bundles):
@@ -209,7 +210,8 @@ class _Session:
 
 
 def _reserve_waves(
-    contract, backend, *, planner=False, temporal_resolver=False, reader_model_calls=1
+    contract, backend, *, planner=False, temporal_resolver=False, reader_model_calls=1,
+    verify_day_join=False,
 ):
     """Only open, current, native-only evidence acquisition is eligible.
 
@@ -228,7 +230,7 @@ def _reserve_waves(
         and query.valid_at is None and query.known_at is None
         and not query.include_current_state
         and limits.max_rounds > 1
-        and limits.max_calls >= 7 + 2 * int(planner) + temporal_calls
+        and limits.max_calls >= 7 + 2 * int(planner) + temporal_calls + int(verify_day_join)
         and limits.max_model_calls >= 2 * reader_model_calls + int(planner)
         and query.token_budget >= 128 and query.limit >= 2
         and limits.max_evidence_items >= 2
@@ -295,6 +297,8 @@ class EvidenceResearchLoop:
     deterministic reader that enforces the zero-model CallAllowance. This is
     not a sandbox or a token/currency waiver. Planner and retrieval model
     reservations, input/final guards and transport limits remain binding.
+    For compiled calendar joins, a separate day_join_verifier can bind the
+    operands and check the proposed result against the host's own witnesses.
     """
 
     def __init__(
@@ -310,7 +314,13 @@ class EvidenceResearchLoop:
         reader_model_calls=1,
         requirement_graph=None,
         proof_context_sha256=None,
+        day_join_verifier=None,
     ):
+        if day_join_verifier is not None and (
+            type(day_join_verifier) is not DayJoinResolver or temporal_resolver is None
+        ):
+            raise ValueError("day_join_verifier_requires_resolver_and_host_plan")
+        self.day_join_verifier = day_join_verifier
         if requirement_graph is not None and (
             type(requirement_graph) is not EvidenceRequirementGraph or planner is not None
         ):
@@ -342,6 +352,9 @@ class EvidenceResearchLoop:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
+        verifier = self.day_join_verifier
+        if verifier is not None and verifier.plan.contract.fingerprint != contract.fingerprint:
+            raise ValueError("day_join_verifier_contract_mismatch")
         graph = self.requirement_graph
         proof_context = self.proof_context_sha256
         processed_refs = {}
@@ -387,7 +400,7 @@ class EvidenceResearchLoop:
             budgeted = self.reserve_research_budget and _reserve_waves(
                 contract, self.backend, planner=self.planner is not None,
                 temporal_resolver=self.temporal_resolver is not None,
-                reader_model_calls=reader_model_calls,
+                reader_model_calls=reader_model_calls, verify_day_join=verifier is not None,
             )
             if self.reserve_research_budget:
                 session.events.append(ResearchEvent(
@@ -547,6 +560,15 @@ class EvidenceResearchLoop:
                 if graph is not None:
                     missing = graph.propagate_missing(contract, missing, support, temporal)
                 if not missing:
+                    if verifier is not None:
+                        verified = await session.call(
+                            "day_join_verification",
+                            lambda a: verifier.verify(
+                                deepcopy(contract), deepcopy(records), support, temporal, a
+                            ),
+                        )
+                        if verified is not True:
+                            raise _Stop("day_join_verification_failed")
                     await session.record(
                         "delivery_candidate", "ready_for_final_validation", records
                     )

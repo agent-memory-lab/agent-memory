@@ -258,3 +258,40 @@ class DayJoinResolver:
             return ()
         result = assess_day_join(self.plan, contract, records, self.witness_provider(self.plan, records))
         return (result.resolution,) if result.resolution is not None else ()
+
+    async def verify(self, contract, records, support, temporal, allowance):
+        """Recompute a proposed relation from independently selected host witnesses.
+
+        The combined set of evidence keys cannot distinguish exchanged operands.
+        Check each binding before accepting even a numerically correct result.
+        """
+        if type(allowance) is not CallAllowance or allowance.max_model_calls != 0:
+            raise ValueError("model_free_temporal_allowance_required")
+        if (
+            type(contract) is not QueryContract
+            or contract.fingerprint != self.plan.contract.fingerprint
+            or type(records) is not tuple
+            or len(records) > contract.limits.max_evidence_items
+            or any(type(r) is not EvidenceRecord for r in records)
+        ):
+            return False
+        witnesses = self.witness_provider(self.plan, records)
+        checked = assess_day_join(self.plan, contract, records, witnesses)
+        if checked.status != "resolved":
+            return False
+        for rid, _ in self.plan.operands:
+            expected = {w.evidence_key for w in witnesses if w.requirement_id == rid}
+            if set(support.get(rid, ())) != expected:
+                return False
+        relation = self.plan.relation_id
+        proposed = temporal.get(relation)
+        expected = checked.resolution
+        return (
+            type(proposed) is TemporalResolution
+            and proposed.requirement_id == relation
+            and proposed.precision == expected.precision
+            and proposed.approximate == expected.approximate
+            and proposed.value == expected.value
+            and set(proposed.evidence_keys) == set(expected.evidence_keys)
+            and set(support.get(relation, ())) == set(expected.evidence_keys)
+        )

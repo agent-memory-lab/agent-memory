@@ -21,13 +21,39 @@
 - `reader_model_calls=0` 由可信宿主显式声明，后端必须提供读取前检查。仍保留调用、输入、超时、检索和终验预算。默认 Reader 预留一次模型调用。见[预算测试](../../../tests/test_v8_deterministic_reader.py)。
 - [EvidenceRequirementGraph](../../../src/agent_memory/retrieval/requirement_graph.py)绑定问题合同，只处理有界时态依赖。禁止环、未知依赖和同时配置外部 planner。缺少叶子证据时不能通过搜索派生节点凑齐前提。
 - [EvidenceProofGraph](../../../src/agent_memory/retrieval/evidence_proof.py)需要零模型 Reader、显式需求图和宿主上下文摘要。保留支持证据、实际输入、输入顺序和本次终验关联。只检查结构。不得将其当作跨请求可复用的授权、新鲜度证书或语义证明。
-- 仍需封闭审核身份在计算后撤回、互换父节点引用、错误算子输出、跨库一致性与范围新增等场景。在这些约束完成前，禁止用本次证明直接授权外部动作。
+- 01A 遗留审核身份在计算后撤回、互换父节点引用、错误算子输出、跨库一致性与范围新增等场景。下文 01B 先覆盖显式校验的日期算子。在这些约束完成前，禁止用本次证明直接授权外部动作。
 
-### 已运行的检查
+### 01A 已运行的检查
 
 在 Python 3.13 的源码工作区执行 87 个 unittest 测试，全部通过。另在临时 SQLite 库上按参数直接调用现有测试函数，保留原始断言。13 个实例全部通过，分别为预算 2、日期 2、身份 6、证明 3。本地调用没有经过 pytest 收集。完整仓库测试以本次提交的 GitHub Actions 为准。
 
 独立 [SQLite 实验](Memory_Delivery_Lab.py)通过 16 项检查与 100 轮双连接竞争，每轮只登记一次。该实验未接入原生交付事务。没有执行收费模型、留出集调参、真实 QA 或成本评测。
+
+## 01B　Orion 回放与独立日期校验
+
+以 [01A 实现](https://github.com/agent-memory-lab/agent-memory/commit/3b34cf42a6f2d22866bec3c2662df45dc39f4153) 为基线。两个实验独立运行，分别验证状态读取和算子校验。尚未打通从历史事实自动产生日期见证、审核身份、提交外部动作的整条路径。
+
+### 已登记的单值事实
+
+[Orion 回放](../../../tests/test_v8_orion.py)使用实际的 `AgentMemory.local`、`remember`、`recall_fact` 与 `forget`。只控制写入时钟。按项目约定将切换日期写入有效时间，将更正通过 `corrects_id` 关联原始登记。测试核对结论、声明 ID 和来源事件 ID。
+
+| 业务日 | 10 月 1 日所知 | 12 月 1 日所知 |
+| --- | --- | --- |
+| 8 月 20 日 | A，7 月登记 | B，11 月更正 |
+| 9 月 3 日 | B，9 月登记 | B，11 月更正 |
+| 8 月 20 日，擦除更正来源之后 | A，7 月登记 | 未知，无正文与引用 |
+
+另外检查 8 月 15 日和 11 月 1 日的区间边界、同一修订重放、另一会话的访问隔离。原始事件检索仍拒绝不支持的历史查询。通用历史对象可能包含事后关闭的系统区间，不能直接作为模型输入。这里验证的是受限的结构化 `FactAnswer`。
+
+### 两个日期操作数
+
+对已编译的日期计划，宿主可以在 [EvidenceResearchLoop](../../../src/agent_memory/retrieval/evidence_research.py) 配置 `day_join_verifier=DayJoinResolver(plan, host_witnesses)`，保留原 `temporal_resolver` 作为待核对的提案来源。`host_witnesses` 必须独立于提案，使用已授权的原文标注日期与事件，不能调用模型、获取新来源或修改状态。
+
+[复算器](../../../src/agent_memory/retrieval/temporal_join.py)核对问题指纹、操作数、日期位置与来源版本，逐一比较父节点引用后，再核对数值和全部依据。校验占用一次运行时调用，预留模型调用为零，保留最终来源检查。任一失败不发出答案或证明。未配置复算器的通用图路径仍只提供结构校验。
+
+[原生测试](../../../tests/test_v8_verified_days.py)分别输入 9 月 1 日、8 月 15 日两组切换依据，对 9 月 3 日得到 2 天和 19 天。交换前提、伪造 999 天、缺失一端的独立依据均拒绝。另测问题指纹错配和调用预算不足。
+
+**本轮结果**　Python 3.13 运行下列 8 个模块共 97 个 unittest 测试全部通过，其中 Orion 6 例、日期校验 4 例。重新直接执行 13 个原生 SQLite 参数实例，全部通过。未新增 PostgreSQL 原子发布或跨库身份撤回的验证。
 
 ### 复现命令
 
@@ -36,7 +62,7 @@
 ```bash
 git rev-parse HEAD
 PYTHONPATH=src:tests python3.13 -W error::ResourceWarning -m unittest -q \
-  test_v8_delivery_inputs test_v8_temporal_join test_v8_identity_join \
+  test_v8_orion test_v8_verified_days test_v8_delivery_inputs test_v8_temporal_join test_v8_identity_join \
   test_v8_deterministic_reader test_v8_evidence_proof test_v8_requirement_graph
 python3.13 -m pytest -q tests/test_v8_*_integration.py
 python3.13 docs/design/v8.0.0/Memory_Delivery_Lab.py --race
