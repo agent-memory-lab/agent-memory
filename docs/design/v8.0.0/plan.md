@@ -1,6 +1,6 @@
 # V8.0.0 实施计划 · 修订 2
 
-2026-12-13　|　[架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
+2026-12-13　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
 
 当前在 `design/v8-evidence-runtime` 的 [Draft PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 实施阶段 01。修订前代码为 `0fb07806`。优先保证历史、身份和交付正确，随后再用独立实验决定是否增加检索轮次、长期视图或学习策略。每个阶段独立提交、独立评估。阶段通过不自动变更默认策略。
 
@@ -21,6 +21,10 @@
 | 01B | V8-05、14、15 | 在实际数据路径复现 Orion。将审核身份、前提与日期操作数绑定，复算结果。模型、派生视图和别名候选均执行历史截止检查。无法确认身份版本时停止交付。 |
 | 01C | V8-08、16、17 | 写入和范围版本同步提交，空结果也记录覆盖范围。提交时复核版本和授权，登记唯一交付决定。SQLite 与 PostgreSQL 分别测试，外部发送独立幂等。 |
 | 01D | V8-18、19 | 角色交接、撤权、擦除、备份恢复与进程中断。逐点注入故障，验证重放先于开放读取。 |
+
+### 01B 本轮范围
+
+已完成 SQLite 受审日期连接的联合复核、原生历史声明的时间投影和视图能力检查。场景与测试见[验证记录](phase-01.md)。先补摘要、缓存、外部审批与其他后端覆盖，再按 01C 处理范围世代和唯一交付登记。研究路径的阶段验收仍然开放。
 
 ### 接口边界
 

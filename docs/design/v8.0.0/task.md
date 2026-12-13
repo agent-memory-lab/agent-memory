@@ -1,8 +1,8 @@
 # V8.0.0 任务台账 · 修订 2
 
-2026-12-13　|　[实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
+2026-12-13　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
 
-**当前阶段 01 · 可信状态**。[01A 与 01B 首批回归](phase-01.md)已在原生 SQLite 上验证。01B 继续处理身份撤回与各类历史输入的截止时间。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
+**当前阶段 01 · 可信状态**。[01B 本轮回归](phase-01.md)已覆盖 SQLite 身份依据终验与历史输入投影。仍需扩展到外部审批、摘要缓存和其他后端。下一项范围变更由 V8-16 跟踪。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
 
 ## 01　可信状态
 
@@ -14,8 +14,8 @@
 | V8-13 | 01A | 显式启用 | 已接入零模型 Reader、宿主声明的依赖图、请求级证明。覆盖限额、循环依赖、缺少前提和证据撤回。证明禁止作为跨请求授权。 |
 | V8-05 | 01B | 部分实现 | [时间连接](../../../src/agent_memory/retrieval/temporal_join.py)和[身份连接](../../../src/agent_memory/retrieval/identity_join.py)仅覆盖受限场景。[Orion 注册事实回放](../../../tests/test_v8_orion.py)覆盖更正、幂等重放、跨会话隔离和擦除。仍需通用四时态编译及全输入隔离。 |
 | V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
-| V8-15 | 01B | 待实施 | 审核身份在计算后、终验前失效须阻止交付。限定别名、摘要、检索器和 Reader 所见历史，跨库版本不一致时停止。 |
-| V8-16 | 01C | 待实施 | 来源修订去重与范围版本原子更新。测空范围新增、区间移动、删除后重建及 A→B→A。 |
+| V8-15 | 01B | 部分实现 | [SQLite 身份终验](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 |
+| V8-16 | 01C | 待实施 | 来源修订去重与范围版本原子更新。先测空范围新增、区间移动及身份依据撤回后同值恢复，再测备份重放与无关范围隔离。 |
 | V8-17 | 01C | 独立实验 | [登记实验](Memory_Delivery_Lab.py)仅验证独立 SQLite 模型。待集成原生请求、身份、用途及结果绑定，覆盖并发重放、进程退出和发送去重。 |
 | V8-08 | 01C | 待真实 PG | PostgreSQL 派生索引按模型、内容和访问域隔离。过期发布、并发撤权和迟到写入不能穿过事务检查。 |
 | V8-18 | 01D | 待实施 | 私有记录、团队交接与用途隔离。跨角色仅传播授权结论、适用范围、分歧和证据引用。 |

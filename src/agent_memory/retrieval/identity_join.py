@@ -4,11 +4,13 @@ Candidate intersection is a search hint, never an identity or authorization
 proof. The host must independently review co-reference and event semantics.
 No graph writes, automatic merges, persisted identity cache, or model calls.
 """
+import asyncio
 from dataclasses import asdict, dataclass, replace
 
 from ..domain import MemoryQuery, MemoryScope
 from ..ontology.model import OntologyEntityCandidates
 from ..ontology.registry import OntologyActivation
+from ..ontology.store import SQLiteOntologyStore
 from .evidence_research_contracts import (
     CallAllowance, EvidenceGap, EvidenceRecord, EvidenceUse, QueryContract,
     ReaderAssessment, bounded_text, digest,
@@ -75,9 +77,12 @@ class IdentitySnapshot:
     # One result per unique spelling; result ordering is canonical.
     candidates: tuple[tuple[str, OntologyEntityCandidates], ...]
     max_scan: int = 512
+    candidate_sources_sha256: str | None = None
 
     def __post_init__(self):
         _validate_query(self.query)
+        if self.candidate_sources_sha256 is not None:
+            _hash(self.candidate_sources_sha256, "candidate_sources")
         bounded_text(self.actor, 'identity_actor', 128)
         bounded_text(self.ontology_id, 'ontology_id', 256)
         bounded_text(self.index_id, 'ontology_index_id', 256)
@@ -145,24 +150,33 @@ async def read_identity_snapshot(query, requests, *, actor, ontology_id, catalog
     _validate_activation(activation, ontology_id)
     index_id = await store.index_identity()
     bounded_text(index_id, 'ontology_index_id', 256)
-    results = []
-    for ref in sorted({ref for req in requests for ref in req.references}):
-        candidates = await store.find_entity_candidates(
-            query.scope, ref, ontology_id=ontology_id,
-            ontology_version=activation.version, max_scan=max_scan,
+    refs = sorted({ref for req in requests for ref in req.references})
+    source_binding = None
+    if type(store) is SQLiteOntologyStore:
+        from .sqlite_identity_guard import read_candidates
+
+        results, source_binding = await asyncio.to_thread(
+            read_candidates, store, query.scope, ontology_id, activation.version, refs, max_scan,
         )
-        # SQL collations may differ across backends. Canonicalize ordering, not
-        # membership: duplicate/malformed IDs still fail snapshot validation.
-        if (type(candidates) is not OntologyEntityCandidates
-                or type(candidates.entity_ids) is not tuple
-                or len(candidates.entity_ids) > max_scan
-                or any(type(entity_id) is not str for entity_id in candidates.entity_ids)):
-            raise ValueError('invalid_scoped_entity_candidates')
-        results.append((ref, replace(candidates, entity_ids=tuple(sorted(candidates.entity_ids)))))
+    else:
+        results = []
+        for ref in refs:
+            candidates = await store.find_entity_candidates(
+                query.scope, ref, ontology_id=ontology_id,
+                ontology_version=activation.version, max_scan=max_scan,
+            )
+            # SQL collations may differ across backends. Canonicalize ordering, not
+            # membership: duplicate/malformed IDs still fail snapshot validation.
+            if (type(candidates) is not OntologyEntityCandidates
+                    or type(candidates.entity_ids) is not tuple
+                    or len(candidates.entity_ids) > max_scan
+                    or any(type(entity_id) is not str for entity_id in candidates.entity_ids)):
+                raise ValueError('invalid_scoped_entity_candidates')
+            results.append((ref, replace(candidates, entity_ids=tuple(sorted(candidates.entity_ids)))))
     if await store.index_identity() != index_id or await catalog.active(query.scope, ontology_id) != activation:
         raise ValueError('ontology_changed_during_lookup')
     return IdentitySnapshot(query, actor, ontology_id, activation, index_id,
-                            requests, tuple(results), max_scan)
+                            requests, tuple(results), max_scan, source_binding)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +197,11 @@ class HostIdentityReview:
         for entity_id in self.selected_entity_ids:
             bounded_text(entity_id, 'reviewed_entity_id', 128)
         bounded_text(self.review_id, 'identity_review_id', 128)
+
+
+def _review_binding(review):
+    # Includes the reviewed candidate set, actor, query and host review ID.
+    return digest((POLICY, asdict(review)))
 
 
 def _reviewed_operands(snapshot, review):
@@ -207,6 +226,7 @@ class ReviewedDayJoin:
     def __post_init__(self):
         operands = _reviewed_operands(self.snapshot, self.review)
         if (type(self.plan) is not TemporalJoinPlan
+                or self.plan.contract.identity_review_sha256 != _review_binding(self.review)
                 or self.plan.contract.query != self.snapshot.query
                 or self.plan.contract.actor != self.snapshot.actor
                 or (self.plan.first, self.plan.second) != operands):
@@ -222,7 +242,8 @@ def compile_reviewed_day_join(snapshot, review, *, operation='elapsed_days', lim
     first, second = _reviewed_operands(snapshot, review)
     plan = compile_day_join(snapshot.query, first, second, operation=operation,
                             actor=snapshot.actor, limits=limits)
-    return ReviewedDayJoin(snapshot, review, plan)
+    bound = replace(plan.contract, identity_review_sha256=_review_binding(review))
+    return ReviewedDayJoin(snapshot, review, replace(plan, contract=bound))
 
 
 async def identity_snapshot_is_current(snapshot, *, catalog, store):
@@ -241,9 +262,9 @@ class ReviewedDayJoinReader:
     free, bounded, and return all reviewed bindings for delivered records only.
     It must independently establish that each cited date describes the selected
     event. This adapter neither infers those semantics nor uses model text.
-    Catalog/store are trusted read ports; use a host-owned serving boundary if
-    ontology and memory must be atomically current at delivery. Revalidation
-    here is advisory for identity selection, not a cross-store final guard.
+    The early lookup is advisory. The compiled contract also requires a
+    backend that verifies this review at the final source check. When wrapping
+    resolve, pass this reader as identity_reader to EvidenceResearchLoop.
     """
     def __init__(self, reviewed, witness_provider, *, catalog, store):
         if type(reviewed) is not ReviewedDayJoin or not callable(witness_provider):

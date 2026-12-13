@@ -242,47 +242,68 @@ class SQLiteResearchBackend:
     def _finalize(self, contract, bundles, receipts):
         with self.repository._connection() as connection:
             connection.execute("BEGIN")
+            return self._check_snapshot(connection, contract, bundles, receipts)
 
-            # The base guard verifies body/version/authority. Research also
-            # binds source occurrence coordinates used by host temporal policy.
-            def current_time(item):
-                if item.kind != MemoryKind.EVENT:
-                    return True
-                row = connection.execute(
-                    "SELECT occurred_at FROM events WHERE id=?", (item.id,)
-                ).fetchone()
-                return row is not None and row["occurred_at"] == item.occurred_at.isoformat()
+    async def finalize_reviewed(self, contract, bundles, receipts, allowance, *,
+                                reviewed, catalog, store):
+        """Run the final identity and source checks in the same worker boundary."""
+        from .sqlite_identity_guard import reviewed_snapshot
 
-            guarded = []
-            for bundle in bundles:
-                current = replace(
-                    bundle,
-                    relevant_memories=tuple(i for i in bundle.relevant_memories if current_time(i)),
-                    episodes=tuple(i for i in bundle.episodes if current_time(i)),
-                    procedures=tuple(i for i in bundle.procedures if current_time(i)),
-                )
-                guarded.append(
-                    guard_delivery_snapshot(self.repository, connection, contract.query, current)
-                )
-            final_keys = {r.key for r in evidence_records(guarded)}
-            valid = []
-            requirements = {r.id: r for r in contract.requirements}
-            for receipt in receipts:
-                req = requirements.get(receipt.requirement_id)
-                if req is None or req.coverage_domain != receipt.domain:
-                    continue
-                rows, reason = self._census(connection, contract, req)
-                if reason is not None:
-                    continue
-                bundle = _bundle(tuple(_item(r) for r in rows))
-                expected = self._receipt(contract, req, rows, bundle)
-                if (
-                    hmac.compare_digest(expected.signature, receipt.signature)
-                    and expected == receipt
-                    and set(receipt.evidence_keys) <= final_keys
-                ):
-                    valid.append(receipt)
-            return FinalizedEvidence(tuple(guarded), tuple(valid))
+        if receipts or (hasattr(self, "bound_scope") and contract.query.scope != self.bound_scope):
+            return None
+
+        def check():
+            with reviewed_snapshot(
+                self.repository, contract, reviewed, catalog, store
+            ) as connection:
+                if connection is None:
+                    return None
+                return self._check_snapshot(connection, contract, bundles, receipts)
+
+        async with self.kernel.serving_access(contract.query.scope):
+            return await asyncio.to_thread(check)
+
+    def _check_snapshot(self, connection, contract, bundles, receipts):
+        # The base guard verifies body/version/authority. Research also
+        # binds source occurrence coordinates used by host temporal policy.
+        def current_time(item):
+            if item.kind != MemoryKind.EVENT:
+                return True
+            row = connection.execute(
+                "SELECT occurred_at FROM events WHERE id=?", (item.id,)
+            ).fetchone()
+            return row is not None and row["occurred_at"] == item.occurred_at.isoformat()
+
+        guarded = []
+        for bundle in bundles:
+            current = replace(
+                bundle,
+                relevant_memories=tuple(i for i in bundle.relevant_memories if current_time(i)),
+                episodes=tuple(i for i in bundle.episodes if current_time(i)),
+                procedures=tuple(i for i in bundle.procedures if current_time(i)),
+            )
+            guarded.append(
+                guard_delivery_snapshot(self.repository, connection, contract.query, current)
+            )
+        final_keys = {r.key for r in evidence_records(guarded)}
+        valid = []
+        requirements = {r.id: r for r in contract.requirements}
+        for receipt in receipts:
+            req = requirements.get(receipt.requirement_id)
+            if req is None or req.coverage_domain != receipt.domain:
+                continue
+            rows, reason = self._census(connection, contract, req)
+            if reason is not None:
+                continue
+            bundle = _bundle(tuple(_item(r) for r in rows))
+            expected = self._receipt(contract, req, rows, bundle)
+            if (
+                hmac.compare_digest(expected.signature, receipt.signature)
+                and expected == receipt
+                and set(receipt.evidence_keys) <= final_keys
+            ):
+                valid.append(receipt)
+        return FinalizedEvidence(tuple(guarded), tuple(valid))
 
 
 @dataclass(frozen=True, slots=True)

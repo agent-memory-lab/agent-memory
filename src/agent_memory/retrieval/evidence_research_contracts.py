@@ -110,6 +110,7 @@ class QueryContract:
     allow_approximate: bool = False
     limits: ResearchLimits = field(default_factory=ResearchLimits)
     registered_question: str | None = None
+    identity_review_sha256: str | None = None
 
     @staticmethod
     def independent_requirements(query: MemoryQuery):
@@ -149,14 +150,29 @@ class QueryContract:
         if self.registered_question is not None:
             bounded_text(self.registered_question, "registered_question", 512)
 
+        review = self.identity_review_sha256
+        if review is not None and (
+            type(review) is not str or len(review) != 64
+            or any(c not in "0123456789abcdef" for c in review)
+            or self.registered_question is not None
+        ):
+            raise ValueError("invalid_identity_review_digest")
+
+    def payload(self):
+        """Keep the existing wire representation for unrelated contracts."""
+        data = asdict(self)
+        if self.identity_review_sha256 is None:
+            del data["identity_review_sha256"]
+        return data
+
     @property
     def fingerprint(self):
-        return digest(asdict(self))
+        return digest(self.payload())
 
     def reader_view(self):
         from .coverage_plan import question_time_reference
 
-        return {**asdict(self), **question_time_reference(self.query.text)}
+        return {**self.payload(), **question_time_reference(self.query.text)}
 
 
 @dataclass(frozen=True, slots=True)

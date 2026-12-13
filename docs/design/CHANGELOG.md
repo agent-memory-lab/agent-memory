@@ -2,6 +2,10 @@
 
 本文件记录架构方案变化，不是软件功能发布日志。软件变更仍见仓库根目录 CHANGELOG.md。
 
+## 8.0.0 · 2026-12-13 · 01B 实施增补
+
+[需求与设计](v8.0.0/requirements.md)对照各项验收条件。V8-15 增加历史声明时间投影与视图能力检查，受审核日期查询增加 SQLite 身份及来源联合终验。[实施边界](v8.0.0/phase-01.md)记录当前覆盖和未验证范围。
+
 ## 8.0.0 · 2026-12-13 · 修订 2（PROPOSED_RESEARCH）
 
 [架构复核版](AGENT_MEMORY_DESIGN_V8.0.0.md)将历史纠错、访问控制与交付一致性列为第一阶段，后续独立验证组合选证、按需读取和经验学习。新增 [PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf)及[交付实验](v8.0.0/Memory_Delivery_Lab.py)。[计划](v8.0.0/plan.md)记录新旧阶段映射，[台账](v8.0.0/task.md)保留原任务编号。[初版及验证快照](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/manifest.json)固定在 0fb07806。

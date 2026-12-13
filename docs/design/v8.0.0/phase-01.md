@@ -67,3 +67,28 @@ PYTHONPATH=src:tests python3.13 -W error::ResourceWarning -m unittest -q \
 python3.13 -m pytest -q tests/test_v8_*_integration.py
 python3.13 docs/design/v8.0.0/Memory_Delivery_Lab.py --race
 ```
+
+## 01B · V8-15 历史输入与身份终验
+
+基线为 [073cef70](https://github.com/agent-memory-lab/agent-memory/commit/073cef70245f1d8a68a5bf158487c80e196bb572)。完整机制、适配器约束和后续需求见[需求与设计](requirements.md)。本节的运行统计独立于前文。
+
+| 复现路径 | 修复前或对照 | 本轮验证 |
+| --- | --- | --- |
+| 10 月视角复查 Orion，11 月才发生更正 | A 的答案保持正确，但重排、预算计量和返回对象暴露 11 月的系统区间终点 | 未来终点在上述位置均为空，审计读仍有记录，已知业务结束日保留 |
+| 当前视图收到带历史条件的问题 | 自定义视图被调用并交付当前答案 | 未声明历史能力时零次调用，返回 historical_view_unsupported |
+| 候选日志内撤回身份依据 | 日期已经算完，交付时仍可返回旧答案 | 联合终验发现变更，返回 identity_changed_before_delivery，不发出正文、证据或证明 |
+| 身份来源改变但实体编号不变，或本体索引滞后 | 刻意保持两份日期原文不变 | 原来源被另一来源替换、非日期身份事件被擦除，均阻断交付 |
+| 竞争写入、共享文件与审核不匹配 | 两种 Reader 预留各执行一轮 | 先有写者时停止。终验期间两个身份文件均拒绝其他写者，结束后可写。共享单文件正例通过。更换审核记录时拒绝。 |
+
+**Python 3.13 工作区验证**　10 个 unittest 模块共 108 个测试通过。四个 SQLite 集成文件按参数直接执行 39 个实例，其中受审核身份连接 32 个，其余 7 个。原有检索循环另直接执行 20 个实例，均通过。直接执行保留断言，未在本地使用 pytest 收集。完整仓库与真实 PostgreSQL 工作流以 [PR 检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks) 的提交号为准。
+
+在完整仓库和项目开发环境中复现本批次可执行以下命令。
+
+```bash
+git rev-parse HEAD
+python3.13 -m pytest -q tests/test_v8_*.py tests/test_evidence_research.py
+```
+
+[时间投影测试](../../../tests/test_v8_historical_projection.py) · [历史路由和合同测试](../../../tests/test_v8_history_routing.py) · [SQLite 身份终验](../../../tests/test_v8_identity_join_integration.py) · [终验实现](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)
+
+范围限制包括外部审批活性、相同来源撤回再原样重建、PostgreSQL 对等实现、摘要缓存隔离与恢复。未运行真实问答、独立留出或费用实验。V8-15 保留部分实现状态。

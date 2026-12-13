@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
 from time import monotonic
+from types import MethodType
 from uuid import uuid4
 
 from ..domain import MemoryBundle, canonical_json
@@ -41,6 +42,7 @@ from .evidence_research_contracts import (
     TemporalResolution,
     digest,
 )
+from .identity_join import ReviewedDayJoinReader
 from .packing import token_estimate
 from .requirement_graph import EvidenceRequirementGraph
 from .temporal_join import DayJoinResolver
@@ -315,7 +317,19 @@ class EvidenceResearchLoop:
         requirement_graph=None,
         proof_context_sha256=None,
         day_join_verifier=None,
+        identity_reader=None,
     ):
+        # A wrapped resolver must explicitly identify the independent review.
+        # Never let a missing binding downgrade a reviewed query to plain recall.
+        if (isinstance(temporal_resolver, MethodType)
+                and temporal_resolver.__func__ is ReviewedDayJoinReader.resolve):
+            owner = temporal_resolver.__self__
+            if identity_reader is not None and owner is not identity_reader:
+                raise ValueError("identity_reader_mismatch")
+            identity_reader = owner
+        if identity_reader is not None and type(identity_reader) is not ReviewedDayJoinReader:
+            raise ValueError("typed_identity_reader_required")
+        self.identity_reader = identity_reader
         if day_join_verifier is not None and (
             type(day_join_verifier) is not DayJoinResolver or temporal_resolver is None
         ):
@@ -379,9 +393,25 @@ class EvidenceResearchLoop:
         requirements = {r.id: r for r in contract.requirements}
         missing = tuple(requirements)
         try:
+            final_guard = getattr(self.backend, "finalize", None)
+            guard_options = {}
+            if contract.identity_review_sha256 is not None or self.identity_reader is not None:
+                reader = self.identity_reader
+                final_guard = getattr(self.backend, "finalize_reviewed", None)
+                if reader is None or not callable(final_guard):
+                    raise _Stop("identity_guard_unavailable")
+                if reader.reviewed.plan.contract.fingerprint != contract.fingerprint:
+                    raise _Stop("identity_guard_mismatch")
+                guard_options = {
+                    "reviewed": reader.reviewed, "catalog": reader.catalog, "store": reader.store,
+                }
+
+            historical = contract.query.valid_at is not None or contract.query.known_at is not None
             if contract.registered_question is not None:
                 if self.view is None:
                     return session.result("partial", "registered_view_unavailable", missing=missing)
+                if historical and getattr(self.view, "supports_history", False) is not True:
+                    raise _Stop("historical_view_unsupported")
                 # Registered questions never fall through to weaker general recall.
                 response = await session.call(
                     "registered_view", lambda a: self._read_view(contract, a)
@@ -392,9 +422,7 @@ class EvidenceResearchLoop:
                     view=response,
                     missing=missing,
                 )
-            if (
-                contract.query.valid_at is not None or contract.query.known_at is not None
-            ) and not getattr(self.backend, "supports_history", False):
+            if historical and getattr(self.backend, "supports_history", False) is not True:
                 return session.result("partial", "historical_research_unsupported", missing=missing)
 
             budgeted = self.reserve_research_budget and _reserve_waves(
@@ -574,15 +602,14 @@ class EvidenceResearchLoop:
                     )
                     finalized = await session.call(
                         "final_guard",
-                        lambda a: self.backend.finalize(
-                            contract,
-                            tuple(bundles),
-                            tuple(receipts),
-                            a,
+                        lambda a: final_guard(
+                            contract, tuple(bundles), tuple(receipts), a, **guard_options
                         ),
                         final=True,
                     )
                     # No model, journal or other external await after this boundary.
+                    if guard_options and finalized is None:
+                        raise _Stop("identity_changed_before_delivery")
                     if type(finalized) is not FinalizedEvidence:
                         raise _Stop("invalid_final_guard")
                     if (
@@ -676,7 +703,7 @@ class EvidenceResearchLoop:
                             deepcopy(contract), deepcopy(assessment), deepcopy(records), a
                         ),
                         inputs=(
-                            asdict(contract),
+                            contract.payload(),
                             asdict(assessment),
                             tuple(asdict(r) for r in records),
                         ),

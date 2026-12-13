@@ -1,5 +1,8 @@
 """Reviewed joins over the ontology registry, store and native SQLite memory."""
 import asyncio
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
@@ -7,6 +10,8 @@ from agent_memory import AgentMemory, MemoryScope, SQLiteOntologyRegistry
 from agent_memory.domain import MemoryQuery
 from agent_memory.ontology.store import SQLiteOntologyStore
 from agent_memory.retrieval.evidence_research import EvidenceResearchLoop, ResearchLimits
+from agent_memory.retrieval.evidence_proof import ProvenResearchResult, validate_proven_result
+from agent_memory.retrieval.evidence_research_contracts import digest
 from agent_memory.retrieval.requirement_graph import EvidenceRequirementGraph
 from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
 from agent_memory.retrieval.identity_join import (
@@ -22,13 +27,18 @@ class Approval:
         return True  # Trusted test host, not a model decision.
 
 
-@pytest.mark.parametrize('mutation', ['none','alias-withdrawal','source-erasure'])
+@pytest.mark.parametrize('mutation', [
+    'none', 'alias-withdrawal', 'source-erasure', 'late-withdrawal',
+    'late-ambiguity', 'late-erasure', 'stale-index', 'same-id-new-basis', 'shared-file', 'unavailable-guard',
+    'wrapped', 'unguarded-wrapper', 'writer-race', 'writer-busy', 'late-generation', 'other-review',
+])
 @pytest.mark.parametrize('reader_model_calls', [0, 1])
 def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mutation, reader_model_calls):
     async def run():
         scope=MemoryScope('v8-reviewed-join',user_id='alice',session_id='one')
-        catalog=SQLiteOntologyRegistry(tmp_path/'registry.db')
-        store=SQLiteOntologyStore(tmp_path/'ontology.db')
+        shared = mutation == 'shared-file'
+        catalog = SQLiteOntologyRegistry(tmp_path / ('memory.db' if shared else 'registry.db'))
+        store = SQLiteOntologyStore(tmp_path / ('memory.db' if shared else 'ontology.db'))
         await catalog.initialize()
         await catalog.register(scope,SCHEMA)
         await store.initialize()
@@ -76,21 +86,132 @@ def test_reviewed_identity_join_with_real_native_store_and_registry(tmp_path, mu
                         await memory.forget(memory_ids=(second.event_id,),erase=True)
                 return assessment
             plan=reviewed.plan
+            if mutation == 'other-review':
+                plan = compile_reviewed_day_join(
+                    snap, replace(reviewed.review, review_id='another'), limits=plan.contract.limits,
+                ).plan
             graph=EvidenceRequirementGraph.for_contract(plan.contract, (
                 (plan.relation_id, tuple(rid for rid, _ in plan.operands)),
             )) if reader_model_calls == 0 else None
-            result=await EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory),reader,
-                      temporal_resolver=typed.resolve, reader_model_calls=reader_model_calls,
-                      requirement_graph=graph).answer(plan.contract)
-            assert result.model_calls==0 and not result.entailment_verified
-            assert reader_allowances
+            journal = []
+            busy = []
+            blocked = []
+
+            async def decision_sink(record):
+                if record.action != 'research_delivery_candidate':
+                    return
+                if mutation == 'late-withdrawal':
+                    await store.invalidate_sources(scope, (first.event_id,))
+                elif mutation == 'late-ambiguity':
+                    await store.upsert_projection(projection(
+                        scope, identity='person:c', label='Chris', aliases=('alex-lab',),
+                        source=other.event_id,
+                    ))
+                elif mutation == 'late-erasure':
+                    await memory.forget(memory_ids=(second.event_id,), erase=True)
+                elif mutation == 'stale-index':
+                    # A competing Alex is part of the review, not the two day witnesses.
+                    await memory.forget(memory_ids=(other.event_id,), erase=True)
+                elif mutation == 'same-id-new-basis':
+                    await store.invalidate_sources(scope, (first.event_id,))
+                    await store.upsert_projection(projection(
+                        scope, identity='person:a', label='Alex', aliases=('alex-lab',),
+                        source=other.event_id,
+                    ))
+                elif mutation == 'late-generation':
+                    updated = replace(SCHEMA, version='9.0.0')
+                    await catalog.register(scope, updated)
+                    await catalog.activate(
+                        scope, SCHEMA.ontology_id, updated.version, expected_generation=1,
+                        reason='new schema', authorizer=Approval(),
+                    )
+                    await catalog.rollback(
+                        scope, SCHEMA.ontology_id, SCHEMA.version, expected_generation=2,
+                        reason='return to original', authorizer=Approval(),
+                    )
+                elif mutation == 'writer-busy':
+                    busy.append(sqlite3.connect(tmp_path / 'ontology.db', timeout=0))
+                    busy[0].execute('BEGIN IMMEDIATE')
+                journal.append(record.action)
+
+            async def wrapped(c, records, allowance):
+                return await typed.resolve(c, records, allowance)
+
+            backend = SQLiteResearchBackend.from_memory(memory)
+            if mutation == 'unavailable-guard':
+                backend.finalize_reviewed = None
+            options = {}
+            if mutation == 'wrapped':
+                options['identity_reader'] = typed
+            loop = EvidenceResearchLoop(
+                backend, reader, reader_model_calls=reader_model_calls, decision_sink=decision_sink,
+                temporal_resolver=wrapped if 'wrap' in mutation else typed.resolve,
+                requirement_graph=graph, proof_context_sha256=digest('host') if graph else None,
+                **options,
+            )
+            files = (tmp_path / 'registry.db', tmp_path / 'ontology.db')
+            if mutation == 'writer-race':
+                original = backend._check_snapshot
+
+                def compete(*args):
+                    if journal:
+                        for path in files:
+                            with closing(sqlite3.connect(path, timeout=0)) as competitor:
+                                try:
+                                    competitor.execute('BEGIN IMMEDIATE')
+                                except sqlite3.OperationalError as error:
+                                    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                                    blocked.append(path)
+                    return original(*args)
+
+                backend._check_snapshot = compete
+
+            try:
+                result = await loop.answer(plan.contract)
+            finally:
+                for connection in busy:
+                    connection.close()
+            if mutation in ('writer-race', 'writer-busy'):
+                if mutation == 'writer-race':
+                    assert blocked == list(files)
+                for path in files:
+                    with closing(sqlite3.connect(path, timeout=0)) as competitor:
+                        competitor.execute('BEGIN IMMEDIATE')
+            assert result.model_calls == 0 and not result.entailment_verified
             assert result.model_call_reservations == sum(reader_allowances)
-            if mutation=='none':
-                assert result.status=='answered'
+            if mutation in ('unavailable-guard', 'unguarded-wrapper'):
+                assert not reader_allowances and not journal
+                assert result.reason == 'identity_guard_unavailable'
+            elif mutation == 'other-review':
+                assert not reader_allowances and not journal
+                assert result.reason == 'identity_guard_mismatch'
+            elif mutation == 'writer-busy':
+                assert journal == ['research_delivery_candidate']
+                assert result.reason == 'callback_failed'
+            elif mutation in ('none', 'shared-file', 'wrapped', 'writer-race'):
+                assert journal == ['research_delivery_candidate']
+                assert result.status == 'answered'
                 assert '2 calendar days (2024-02-28 to 2024-03-01)' in result.answer
-                assert {first.event_id,second.event_id}<={r.source_id for r in result.evidence}
+                assert {first.event_id, second.event_id} <= {r.source_id for r in result.evidence}
+                assert result.events[-2].stage == 'final_guard'
+                if graph:
+                    assert type(result) is ProvenResearchResult
+                    validate_proven_result(result)
+                return
+            elif mutation == 'alias-withdrawal':
+                assert reader_allowances and not journal
+                assert result.reason == 'callback_failed'
             else:
-                assert result.status=='partial' and result.answer is None and result.evidence==()
-                assert result.reason==('callback_failed' if mutation=='alias-withdrawal'
-                                       else 'evidence_changed_before_delivery')
+                assert journal == ['research_delivery_candidate']
+                if mutation in (
+                    'late-withdrawal', 'late-ambiguity', 'late-generation',
+                    'stale-index', 'same-id-new-basis',
+                ):
+                    assert result.reason == 'identity_changed_before_delivery'
+                else:
+                    assert result.reason == 'evidence_changed_before_delivery'
+            assert result.status == 'partial' and result.answer is None
+            assert not result.evidence and not result.coverage_receipts
+            assert not hasattr(result, 'proof')
+            assert all(e.stage != 'delivery' for e in result.events)
     asyncio.run(run())

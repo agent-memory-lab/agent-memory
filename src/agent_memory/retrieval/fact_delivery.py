@@ -13,7 +13,7 @@ from ..domain import (
 from .delivery_guard import filter_delivery, require_validated_delivery
 from .fact_lookup import FactGroupReader, FactSnapshot
 from .packing import token_estimate
-from .temporal_history import TemporalHistoryUnavailable, temporal_candidates
+from .temporal_history import TemporalHistoryUnavailable, claim_as_known, temporal_candidates
 
 
 def _pack(query, claims, capabilities, budget, bundle_id):
@@ -71,7 +71,10 @@ async def retrieve_fact(
     snapshot = await read(valid_at, known_at)
     read_ms = (perf_counter() - started) * 1000
     before = snapshot
-    bundle = _pack(query, before.claims, capabilities, budget, bundle_id)
+    claims = before.claims
+    if historical:
+        claims = tuple(claim_as_known(c, known_at) for c in claims)
+    bundle = _pack(query, claims, capabilities, budget, bundle_id)
     if query.trace_enabled:
         selected = (*bundle.current_state, *bundle.relevant_memories)
         versions = {c.id: c.version for c in before.claims if any(v.id == c.id for v in selected)}

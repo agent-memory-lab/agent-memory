@@ -4,7 +4,7 @@
 
 **[下一代智能体记忆架构](AGENT_MEMORY_DESIGN_V8.0.0.md)** 按可信状态、证据选择、按需读取、经验学习四阶段实施。当前处于阶段 01。研究能力显式启用，保留正式设计登记、软件版本和默认策略。
 
-[PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf) · [实施计划](v8.0.0/plan.md) · [任务台账](v8.0.0/task.md) · [版本清单](v8.0.0/manifest.json)
+[需求与设计](v8.0.0/requirements.md) · [PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf) · [实施计划](v8.0.0/plan.md) · [任务台账](v8.0.0/task.md) · [版本清单](v8.0.0/manifest.json)
 
 ## 已登记设计
 

@@ -90,7 +90,7 @@ from .retrieval.fact_lookup import FactGroup, registered_questions
 from .retrieval.lossless_packing import LosslessBudget
 from .retrieval.packing import contiguous_excerpt, pack_native_evidence
 from .retrieval.packing_policy import PACKING_VERSIONS
-from .retrieval.temporal_history import temporal_candidates
+from .retrieval.temporal_history import claim_as_known, temporal_candidates
 from .retrieval.trace import persist_trace, request_bundle_id
 
 if TYPE_CHECKING:
@@ -870,7 +870,9 @@ class MemoryKernel:
             # Resolve both axes once so state and candidates use the same snapshot.
             query = replace(query, valid_at=valid_at, known_at=known_at)
             legacy = await history.claims_at(query.scope, valid_at=valid_at, known_at=known_at)
-            historical_state = (await self._legacy_state(query.scope, legacy)) + atoms
+            selected = (await self._legacy_state(query.scope, legacy)) + atoms
+            # Rerankers and reader budget callbacks run before final delivery.
+            historical_state = tuple(claim_as_known(c, known_at) for c in selected)
         else:
             historical_state = None
         current = ()

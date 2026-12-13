@@ -71,6 +71,13 @@ class Backend:
             if len(selected)>=c.query.limit:break
         return RetrievalBatch(bundle(selected))
 
+    async def finalize_reviewed(self, c, bundles, receipts, allowance, *, reviewed, catalog, store):
+        from agent_memory.retrieval.identity_join import identity_snapshot_is_current
+
+        if not await identity_snapshot_is_current(reviewed.snapshot, catalog=catalog, store=store):
+            return None
+        return await self.finalize(c, bundles, receipts, allowance)
+
     async def finalize(self,c,bundles,receipts,allowance):
         self.guards.append(c.fingerprint)
         return FinalizedEvidence(tuple(bundle(i for i in b.relevant_memories if i.id not in self.revoked)
