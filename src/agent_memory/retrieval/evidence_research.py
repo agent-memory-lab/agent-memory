@@ -407,6 +407,17 @@ class EvidenceResearchLoop:
                     "reviewed": reader.reviewed, "catalog": reader.catalog, "store": reader.store,
                 }
 
+            require_census = getattr(self.backend, "requires_census_route", None)
+            restricted = (
+                (callable(require_census) and require_census(contract))
+                or any(r.allowed_routes == ("census",) for r in contract.requirements)
+            )
+            if restricted and (
+                len(contract.requirements) != 1 or contract.registered_question is not None
+                or contract.requirements[0].allowed_routes != ("census",)
+                or contract.requirements[0].kind not in ("enumeration", "absence")
+            ):
+                raise _Stop("restricted_census_contract_required")
             historical = contract.query.valid_at is not None or contract.query.known_at is not None
             if contract.registered_question is not None:
                 if self.view is None:
@@ -435,7 +446,12 @@ class EvidenceResearchLoop:
                 session.events.append(ResearchEvent(
                     "wave_budget", "enabled" if budgeted else "ineligible_legacy"
                 ))
-            pending = (None,)
+            # Bounded censuses must not leak unconstrained first-wave text to
+            # either a reader or a decision sink. Never widen on a missing row.
+            pending = (
+                (EvidenceGap(contract.requirements[0].id, "census"),)
+                if restricted else (None,)
+            )
             attempted = set()
             recovery_used = False
             recovery_pending = False
@@ -507,6 +523,8 @@ class EvidenceResearchLoop:
                         session.events.append(
                             ResearchEvent("retrieve_" + route, batch.partial_reason)
                         )
+                    if restricted and (batch.partial_reason or not batch.receipts):
+                        raise _Stop("restricted_census_unavailable")
                     fresh = evidence_records((*bundles, batch.bundle))
                     if (
                         len(fresh) > contract.limits.max_evidence_items
@@ -686,6 +704,8 @@ class EvidenceResearchLoop:
                         receipts=tuple(valid.values()),
                         proof=proof,
                     )
+                if restricted:
+                    raise _Stop("restricted_census_incomplete")
                 if round_index + 1 == contract.limits.max_rounds:
                     raise _Stop("round_budget_exhausted")
                 gaps = assessment.gaps

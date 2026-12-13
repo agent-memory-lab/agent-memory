@@ -20,14 +20,11 @@ CREATE TABLE IF NOT EXISTS research_census_epochs (
 """
 
 
-def _triggers():
+def _triggers(table, prefix, columns):
     moved = "OLD.partition_key IS NOT NEW.partition_key OR OLD.event_type IS NOT NEW.event_type"
     changed = " OR ".join(
         f"OLD.{column} IS NOT NEW.{column}"
-        for column in (
-            "id", "content", "content_hash", "occurred_at", "archived_at", "metadata_json",
-            "sensitivity", "retention_class", "actor", "source_uri",
-        )
+        for column in columns
     )
     for event, row, predicate in (
         ("INSERT", "NEW", "1"),
@@ -35,41 +32,63 @@ def _triggers():
         ("UPDATE", "NEW", f"{moved} OR {changed}"),
         ("UPDATE", "OLD", moved),
     ):
-        name = f"research_census_{event}_{row}"
+        name = f"research_census_{prefix}{event}_{row}"
         yield name, (
-            f"CREATE TRIGGER {name} AFTER {event} ON events WHEN {predicate} BEGIN "
+            f"CREATE TRIGGER {name} AFTER {event} ON {table} WHEN {predicate} BEGIN "
             "UPDATE research_census_epochs SET epoch=epoch+1 "
             f"WHERE partition_key={row}.partition_key AND event_type={row}.event_type; END"
         )
 
 
-_TRIGGERS = dict(_triggers())
+_TRIGGERS = dict(_triggers("events", "", (
+    "id", "content", "content_hash", "occurred_at", "archived_at", "metadata_json",
+    "sensitivity", "retention_class", "actor", "source_uri",
+)))
+_REVISIONS = "research_census_revisions"
+_REVISION_TRIGGERS = dict(_triggers(
+    _REVISIONS, "revision_", ("source_key", "revision", "event_id", "is_current"),
+))
 
 
-def _installed(connection):
+def _installed(connection, table):
     return dict(connection.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='events' "
-        "AND name GLOB 'research_census_*'"
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? "
+        "AND name GLOB 'research_census_*'", (table,),
     ))
 
 
-def register_ranges(repository, scope, event_types):
+def _install(connection, table, expected):
+    installed = _installed(connection, table)
+    if installed == expected:
+        return
+    if any(expected.get(name) != sql for name, sql in installed.items()):
+        raise ValueError("census_trigger_definition_mismatch")
+    # Reinstalling a missing trigger cannot certify the intervening history.
+    connection.execute(
+        "UPDATE research_census_epochs SET registration=lower(hex(randomblob(16)))"
+    )
+    for name, sql in expected.items():
+        if name not in installed:
+            connection.execute(sql)
+
+
+def register_ranges(repository, scope, event_types, *, revisions=False, restricted=False):
     """Call during host setup, before issuing receipts. Repeatable across restarts."""
     keys = tuple(sorted(visible_partitions(scope)))
     with closing(repository._connect()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(_TABLE)
-        installed = _installed(connection)
-        if installed != _TRIGGERS:
-            if any(_TRIGGERS.get(name) != sql for name, sql in installed.items()):
-                raise ValueError("census_trigger_definition_mismatch")
-            # Reinstalling a missing trigger cannot certify the intervening history.
+        if restricted:
             connection.execute(
-                "UPDATE research_census_epochs SET registration=lower(hex(randomblob(16)))"
+                "CREATE INDEX IF NOT EXISTS research_census_visible_events ON "
+                "events(partition_key, event_type, occurred_at, id) WHERE archived_at IS NULL"
             )
-            for name, sql in _TRIGGERS.items():
-                if name not in installed:
-                    connection.execute(sql)
+        if revisions:
+            from .sqlite_census_revisions import initialize
+
+            initialize(connection)
+            _install(connection, _REVISIONS, _REVISION_TRIGGERS)
+        _install(connection, "events", _TRIGGERS)
         connection.executemany(
             "INSERT INTO research_census_epochs(partition_key, event_type) VALUES (?, ?) "
             "ON CONFLICT(partition_key, event_type) DO NOTHING",
@@ -78,9 +97,11 @@ def register_ranges(repository, scope, event_types):
     return keys
 
 
-def versions(connection, keys, event_type):
+def versions(connection, keys, event_type, *, revisions=False):
     """Read within the *same* transaction as the complete census, even for zero rows."""
-    if not connection.in_transaction or _installed(connection) != _TRIGGERS:
+    if not connection.in_transaction or _installed(connection, "events") != _TRIGGERS:
+        return None
+    if revisions and _installed(connection, _REVISIONS) != _REVISION_TRIGGERS:
         return None
     placeholders = ",".join("?" for _ in keys)
     rows = connection.execute(

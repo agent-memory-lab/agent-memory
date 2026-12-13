@@ -36,6 +36,7 @@ from .evidence_research_contracts import (
 )
 from .packing import token_estimate
 from .semantic import SemanticVectorSpec
+from .sqlite_census_revisions import SQLiteCensusWindow, observe
 from .sqlite_delivery_guard import guard_delivery_snapshot
 from .vector_math import normalize_l2
 
@@ -74,12 +75,25 @@ class SQLiteCensusPolicy:
     domain: str
     event_type: str
     max_rows: int = 100
+    window: SQLiteCensusWindow | None = None
+    current_revisions: bool = False
+    max_scan: int = 4096
+
+    @property
+    def restricted(self):
+        return self.window is not None or self.current_revisions
 
     def __post_init__(self):
         bounded_text(self.domain, "census_domain", 128)
         bounded_text(self.event_type, "census_event_type", 128)
         if type(self.max_rows) is not int or not 1 <= self.max_rows <= 100:
             raise ValueError("invalid_census_max_rows")
+        if self.window is not None and type(self.window) is not SQLiteCensusWindow:
+            raise ValueError("invalid_census_window")
+        if type(self.current_revisions) is not bool:
+            raise ValueError("invalid_census_revision_policy")
+        if type(self.max_scan) is not int or not self.max_rows <= self.max_scan <= 100_000:
+            raise ValueError("invalid_census_scan_limit")
 
 
 class SQLiteResearchBackend:
@@ -134,6 +148,7 @@ class SQLiteResearchBackend:
             raise ValueError("sqlite_agent_memory_required")
         result = cls(provider, repository, **options)
         result.bound_scope = memory.scope
+        result._memory_limits = memory.limits
         return result
 
     async def enable_census_epochs(self, scope):
@@ -156,7 +171,33 @@ class SQLiteResearchBackend:
         async with self.kernel.serving_access(scope):
             self._census_keys = await asyncio.to_thread(
                 register_ranges, self.repository, scope, kinds,
+                revisions=any(p.current_revisions for p in self.policies.values()),
+                restricted=any(p.restricted for p in self.policies.values()),
             )
+
+    async def observe_census_revision(
+        self, domain, *, source_id, revision, content, occurred_at, actor,
+    ):
+        """Append one approved source revision under a registered policy."""
+        return await observe(
+            self, domain, source_id=source_id, revision=revision,
+            content=content, occurred_at=occurred_at, actor=actor,
+        )
+
+    def requires_census_route(self, contract):
+        for req in contract.requirements:
+            if req.coverage_domain is None:
+                continue
+            policy = self.policies.get(req.coverage_domain)
+            if policy is not None and policy.restricted:
+                return True
+            # A misspelled domain must not expose unrestricted first-wave
+            # results before the census reports the missing registration.
+            if policy is None and (
+                req.allowed_routes == ("census",) or any(p.restricted for p in self.policies.values())
+            ):
+                return True
+        return False
 
     def serving_access(self, scope):
         return self.kernel.serving_access(scope)
@@ -168,6 +209,11 @@ class SQLiteResearchBackend:
     async def _search(self, contract, requirement, route, allowance):
         if hasattr(self, "bound_scope") and contract.query.scope != self.bound_scope:
             raise ValueError("research_scope_outside_memory")
+        if self.requires_census_route(contract) and (
+            route != "census" or len(contract.requirements) != 1
+            or requirement != contract.requirements[0] or not self._census_keys
+        ):
+            return RetrievalBatch(_bundle(), partial_reason="restricted_census_unavailable")
         query = replace(
             contract.query,
             text=requirement.search_text if requirement else contract.query.text,
@@ -203,12 +249,51 @@ class SQLiteResearchBackend:
         policy = self.policies.get(requirement.coverage_domain)
         if policy is None:
             return None, "unregistered_coverage_domain"
+        if policy.restricted and not self._census_keys:
+            return None, "census_versions_unavailable"
         where, params = self.repository._visible_scope_clause(contract.query.scope)
-        # The filter is a fixed host registration. No reader SQL/filter is used.
+        # The host selects a closed collection. Pick the current revision
+        # independently of time so a correction can move a source out of it.
+        if policy.restricted:
+            # Bound the set of live source rows examined, including revisions
+            # outside the window. Do not certify a truncated collection.
+            marks = ",".join("?" for _ in self._census_keys)
+            index = "FROM events INDEXED BY research_census_visible_events"
+            span = f"partition_key IN ({marks}) AND event_type=? AND archived_at IS NULL"
+            arguments = (*self._census_keys, policy.event_type)
+            count = connection.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 {index} WHERE {span} LIMIT ?)",
+                (*arguments, policy.max_scan + 1),
+            ).fetchone()[0]
+            if count > policy.max_scan:
+                return None, "census_scan_budget_exceeded"
+            predicate = f"{index} WHERE {span} AND {where}"
+            params = (*arguments, *params)
+        else:
+            predicate = f"FROM events WHERE {where} AND archived_at IS NULL AND event_type=?"
+            params = (*params, policy.event_type)
+        if policy.current_revisions:
+            # An ordinary event cannot silently drop out of a complete count.
+            # Check registration before time filtering, even on an empty result.
+            member = (
+                "SELECT 1 FROM research_census_revisions h "
+                "WHERE h.event_id=events.id AND h.partition_key=events.partition_key "
+                "AND h.event_type=events.event_type"
+            )
+            unknown = connection.execute(
+                f"SELECT 1 {predicate} AND NOT EXISTS ({member}) LIMIT 1", params,
+            ).fetchone()
+            if unknown:
+                return None, "unregistered_source_revision"
+            predicate += f" AND EXISTS ({member} AND h.is_current=1)"
+        if policy.window is not None:
+            # Native SQLite writes UTC isoformat(), retaining microseconds.
+            predicate += " AND occurred_at >= ? AND occurred_at < ?"
+            params += (policy.window.start.isoformat(), policy.window.end.isoformat())
+        predicate += " ORDER BY id LIMIT ?"
+        params += (policy.max_rows + 1,)
         headers = connection.execute(
-            f"SELECT id,length(CAST(content AS BLOB)) AS byte_count FROM events WHERE {where} "
-            "AND archived_at IS NULL AND event_type=? ORDER BY id LIMIT ?",
-            (*params, policy.event_type, policy.max_rows + 1),
+            "SELECT id,length(CAST(content AS BLOB)) AS byte_count " + predicate, params,
         ).fetchall()
         if len(headers) > policy.max_rows:
             return None, "census_row_budget_exceeded"
@@ -219,9 +304,7 @@ class SQLiteResearchBackend:
         ):
             return None, "census_context_budget_exceeded"
         rows = connection.execute(
-            f"SELECT id,event_type,content,occurred_at FROM events WHERE {where} "
-            "AND archived_at IS NULL AND event_type=? ORDER BY id LIMIT ?",
-            (*params, policy.event_type, policy.max_rows + 1),
+            "SELECT id,event_type,content,occurred_at " + predicate, params,
         ).fetchall()
         if (
             len(rows) > contract.limits.max_evidence_items
@@ -239,10 +322,15 @@ class SQLiteResearchBackend:
             if not self._census_keys or contract.query.scope != self.bound_scope:
                 return None
             policy = self.policies[requirement.coverage_domain]
-            counters = range_versions(connection, self._census_keys, policy.event_type)
+            counters = range_versions(
+                connection, self._census_keys, policy.event_type, revisions=policy.current_revisions,
+            )
             if counters is None:
                 return None
-            snapshot = ("sqlite-census/1", asdict(policy), counters, versions)
+            spec = asdict(policy)
+            if not policy.restricted:
+                del spec["window"], spec["current_revisions"], spec["max_scan"]
+            snapshot = ("sqlite-census/1", spec, counters, versions)
         receipt = CoverageReceipt(
             requirement.id,
             contract.fingerprint,
