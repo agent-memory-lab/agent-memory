@@ -15,8 +15,14 @@
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
     "examples/v8_mvp.py": "5218fa37408b15f8edc05e5e39c13d4ad9d7826c",
+    "experiments/public_longmemeval/question_packing_replay.py": "7caeaba26d422a95dee7b9027af23f288ffc59f7",
+    "experiments/public_longmemeval/tests/test_v8_day_selection.py": "6049ae0775ec3bbe2d774827e2294f7228d032cd",
     "experiments/public_longmemeval/tests/test_v8_preflight.py": "46a1cf062cede3a36da4a7e1c566a24b9f80ed82",
+    "experiments/public_longmemeval/tests/test_v8_window_oracle.py": "9d039da848e87b7579dea8499e0042d4a14b6964",
+    "experiments/public_longmemeval/v8_day_selection.py": "c5299ddbb6152625cbabbdd73268f99e35b5967f",
     "experiments/public_longmemeval/v8_preflight.py": "b9bc3ca2494e8f17c44ea7dccd475695d5428b75",
+    "experiments/public_longmemeval/v8_selection.py": "b047dcc59d976d885a67f3ea696e010d194a188c",
+    "experiments/public_longmemeval/v8_window_oracle.py": "3e3c087f20cb13c53803101491ecaac00b156155",
     "packages/mcp-server/src/agent_memory_mcp/cli.py": "273660151da652d3102efa5249ed61e155473135",
     "packages/mcp-server/tests/test_restore_cli.py": "f06f3475dfddfa19d590510799592d56e51d9ccc",
     "packages/postgres/migrations/026_restore_barrier.sql": "2c2e73d37b74a65628c72f0760203742789eb608",
@@ -120,13 +126,14 @@
     "docs/design/v8.0.0/phase-01g-validation.json": "a56132279645034688179a872b79105f6eff816843723bdbb5ab427c665c4b35",
     "docs/design/v8.0.0/phase-01h-validation.json": "fffe036420d3076b02c1bbda48acb9678ddec524a1edb098c94df4b76dd78501",
     "docs/design/v8.0.0/phase-02-preflight.json": "3f8cb57c0e7466edc18f776e214e74fa91281a78181003c5d1ebb14bcfe50d82",
-    "docs/design/v8.0.0/plan.md": "673e7b6908713cd14a6cd2d842428e4e8e78811a77aa495e48ec239d7fb3584f",
+    "docs/design/v8.0.0/phase-02-window-replay.md": "2f75774dbe30e83cb55659955a85b835b29bc73d02016adf84272d877bfe30a5",
+    "docs/design/v8.0.0/plan.md": "ab920ffe297fd59e337265ceace6118391a0c83019d01d7a080a6fb0978300f0",
     "docs/design/v8.0.0/requirements.md": "2993fd722d693d8423d9b1040bcc562ceab08d55ce566f01bb0997b45d314c6e",
-    "docs/design/v8.0.0/task.md": "7a3dbd358db2f6dd56cc31553b8a77eac91e6085a6bdabef96c36fcb5100d822",
+    "docs/design/v8.0.0/task.md": "fbec535491d3ad44bae88893480543282b538d35d359fc9b31df7b21963363e6",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
-    "experiments/public_longmemeval/README.md": "11918270a74fddc52afd45e8dfa6015bfb96dc9933140a65b01afbadb5b20dcc",
+    "experiments/public_longmemeval/README.md": "b4f782850d86f9c57e7eceabc31c73c21ddda4338d03193f196a5e367ff9d0f7",
     "packages/mcp-server/README.md": "70b7005b56b9f22b3ea8de473cadc209eedb5fb5f3d6d1f4f866c87d17e9df51",
     "packages/postgres/README.md": "1dd4a0a943f84611c091786c4217bd2c0ca921b8c1536d59210370db1e45ce36"
   },
@@ -140,5 +147,6 @@
   "implementation_batch_base": "33a1add54526388cc0790a3926ddce840e12fc2a",
   "requirements": "requirements.md",
   "implementation_batch_validation": "phase-01-replay-validation.json",
-  "evaluation_preflight": "phase-02-preflight.json"
+  "evaluation_preflight": "phase-02-preflight.json",
+  "evaluation_replay": "phase-02-window-replay.md"
 }

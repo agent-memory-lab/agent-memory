@@ -193,7 +193,7 @@ def covers(spans, start, end):
     return cursor >= end
 
 
-def paired_intervals(rows):
+def paired_intervals(rows, *, names=("all_sources", "all_marked_turns")):
     # Shared original answer sources join questions into clusters transitively.
     parent = {}
 
@@ -223,7 +223,7 @@ def paired_intervals(rows):
         "seed": 17,
         "95pct_paired_rate_difference": {
             k: [sorted(v)[49], sorted(v)[1949]]
-            for k, v in zip(("all_sources", "all_marked_turns"), samples, strict=True)
+            for k, v in zip(names, samples, strict=True)
         },
     }
 
