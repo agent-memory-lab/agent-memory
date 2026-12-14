@@ -26,6 +26,8 @@ from ..domain import (
 )
 from ..providers import ReciprocalRankFusionReranker
 from ..sqlite import SQLiteMemoryRepository
+from .census import CensusPolicy as SQLiteCensusPolicy
+from .census import CensusWindow as SQLiteCensusWindow
 from .evidence_research import EvidenceResearchLoop, evidence_records
 from .evidence_research_contracts import (
     CoverageReceipt,
@@ -36,7 +38,7 @@ from .evidence_research_contracts import (
 )
 from .packing import token_estimate
 from .semantic import SemanticVectorSpec
-from .sqlite_census_revisions import SQLiteCensusWindow, observe
+from .sqlite_census_revisions import observe
 from .sqlite_delivery_guard import guard_delivery_snapshot
 from .vector_math import normalize_l2
 
@@ -68,32 +70,6 @@ def _item(row, *, score=1.0):
             "event_type": row["event_type"],
         },
     )
-
-
-@dataclass(frozen=True, slots=True)
-class SQLiteCensusPolicy:
-    domain: str
-    event_type: str
-    max_rows: int = 100
-    window: SQLiteCensusWindow | None = None
-    current_revisions: bool = False
-    max_scan: int = 4096
-
-    @property
-    def restricted(self):
-        return self.window is not None or self.current_revisions
-
-    def __post_init__(self):
-        bounded_text(self.domain, "census_domain", 128)
-        bounded_text(self.event_type, "census_event_type", 128)
-        if type(self.max_rows) is not int or not 1 <= self.max_rows <= 100:
-            raise ValueError("invalid_census_max_rows")
-        if self.window is not None and type(self.window) is not SQLiteCensusWindow:
-            raise ValueError("invalid_census_window")
-        if type(self.current_revisions) is not bool:
-            raise ValueError("invalid_census_revision_policy")
-        if type(self.max_scan) is not int or not self.max_rows <= self.max_scan <= 100_000:
-            raise ValueError("invalid_census_scan_limit")
 
 
 class SQLiteResearchBackend:
@@ -158,6 +134,8 @@ class SQLiteResearchBackend:
         visible partitions per policy. Repeat for each new backend instance.
         """
         from ..domain import MemoryScope
+        from ..operations.restore_readiness import serving_write
+        from .fact_lookup import visible_partitions
         from .sqlite_census_epochs import register_ranges
 
         if type(scope) is not MemoryScope or getattr(self, "bound_scope", None) != scope:
@@ -168,13 +146,16 @@ class SQLiteResearchBackend:
         # silently fall back to issuing versionless receipts.
         self._census_keys = ()
         kinds = tuple(sorted({p.event_type for p in self.policies.values()}))
-        async with self.serving_access(scope):
-            self._census_keys = await asyncio.to_thread(
-                register_ranges, self.repository, scope, kinds,
+        keys = tuple(sorted(visible_partitions(scope)))
+        async with self.serving_access(scope) as gate, serving_write(self.repository) as uow:
+            if gate is not None:
+                gate.require_partitions(keys)
+            await uow.run_sync(
+                register_ranges, keys, kinds,
                 revisions=any(p.current_revisions for p in self.policies.values()),
                 restricted=any(p.restricted for p in self.policies.values()),
-                recovery_generation=self._recovery_generation(),
             )
+        self._census_keys = keys
 
     async def observe_census_revision(
         self, domain, *, source_id, revision, content, occurred_at, actor,
@@ -199,17 +180,6 @@ class SQLiteResearchBackend:
             ):
                 return True
         return False
-
-    def _recovery_generation(self):
-        from ..operations.sqlite_restore_readiness import SQLiteRestoreReadiness
-
-        gate = self.kernel.restore_readiness
-        return gate.recovery_generation if type(gate) is SQLiteRestoreReadiness else None
-
-    async def _check_restore_in_uow(self, uow):
-        from ..operations.restore_readiness import native_restore_fence
-
-        return await native_restore_fence(self.repository, uow)
 
     def serving_access(self, scope):
         return self.kernel.serving_access(scope)

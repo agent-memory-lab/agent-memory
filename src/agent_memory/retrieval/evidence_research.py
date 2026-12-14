@@ -16,6 +16,7 @@ from types import MethodType
 from uuid import uuid4
 
 from ..domain import MemoryBundle, canonical_json
+from .census import count_text
 from .delivery_guard import delivery_evidence_key
 from .evidence_proof import (
     ProvenResearchResult,
@@ -861,13 +862,8 @@ class EvidenceResearchLoop:
             return assessment.answer
         values = []
         for req in contract.requirements:
-            if req.kind == "enumeration":
-                value = (
-                    f"{len(receipts[req.id].source_versions)} recorded rows "
-                    f"in {req.coverage_domain}."
-                )
-            elif req.kind == "absence":
-                value = f"No recorded rows in {req.coverage_domain}."
+            if req.kind in ("enumeration", "absence"):
+                value = count_text(req, len(receipts[req.id].source_versions))
             elif req.kind == "temporal":
                 result = temporal[req.id]
                 value = ("Approximately: " if result.approximate else "") + result.value

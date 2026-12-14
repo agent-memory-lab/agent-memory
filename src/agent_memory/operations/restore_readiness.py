@@ -158,6 +158,11 @@ class RestoreReadiness:
         if self._fingerprint(self._manifest()) != fingerprint:
             raise RetentionError("purge_restore_pin_changed")
 
+    def require_partitions(self, keys):
+        """Validate inherited ranges before materializing new empty partitions."""
+        if not set(keys).issubset(s.partition_key() for s in self._manifest()):
+            raise RetentionError("purge_restore_partition_not_pinned")
+
     def confirm_active(self, repository):
         """Recheck the original external pin while a serving transaction can roll back."""
         active = self._active.get()

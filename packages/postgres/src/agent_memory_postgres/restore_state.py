@@ -56,6 +56,12 @@ async def begin(connection, generation):
     # Preserve purge receipts and request deduplication. A new generation revokes
     # serving authority; replay and current external grants remain separate.
     await connection.execute(
+        "UPDATE agent_memory_census_store SET store_id=replace(gen_random_uuid()::text,'-','')"
+    )
+    await connection.execute(
+        "UPDATE agent_memory_census_access SET allowed=false,generation=generation+1"
+    )
+    await connection.execute(
         "UPDATE agent_memory_retention_restore_state "
         "SET recovery_id=%s,state='pending' WHERE singleton=1", (generation,),
     )
@@ -73,10 +79,11 @@ async def complete(connection, generation):
 async def require_covered_partitions(connection, keys):
     # Empty producer/retention partitions and retained claims are dependencies
     # even when no event survives. These are core tables, present after migration.
+    tables = (*PARTITION_TABLES, "consolidation_jobs", "census_epochs", "census_revisions")
     cursor = await connection.execute(
         "SELECT 1 WHERE " + " OR ".join(
             f"EXISTS (SELECT 1 FROM agent_memory_{table} "
-            "WHERE NOT (partition_key = ANY(%(keys)s)))" for table in (*PARTITION_TABLES, "consolidation_jobs")
+            "WHERE NOT (partition_key = ANY(%(keys)s)))" for table in tables
         ),
         {"keys": list(keys)},
     )

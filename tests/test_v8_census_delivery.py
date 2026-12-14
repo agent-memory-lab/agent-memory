@@ -104,6 +104,16 @@ class CensusDeliveryTests(IsolatedAsyncioTestCase):
         self.assertTrue(status.strip())
         self.assertNotIn(status, ("accepted", "already_registered"))
 
+    async def test_no_grant_or_invalid_ticket_does_not_read_content(self):
+        _, fresh = await self._open("fresh.db")
+        with self.assertRaisesRegex(PermissionError, "census_decision_unavailable"):
+            await self._prepare(ledger=fresh)
+        ticket = await self._prepare()
+        with patch.object(self.backend, "_census_snapshot", side_effect=AssertionError):
+            self.assertEqual(
+                await self._commit(replace(ticket, result_sha256="0" * 64)), "invalid_ticket",
+            )
+
     async def test_ticket_is_immutable_and_contains_no_result_body(self):
         ticket = await self._prepare()
         self.assertEqual(

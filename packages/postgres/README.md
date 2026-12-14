@@ -82,12 +82,54 @@ connection.
 The host must stop legacy programs and optional raw adapters during recovery.
 Direct repository/UoW operations remain trusted maintenance interfaces; standalone
 `PostgresConsolidationQueue`, pgvector and ontology operations have separate
-lifecycles. This gate does not grant external authorization, implement PostgreSQL
-census delivery/role handoff, detect an undeclared restore, or make an old binary
-safe to run against a managed database. Rollback after enabling recovery requires
-a quiescent host and a compatible gate; deleting barrier metadata is not rollback.
+lifecycles. Keep external authorization and recovery declarations under host control.
+Stop the host before rollback and use a compatible gate. Keep the barrier metadata intact.
 See [V8 phase 01](../../docs/design/v8.0.0/phase-01.md) for executed evidence and
 remaining acceptance work. Throughput, lock contention and P95 remain unmeasured.
+
+## Closed census registration
+
+After kernel initialization, migration `027_census.sql` tracks mutations for
+registered ranges. Supply only approved content that can also be visible in
+ordinary recall. A trusted host authenticates the actor and grants access to
+one current-revision collection. A window is optional.
+
+```python
+from datetime import UTC, datetime
+from agent_memory import AgentMemory
+from agent_memory.domain import MemoryQuery
+from agent_memory.retrieval.census import CensusPolicy, CensusWindow
+from agent_memory.retrieval.evidence_research import EvidenceRequirement, QueryContract
+from agent_memory_postgres.census import PostgresCensusDelivery
+
+start = datetime(2026, 8, 1, tzinfo=UTC)
+window = CensusWindow(start, datetime(2026, 9, 1, tzinfo=UTC))
+policy = CensusPolicy("aug", "project", current_revisions=True, window=window)
+ledger = PostgresCensusDelivery(AgentMemory(memory, scope), policy)
+await ledger.register()
+await ledger.observe(source_id="job", revision=1, actor="host",
+                     occurred_at=start, content="project")
+auth = dict(actor="Lin", purpose="audit")
+await ledger.set_access(domain="aug", allowed=True, **auth)
+contract = QueryContract(
+    MemoryQuery(scope, "projects", request_id="report-1"),
+    (EvidenceRequirement("rows", "project", "enumeration", ("census",), "aug"),),
+    actor="Lin",
+)
+ticket = await ledger.prepare(contract, **auth)
+status = await ledger.commit(ticket, contract, **auth)
+```
+
+Retry an uncertain commit with the original ticket. A successful retry returns
+`already_registered` while its lease, permissions and inputs remain valid.
+New recovery IDs rotate the store ID and revoke all grants, preserving request
+history. Reauthorize explicitly after replay. Pin all inherited partitions,
+including empty ones. A ticket conveys no authority to send data elsewhere.
+
+The event header limit includes prior revisions and events outside the window.
+An incomplete collection cannot prove absence. The source protection check
+also traverses visible admission dependencies, independently of that limit.
+See the [PG contracts](../../tests/test_v8_postgres_census.py) for live tests.
 
 ## Durable semantic MemoryBlock search
 

@@ -6,31 +6,26 @@ authorizes a tool call or a network send. Only local metadata is committed.
 """
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from time import time_ns
 from uuid import uuid4
 
-from ..domain import MemoryChannel
-from .evidence_research import EvidenceResearchLoop
+from ..operations.restore_readiness import serving_write
+from .census import (
+    CensusTicket,
+    access_key,
+    check_ttl,
+    decision,
+    delivery_context,
+    prepare_attempt,
+    registration_status,
+    ticket_error,
+    valid_ticket as _valid_ticket,
+)
 from .evidence_research_adapters import SQLiteResearchBackend
-from .evidence_research_contracts import QueryContract, bounded_text, digest
+from .evidence_research_contracts import digest
 
-
-@dataclass(frozen=True, slots=True)
-class CensusTicket:
-    store_id: str
-    attempt_id: str
-    result_sha256: str
-
-
-def _valid_ticket(ticket):
-    return type(ticket) is CensusTicket and not any(
-        type(value) is not str or len(value) != length
-        or any(char not in "0123456789abcdef" for char in value)
-        for value, length in (
-            (ticket.store_id, 32), (ticket.attempt_id, 32), (ticket.result_sha256, 64),
-        )
-    )
+__all__ = ["CensusTicket", "SQLiteCensusDelivery"]
 
 
 def _initialize(db):
@@ -62,13 +57,6 @@ def _store(db):
     return row[0] if row else None
 
 
-def _access_key(scope, actor, purpose, domain):
-    bounded_text(actor, "actor", 128)
-    bounded_text(purpose, "purpose", 128)
-    bounded_text(domain, "domain", 128)
-    return digest(("census-access/1", scope.partition_key(), actor, purpose, domain))
-
-
 def _set_access(db, key, policy_hash, allowed):
     _initialize(db)
     db.execute(
@@ -90,18 +78,15 @@ class SQLiteCensusDelivery:
         self.scope = backend.bound_scope
 
     async def _transaction(self, callback, *args):
-        gate = self.backend.kernel.restore_readiness
-        async with self.backend.serving_access(self.scope):
-            async with self.backend.repository.unit_of_work() as uow:
-                await self.backend._check_restore_in_uow(uow)
-                result = await uow.run_sync(callback, *args)
-                if gate is not None:
-                    gate.confirm_active(self.backend.repository)
-                return result
+        async with (
+            self.backend.serving_access(self.scope),
+            serving_write(self.backend.repository) as uow,
+        ):
+            return await uow.run_sync(callback, *args)
 
     async def set_access(self, *, actor, purpose, domain, allowed):
         """Trusted administrative operation. A grant binds the exact registered policy."""
-        key = _access_key(self.scope, actor, purpose, domain)
+        key = access_key(self.scope, actor, purpose, domain)
         policy = self.backend.policies.get(domain)
         if type(allowed) is not bool or (allowed and (policy is None or not policy.restricted)):
             raise ValueError("invalid_census_grant")
@@ -109,21 +94,9 @@ class SQLiteCensusDelivery:
         await self._transaction(_set_access, key, spec, allowed)
 
     def _context(self, contract, actor, purpose):
-        if (type(contract) is not QueryContract or len(contract.requirements) != 1
-                or contract.query.scope != self.scope or self.scope != self.backend.bound_scope
-                or contract.actor != actor or contract.registered_question is not None
-                or contract.identity_review_sha256 is not None
-                or contract.query.known_at is not None or contract.query.valid_at is not None
-                or MemoryChannel.SEMANTIC not in contract.query.channels):
+        if self.scope != self.backend.bound_scope:
             raise ValueError("invalid_delivery_contract")
-        req = contract.requirements[0]
-        if (req.kind not in ("enumeration", "absence") or req.allowed_routes != ("census",)
-                or req.coverage_domain not in self.backend.policies
-                or not self.backend.policies[req.coverage_domain].restricted):
-            raise ValueError("restricted_census_required")
-        access = _access_key(self.scope, actor, purpose, req.coverage_domain)
-        request = digest(("census-request/1", self.scope.partition_key(), contract.query.request_id))
-        return request, access
+        return delivery_context(self.scope, self.backend.policies, contract, actor, purpose)
 
     def _resolve(self, db, contract, access, store):
         req = contract.requirements[0]
@@ -141,44 +114,31 @@ class SQLiteCensusDelivery:
                 or self.backend.policies.get(req.coverage_domain) != policy):
             return None
         receipt = batch.receipts[0]
-        if req.kind == "absence" and receipt.source_versions:
-            return None
-        answer = EvidenceResearchLoop._render(contract, None, {}, {req.id: receipt})
-        binding = digest((
-            "census-registration/1", store, access, grant[0], contract.fingerprint,
-            receipt.snapshot_sha256, receipt.evidence_keys,
-        ))
-        return binding, digest((binding, answer)), len(receipt.source_versions)
+        return decision(
+            contract, store, access, grant[0], receipt.snapshot_sha256, receipt.evidence_keys,
+            len(receipt.source_versions),
+        )
 
     async def prepare(self, contract, *, actor, purpose, ttl_seconds=60):
         """Return an opaque reference. Retries neither replace nor extend an attempt."""
-        if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 3600:
-            raise ValueError("invalid_delivery_ttl")
+        check_ttl(ttl_seconds)
         contract = deepcopy(contract)
         request, access = self._context(contract, actor, purpose)
         return await self._transaction(self._prepare, contract, request, access, ttl_seconds)
 
     def _prepare(self, db, contract, request, access, ttl):
         store = _store(db)
-        resolved = self._resolve(db, contract, access, store) if store else None
-        if resolved is None:
+        if not store:
             raise PermissionError("census_decision_unavailable")
-        binding, result, _ = resolved
+        resolved = self._resolve(db, contract, access, store)
         row = db.execute(
             "SELECT attempt_id,binding,result_sha256,issued_ns,expires_ns "
             "FROM research_delivery_attempts WHERE request_key=?", (request,),
         ).fetchone()
-        now = time_ns()
-        if row is not None:
-            if row[1] != binding or row[2] != result or not row[3] <= now < row[4]:
-                raise ValueError("delivery_request_already_used")
-            return CensusTicket(store, row[0], result)
-        attempt = uuid4().hex
-        db.execute(
-            "INSERT INTO research_delivery_attempts VALUES(?,?,?,?,?,?,NULL)",
-            (request, attempt, binding, result, now, now + ttl * 1_000_000_000),
-        )
-        return CensusTicket(store, attempt, result)
+        ticket, values = prepare_attempt(store, request, resolved, row, ttl, time_ns())
+        if values:
+            db.execute("INSERT INTO research_delivery_attempts VALUES(?,?,?,?,?,?,NULL)", values)
+        return ticket
 
     async def commit(self, ticket, contract, *, actor, purpose):
         """Return a status only. Re-check even a previously accepted request."""
@@ -193,24 +153,16 @@ class SQLiteCensusDelivery:
 
     def _validate(self, db, ticket, contract, request, access):
         store = _store(db)
-        if not store or store != ticket.store_id:
-            return "wrong_store", None, None
         row = db.execute(
-            "SELECT binding,result_sha256,issued_ns,expires_ns,registered_ns "
-            "FROM research_delivery_attempts "
-            "WHERE request_key=? AND attempt_id=?", (request, ticket.attempt_id),
-        ).fetchone()
-        if row is None or row[1] != ticket.result_sha256:
-            return "invalid_ticket", None, None
-        if not row[2] <= time_ns() < row[3]:
-            return "expired", None, None
+            "SELECT * FROM research_delivery_attempts WHERE request_key=?", (request,),
+        ).fetchone() if store else None
+        error = ticket_error(ticket, store, row, time_ns())
+        if error:
+            return error, None, None
         resolved = self._resolve(db, contract, access, store)
-        if resolved is None or resolved[:2] != (row[0], row[1]):
-            return "stale_decision", None, None
         now = time_ns()
-        if not row[2] <= now < row[3]:
-            return "expired", None, None
-        return ("already_registered" if row[4] is not None else "prepared"), resolved[2], now
+        status = registration_status(row, resolved, now)
+        return status, resolved[2] if resolved else None, now
 
     def _commit(self, db, ticket, contract, request, access):
         status, _, now = self._validate(db, ticket, contract, request, access)

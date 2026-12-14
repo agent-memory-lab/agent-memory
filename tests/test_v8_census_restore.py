@@ -735,6 +735,34 @@ class CensusRestoreTests(IsolatedAsyncioTestCase):
             ).fetchone()
             self.assertEqual(counts, (int(operation == "_commit"), 0))
 
+    async def test_changed_pin_rolls_back_new_range_before_activation(self):
+        from agent_memory.retrieval import sqlite_census_epochs as epochs
+
+        memory, backend, _ = await self._backup()
+        pins, streams = await self._export()
+        gate = SQLiteRestoreReadiness(lambda: pins, recovery_id="new-range")
+        await gate.begin(backend.repository)
+        self._attach(backend, gate)
+        await self._replay(gate, backend.repository, streams)
+        await gate.complete(backend.repository)
+        new = SQLiteResearchBackend.from_memory(
+            memory, census_policies=(SQLiteCensusPolicy("other", "other"),),
+        )
+        register = epochs.register_ranges
+
+        def change(*args, **kwargs):
+            register(*args, **kwargs)
+            del pins[self.scope]
+
+        with patch.object(epochs, "register_ranges", change):
+            with self.assertRaisesRegex(RetentionError, "purge_restore_pin_changed"):
+                await new.enable_census_epochs(self.scope)
+        self.assertEqual(new._census_keys, ())
+        with closing(sqlite3.connect(self.home / "backup.db")) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM research_census_epochs WHERE event_type='other'"
+            ).fetchone())
+
     async def test_pin_change_rolls_back_grant(self):
         await self._change_pin_during_write("_set_access")
 

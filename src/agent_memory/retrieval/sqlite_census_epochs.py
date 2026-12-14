@@ -5,10 +5,6 @@ use the native partition key, which must agree with the scope columns. No
 event IDs, bodies or answers are stored here. The counters survive erasure.
 """
 
-from contextlib import closing
-
-from .fact_lookup import visible_partitions
-
 _TABLE = """
 CREATE TABLE IF NOT EXISTS research_census_epochs (
     partition_key TEXT NOT NULL,
@@ -72,34 +68,25 @@ def _install(connection, table, expected):
             connection.execute(sql)
 
 
-def register_ranges(
-    repository, scope, event_types, *, revisions=False, restricted=False, recovery_generation=None,
-):
-    """Call during host setup, before issuing receipts. Repeatable across restarts."""
-    keys = tuple(sorted(visible_partitions(scope)))
-    with closing(repository._connect()) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        from ..operations.sqlite_restore_state import require_generation
-
-        require_generation(connection, recovery_generation)
-        connection.execute(_TABLE)
-        if restricted:
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS research_census_visible_events ON "
-                "events(partition_key, event_type, occurred_at, id) WHERE archived_at IS NULL"
-            )
-        if revisions:
-            from .sqlite_census_revisions import initialize
-
-            initialize(connection)
-            _install(connection, _REVISIONS, _REVISION_TRIGGERS)
-        _install(connection, "events", _TRIGGERS)
-        connection.executemany(
-            "INSERT INTO research_census_epochs(partition_key, event_type) VALUES (?, ?) "
-            "ON CONFLICT(partition_key, event_type) DO NOTHING",
-            ((key, kind) for key in keys for kind in event_types),
+def register_ranges(connection, keys, event_types, *, revisions=False, restricted=False):
+    """Install triggers and register ranges under the caller's write fence."""
+    connection.execute(_TABLE)
+    if restricted:
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS research_census_visible_events ON "
+            "events(partition_key, event_type, occurred_at, id) WHERE archived_at IS NULL"
         )
-    return keys
+    if revisions:
+        from .sqlite_census_revisions import initialize
+
+        initialize(connection)
+        _install(connection, _REVISIONS, _REVISION_TRIGGERS)
+    _install(connection, "events", _TRIGGERS)
+    connection.executemany(
+        "INSERT INTO research_census_epochs(partition_key, event_type) VALUES (?, ?) "
+        "ON CONFLICT(partition_key, event_type) DO NOTHING",
+        ((key, kind) for key in keys for kind in event_types),
+    )
 
 
 def versions(connection, keys, event_type, *, revisions=False):

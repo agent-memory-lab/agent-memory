@@ -66,7 +66,7 @@ def begin(db, generation):
 
 def require_covered_partitions(db, keys):
     # Registered empty ranges and inherited partitions are dependencies too.
-    for table in (*PARTITION_TABLES, "research_census_epochs"):
+    for table in (*PARTITION_TABLES, "research_census_epochs", "research_census_revisions"):
         if _exists(db, table) and any(
             row[0] not in keys for row in db.execute(f"SELECT DISTINCT partition_key FROM {table}")
         ):
