@@ -102,6 +102,7 @@ class FactSnapshot:
     history_rows_read: int = 0
     partial_reason: str | None = None
     source_quote: dict | None = None
+    registered_source: bool = False
 
 
 class FactGroupReader(Protocol):
@@ -237,6 +238,52 @@ def _value_binding(group, claim):
     return None
 
 
+def _registered_source(group, claim, row):
+    """Attest only the native registered write's exact field and original source.
+
+    Literal value binding alone cannot establish that a generic event really
+    describes the registered field. Keep this flag separate from source_quote:
+    existing point lookups may legitimately use other kinds of observations.
+    The database adapter supplies all columns from the same read snapshot.
+    """
+    if (
+        group.value_template is not None
+        or not group.claim_key
+        or claim.key != group.claim_key
+        or claim.provenance.extractor != "registered_fact"
+        or claim.provenance.source_event_ids != (row["id"],)
+        or row["partition_key"] != claim.scope.partition_key()
+        or not row["whole_source"]
+        or _value_binding(group, claim) != "literal_value"
+    ):
+        return False
+    event_type = group.correction_event_type(claim.scope) if claim.corrects_id else FACT_EVENT
+    if row["event_type"] != event_type:
+        return False
+    metadata = row["metadata_json"]
+    try:
+        if isinstance(metadata, str):
+            metadata = json.loads(
+                metadata, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+            )
+        if not isinstance(metadata, Mapping) or set(metadata) != {
+            "claim_key", "valid_from", "corrects_id"
+        }:
+            return False
+        start = datetime.fromisoformat(metadata["valid_from"])
+        if (
+            start.utcoffset() is None
+            or start != claim.valid_from
+            or metadata["claim_key"] != claim.key
+            or metadata["corrects_id"] != claim.corrects_id
+        ):
+            return False
+        payload = f"{event_type}:{claim.text}:{canonical_json(metadata)}"
+        return sha256(payload.encode("utf-8")).hexdigest() == row["content_hash"]
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return False
+
+
 def attach_source_quote(group, snapshot, row):
     from dataclasses import replace
 
@@ -246,6 +293,7 @@ def attach_source_quote(group, snapshot, row):
     start = row["position"] - 1
     return replace(
         snapshot,
+        registered_source=_registered_source(group, claim, row),
         source_quote={
             "source_event_id": row["id"],
             "event_content_hash": row["content_hash"],
