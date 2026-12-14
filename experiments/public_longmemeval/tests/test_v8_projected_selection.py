@@ -12,6 +12,15 @@ from experiments.public_longmemeval.tests.test_v8_blind_projection import bundle
 @pytest.fixture
 def replay(bundle, monkeypatch):
     root, queries, corpus, manifest, seal = bundle
+    # Make rank and turn arms genuinely differ, rather than checking a single
+    # candidate where every policy necessarily returns the same window.
+    for record in corpus:
+        record["sessions"].extend([
+            dict(source_id="session-0001", occurred_at="2025-01-02",
+                 turns=[dict(role="assistant", content="Other noise.")]),
+            dict(source_id="session-0002", occurred_at="2025-01-03",
+                 turns=[dict(role="user", content="When the project ended.")]),
+        ])
     digest = seal()
     trace_rows, matched_rows, reference = [], [], []
     expected = {}
@@ -57,6 +66,7 @@ def test_projected_freeze_matches_existing_arms_and_binds_digest(replay, monkeyp
     monkeypatch.setattr(selection.dev, "read_selected", forbidden)
     frozen, traced, paired = projected.freeze_projected(root, candidates, matched, manifest_sha256=digest)
     assert frozen["rows"] == expected
+    assert all(arms["rank"] != arms["turn"] for arms in frozen["rows"].values())
     assert len(traced) == 50 and len(paired) == 100
     assert frozen["projection_manifest_sha256"] == digest
     assert frozen["projection_runner_sha256"] == selection.sha(projected.__file__)
