@@ -78,7 +78,8 @@ async def _read_fact_group(conn, repository, scope, group, valid_at, known_at):
     claim = snapshot.claims[0]
     where, params = repository._visible_scope_clause(scope)
     cursor = await conn.execute(
-        "SELECT id, content_hash, strpos(content,%s) AS position, content=%s AS whole_source "
+        "SELECT id, content_hash, event_type, partition_key, metadata_json, "
+        "strpos(content,%s) AS position, content=%s AS whole_source "
         "FROM agent_memory_events "
         f"WHERE {where} "
         "AND archived_at IS NULL AND id=ANY(%s) AND strpos(content,%s)>0 "

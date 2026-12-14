@@ -86,7 +86,8 @@ def _read_fact_group(conn, repository, scope, group, valid_at, known_at):
     claim = snapshot.claims[0]
     where, params = repository._visible_scope_clause(scope)
     row = conn.execute(
-        "SELECT id, content_hash, instr(content,?) AS position, content=? AS whole_source "
+        "SELECT id, content_hash, event_type, partition_key, metadata_json, "
+        "instr(content,?) AS position, content=? AS whole_source "
         f"FROM events WHERE {where} "
         "AND archived_at IS NULL AND id IN (SELECT value FROM json_each(?)) "
         "AND instr(content,?)>0 ORDER BY whole_source DESC, id LIMIT 1",
