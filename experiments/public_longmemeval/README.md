@@ -373,3 +373,10 @@ metrics and per-case differences with the [development record](../../docs/design
 Timing and revision fields can change the raw artifact hashes. A changed pool or
 delivery fails the replay. Investigate drift before establishing any new reference.
 The experiment does not evaluate answers, authorize delivery or change defaults.
+
+To reproduce the separate synthetic date-conflict counterexample, run
+`python -m experiments.public_longmemeval.v8_day_selection`. The fixture supplies
+host-reviewed date bindings and eligible snapshots. It permutes window order
+within each snapshot and needs no public data. Keep these counts separate from
+LongMemEval results. They measure sensitivity to ordering under explicit
+assumptions about the host's input.
