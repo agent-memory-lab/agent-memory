@@ -84,8 +84,20 @@ def audit(prepared, candidates, matched, data, selections):
         cid = "case-" + stable(record["question_id"])[:24]
         if cid in selected:
             labels[cid] = labelled_turn_ranges(record)
+    clusters = {cid: sorted(source for source, ids in gold[cid]["original_source_map"].items()
+                            if set(gold[cid]["answer_source_ids"]).intersection(ids))
+                for cid in selected if not gold[cid]["abstention"] and not labels[cid][1] and labels[cid][0]}
+    result = score_cases(frozen, traced, paired, records, labels, gold, clusters)
+    return dict(schema="v8-development-whole-window-oracle/1", split="development",
+                **{k: v for k, v in frozen.items() if k not in ("rows", "schema")},
+                evaluator_sha256=sha(Path(__file__)), dataset_sha256=DATASET_SHA256,
+                selections_sha256=selected_hash, **result)
+
+
+def score_cases(frozen, traced, paired, records, labels, gold, clusters):
+    """Shared evaluator-only metric core for legacy and projected data."""
+    selected = set(frozen["rows"])
     excluded, cases = Counter(), []
-    clusters = {}
     for cid in sorted(selected):
         turns, unusable = labels[cid]
         if gold[cid]["abstention"] or unusable or not turns:
@@ -106,8 +118,6 @@ def audit(prepared, candidates, matched, data, selections):
         else:
             outcome = "feasible_but_incomplete"
         answer_ids = set(gold[cid]["answer_source_ids"])
-        clusters[cid] = sorted(source for source, ids in gold[cid]["original_source_map"].items()
-                               if answer_ids.intersection(ids))
         arms = {"native": paired[cid, dev.ARMS[1]], "bm25": paired[cid, dev.ARMS[0]]}
         for name, spans in frozen["rows"][cid].items():
             arms[name] = delivery(spans, windows)
@@ -120,11 +130,10 @@ def audit(prepared, candidates, matched, data, selections):
                           turns=total, candidate_full=available, whole_window_max=maximum,
                           required_windows=items_needed, required_tokens=tokens,
                           native_partial=sum(0 < h < n for h, n in native), scores=scores))
+    if not cases:
+        raise ValueError("no scoreable development cases")
     metrics = summarize(cases, clusters)
-    return dict(schema="v8-development-whole-window-oracle/1", split="development",
-                **{k: v for k, v in frozen.items() if k not in ("rows", "schema")},
-                evaluator_sha256=sha(Path(__file__)), dataset_sha256=DATASET_SHA256,
-                selections_sha256=selected_hash, cases=len(cases),
+    return dict(cases=len(cases),
                 labelled_turns=sum(c["turns"] for c in cases), excluded=dict(excluded),
                 outcomes=dict(Counter(c["outcome"] for c in cases)), metrics=metrics,
                 model_calls=0, answer_accuracy=None, quality_acceptance=False, per_case=cases)
