@@ -1439,6 +1439,11 @@ class PostgresMemoryRepository:
 
         return await read_fact_group(self, scope, group, valid_at, known_at)
 
+    async def read_fact_pair(self, scope, groups, *, valid_at, known_at):
+        from .fact_lookup import read_fact_pair
+
+        return await read_fact_pair(self, scope, groups, valid_at, known_at)
+
     async def bounded_legacy_claims(
         self, scope, *, limit, valid_at, known_at,
     ):
