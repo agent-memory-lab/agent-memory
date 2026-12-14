@@ -105,8 +105,11 @@ class PostgresMemoryUnitOfWork:
     question_page_contract = "project-question-scenario/1"
     derived_qualified_contract = "qualified-current-route/1"
 
-    def __init__(self, repository: PostgresMemoryRepository) -> None:
+    def __init__(
+        self, repository: PostgresMemoryRepository, *, restore_exclusive: bool = False,
+    ) -> None:
         self._repository = repository
+        self._restore_exclusive = restore_exclusive
         self._exit_stack: AsyncExitStack | None = None
         self.connection: Any = None
         self._admission_batch_times: dict[tuple[str, str], datetime] = {}
@@ -118,6 +121,17 @@ class PostgresMemoryUnitOfWork:
                 self._repository.pool.connection()
             )
             await self._exit_stack.enter_async_context(self.connection.transaction())
+            # Waiting for an advisory lock must not pin a pre-recovery snapshot.
+            # Caller-supplied pools/DSNs can default to REPEATABLE READ; native
+            # writes require a fresh statement snapshot after the lock is granted.
+            await self.connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            from .restore_state import lock
+
+            # Lock before namespace/row locks, including the first physical
+            # restore of a previously unmanaged store. Maintenance can still
+            # replay journals while pending; readiness is checked at serving
+            # boundaries and immediately before native mutations.
+            await lock(self.connection, exclusive=self._restore_exclusive)
         except BaseException as exc:
             # __aexit__ is not called when __aenter__ fails. Only unwind contexts
             # whose entry succeeded, including the borrowed connection on BEGIN
@@ -304,7 +318,7 @@ class PostgresMemoryUnitOfWork:
         cursor = await self.connection.execute(
             """
             SELECT id FROM agent_memory_claims
-            WHERE provenance_json -> 'source_event_ids' ? %s
+            WHERE archived_at IS NULL AND provenance_json -> 'source_event_ids' ? %s
             ORDER BY created_at
             """,
             (event_id,),
@@ -623,6 +637,17 @@ class PostgresMemoryUnitOfWork:
         from . import refresh_schedule as schedule
 
         await self.refresh_scheduler_lock(scope)
+        return await schedule.clock(self.connection)
+
+    async def purge_restore_clock(self, scopes):
+        """Read the global floor after the manifest's namespaces are prelocked.
+
+        Do not relax the single-namespace rule of ordinary scheduler mutations.
+        This read-only restore hook does not grant scheduler configuration access.
+        """
+        from . import refresh_schedule as schedule
+
+        await schedule.lock(self.connection, scopes[0])
         return await schedule.clock(self.connection)
 
     async def refresh_scheduler_config(self, limits):
@@ -1216,12 +1241,16 @@ class PostgresMemoryRepository:
         await self.pool.open()
         async with self.pool.connection() as connection:
             async with connection.transaction():
+                await connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 # Independent workers may initialize the same schema together.
                 # Replayed additive DDL can upgrade relation locks and deadlock;
                 # serialize this transaction before acquiring any table locks.
                 from .migration import SCHEMA_LOCK_PARAMS, SCHEMA_LOCK_SQL
 
                 await connection.execute(SCHEMA_LOCK_SQL, SCHEMA_LOCK_PARAMS)
+                from .restore_state import lock
+
+                await lock(connection, exclusive=True)
                 for migration in sorted(self._migrations_path.glob("*.sql")):
                     if migration.name == "002_pgvector.sql":
                         continue
@@ -1325,8 +1354,27 @@ class PostgresMemoryRepository:
         async with self.unit_of_work() as uow:
             return await consolidation_outbox.fail_cancellation(uow.connection, cancellation)
 
-    def unit_of_work(self) -> PostgresMemoryUnitOfWork:
-        return PostgresMemoryUnitOfWork(self)
+    def unit_of_work(self, *, restore_exclusive=False) -> PostgresMemoryUnitOfWork:
+        return PostgresMemoryUnitOfWork(self, restore_exclusive=restore_exclusive)
+
+    @staticmethod
+    def restore_generation(gate):
+        from .restore_readiness import PostgresRestoreReadiness
+
+        return gate.recovery_generation if type(gate) is PostgresRestoreReadiness else None
+
+    async def fence_restore_state(self, uow, generation):
+        from .restore_state import require_generation
+
+        if uow._repository is not self:
+            raise ValueError("restore fence requires the repository's own transaction")
+        return await require_generation(uow.connection, generation)
+
+    async def guard_restore_state(self, generation):
+        # A separate READ COMMITTED transaction checks current state rather
+        # than reusing a historical/REPEATABLE READ retrieval snapshot.
+        async with self.unit_of_work() as uow:
+            return await self.fence_restore_state(uow, generation)
 
     async def admission_records(self, scope: MemoryScope, *, slot_key: str | None = None):
         async with self.pool.connection() as connection:
@@ -1640,9 +1688,14 @@ class PostgresMemoryRepository:
         )[:limit]
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
-        async with self.pool.connection() as connection:
-            async with connection.transaction():
-                return await self._forget_on_connection(connection, request)
+        async with self.unit_of_work() as uow:
+            return await self._forget_on_connection(uow.connection, request)
+
+    async def guarded_forget(self, request: ForgetRequest) -> ForgetResult:
+        from agent_memory.operations.restore_readiness import serving_write
+
+        async with serving_write(self) as uow:
+            return await self._forget_on_connection(uow.connection, request)
 
     async def _artifact_dependency_rows(
         self, connection, scope, identities=None, *, tombstones=False, lock=False

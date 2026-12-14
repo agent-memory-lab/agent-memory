@@ -4,11 +4,19 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 from types import MappingProxyType
 from typing import Protocol
 
 from ..consolidation.admission import fact_slot_key
 from ..domain import Citation, Claim, MemoryBundle, MemoryScope, ScopeLevel, canonical_json
+
+FACT_EVENT = "agent.memory.registered-fact"
+CORRECTION_PREFIX = FACT_EVENT + ".correction."
+
+
+def is_fact_event(event_type: str) -> bool:
+    return event_type == FACT_EVENT or event_type.startswith(CORRECTION_PREFIX)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +46,13 @@ class FactGroup:
                 raise ValueError("ordinary claim group requires a non-reserved key")
         elif not (self.subject_id and self.predicate):
             raise ValueError("admitted fact group requires a subject and predicate")
+
+    def correction_event_type(self, scope: MemoryScope) -> str:
+        """Count corrections to this field without mixing unrelated fields."""
+        if not self.claim_key or self.value_template is not None:
+            raise ValueError("registered plain fact required")
+        identity = (scope.project(self.scope_level).partition_key(), self.claim_key)
+        return CORRECTION_PREFIX + sha256(canonical_json(identity).encode()).hexdigest()
 
     def key(self, scope: MemoryScope) -> str:
         return self.claim_key or fact_slot_key(

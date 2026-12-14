@@ -1,5 +1,13 @@
 # Agent Memory 设计版本索引
 
+## V8 研究架构 · 2026-12-13 修订
+
+**[下一代智能体记忆架构](AGENT_MEMORY_DESIGN_V8.0.0.md)** 按可信状态、证据选择、按需读取、经验学习四阶段实施。当前处于阶段 01。研究能力显式启用，保留正式设计登记、软件版本和默认策略。
+
+[需求与设计](v8.0.0/requirements.md) · [PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf) · [实施计划](v8.0.0/plan.md) · [任务台账](v8.0.0/task.md) · [版本清单](v8.0.0/manifest.json)
+
+## 已登记设计
+
 当前完整目标设计为 **[v7.0.0 统一架构与算法实施设计](AGENT_MEMORY_DESIGN_V7.0.0.md)**；
 最新加性运行合同为 **[v7.2.0 原文闭环、业务政策与高层演化](AGENT_MEMORY_DESIGN_V7.2.0.md)**，包含总体算法架构和数据流图。
 状态为 `PROPOSED_BASELINE`：设计正文冻结；B0–B6 的有界工程能力已交付，真实领域质量与全成本验收仍开放。

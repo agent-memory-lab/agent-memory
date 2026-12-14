@@ -9,13 +9,22 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from time import monotonic
+from types import MethodType
 from uuid import uuid4
 
 from ..domain import MemoryBundle, canonical_json
+from .census import count_text
 from .delivery_guard import delivery_evidence_key
+from .evidence_proof import (
+    ProvenResearchResult,
+    build_research_proof,
+    input_digest,
+    record_refs,
+    validate_proof_digest,
+)
 from .evidence_research_contracts import (
     CallAllowance,
     CoverageReceipt,
@@ -34,7 +43,10 @@ from .evidence_research_contracts import (
     TemporalResolution,
     digest,
 )
+from .identity_join import ReviewedDayJoinReader
 from .packing import token_estimate
+from .requirement_graph import EvidenceRequirementGraph
+from .temporal_join import DayJoinResolver
 
 
 def evidence_records(bundles):
@@ -125,7 +137,16 @@ class _Session:
             raise _Stop("callback_failed") from error
         if isinstance(result, (ReaderAssessment, ResearchPlan, RetrievalBatch)):
             if result.model_calls > models:
+                if stage == "reader" and models == 0:
+                    # Preserve the callback's reported usage for diagnostics;
+                    # a rejected over-budget call is not a successful answer.
+                    self.actual_models += result.model_calls
+                    self.unknown_usage += result.input_tokens is None or result.output_tokens is None
+                    self.known_input += result.input_tokens or 0
+                    self.known_output += result.output_tokens or 0
                 raise _Stop("unbudgeted_model_call")
+            if stage == "reader" and models == 0 and (result.input_tokens or result.output_tokens):
+                raise _Stop("inconsistent_model_free_usage")
             self.actual_models += result.model_calls
             if result.model_calls:
                 self.unknown_usage += result.input_tokens is None or result.output_tokens is None
@@ -168,9 +189,10 @@ class _Session:
         await self.call("decision_journal", lambda _: self.sink(record))
 
     def result(
-        self, status, reason, *, answer=None, records=(), receipts=(), missing=(), view=None
+        self, status, reason, *, answer=None, records=(), receipts=(), missing=(), view=None, proof=None
     ):
-        return ResearchResult(
+        result_type = ResearchResult if proof is None else ProvenResearchResult
+        return result_type(
             status=status,
             answer=answer,
             reason=reason,
@@ -186,7 +208,85 @@ class _Session:
             known_input_tokens=self.known_input,
             known_output_tokens=self.known_output,
             view_response=view,
+            **({"proof": proof} if proof is not None else {}),
         )
+
+
+def _reserve_waves(
+    contract, backend, *, planner=False, temporal_resolver=False, reader_model_calls=1,
+    verify_day_join=False,
+):
+    """Only open, current, native-only evidence acquisition is eligible.
+
+    The host opt-in promises that its adapter respects smaller search queries.
+    Never change census fingerprints, registered views, current-state delivery,
+    historical coordinates or the exact-reader packing contract.
+    """
+    query, limits = contract.query, contract.limits
+    temporal_calls = 2 if temporal_resolver and any(
+        r.kind == "temporal" for r in contract.requirements
+    ) else 0
+    return (
+        getattr(backend, "guard_reader_input", False) is True
+        and getattr(backend, "reader_budget", None) is None
+        and contract.registered_question is None
+        and query.valid_at is None and query.known_at is None
+        and not query.include_current_state
+        and limits.max_rounds > 1
+        and limits.max_calls >= 7 + 2 * int(planner) + temporal_calls + int(verify_day_join)
+        and limits.max_model_calls >= 2 * reader_model_calls + int(planner)
+        and query.token_budget >= 128 and query.limit >= 2
+        and limits.max_evidence_items >= 2
+        and len(contract.requirements) > 1
+        and all(r.kind in ("fact", "temporal") and r.allowed_routes == ("native",)
+                for r in contract.requirements)
+    )
+
+
+def _wave_contract(contract, records, *, initial, searches_left):
+    """Bound each search by residual *unique-evidence* budget.
+
+    Reserve half for a follow-up on the first wave; divide residual capacity
+    among remaining gaps in a later wave. The MemoryQuery floor is 64.
+    The outer contract remains authoritative for the reader and final guard.
+    """
+    tokens = contract.query.token_budget - sum(token_estimate(r.text) for r in records)
+    items = contract.limits.max_evidence_items - len(records)
+    if tokens < 64 or items < 1:
+        return None
+    divisor = 2 if initial else searches_left
+    return replace(contract, query=replace(
+        contract.query,
+        token_budget=min(tokens, max(64, tokens // divisor)),
+        limit=min(contract.query.limit, items, max(1, items // divisor)),
+    ))
+
+
+def _can_recover_wave(session, records, round_index, *, reader_model_calls=1):
+    """Admission for one append-only retry of the original open fact query.
+
+    These are lower bounds on work still required, not a promise that a
+    reader of the expanded evidence will fit the transport/time budget.
+    Session.call and the normal aggregate and delivery guards remain binding.
+    """
+    contract = session.contract
+    limits = contract.limits
+    # Search + input guard + reader + final guard, and two optional journal
+    # calls. No new planner/temporal call is needed for a successful fact retry.
+    minimum_calls = 4 + 2 * int(session.sink is not None)
+    minimum_transport = (
+        len(canonical_json((contract.fingerprint, contract.query.text)).encode())
+        + contract.query.token_budget + limits.reader_output_tokens
+    )
+    return (
+        all(req.kind == "fact" for req in contract.requirements)
+        and round_index + 1 < limits.max_rounds
+        and session.calls + minimum_calls <= limits.max_calls
+        and session.models + reader_model_calls <= limits.max_model_calls
+        and session.tokens + minimum_transport <= limits.max_reserved_tokens
+        and len(records) < limits.max_evidence_items
+        and sum(token_estimate(r.text) for r in records) < contract.query.token_budget
+    )
 
 
 class EvidenceResearchLoop:
@@ -196,6 +296,12 @@ class EvidenceResearchLoop:
     FinalizedEvidence. ``reader`` and optional ``planner`` are async callables
     accepting the contract, immutable record tuple and CallAllowance. A temporal
     resolver is trusted typed extraction; it does not call a language model.
+    The trusted host may explicitly set reader_model_calls=0 for a local,
+    deterministic reader that enforces the zero-model CallAllowance. This is
+    not a sandbox or a token/currency waiver. Planner and retrieval model
+    reservations, input/final guards and transport limits remain binding.
+    For compiled calendar joins, a separate day_join_verifier can bind the
+    operands and check the proposed result against the host's own witnesses.
     """
 
     def __init__(
@@ -207,7 +313,49 @@ class EvidenceResearchLoop:
         temporal_resolver=None,
         view=None,
         decision_sink=None,
+        reserve_research_budget=False,
+        reader_model_calls=1,
+        requirement_graph=None,
+        proof_context_sha256=None,
+        day_join_verifier=None,
+        identity_reader=None,
     ):
+        # A wrapped resolver must explicitly identify the independent review.
+        # Never let a missing binding downgrade a reviewed query to plain recall.
+        if (isinstance(temporal_resolver, MethodType)
+                and temporal_resolver.__func__ is ReviewedDayJoinReader.resolve):
+            owner = temporal_resolver.__self__
+            if identity_reader is not None and owner is not identity_reader:
+                raise ValueError("identity_reader_mismatch")
+            identity_reader = owner
+        if identity_reader is not None and type(identity_reader) is not ReviewedDayJoinReader:
+            raise ValueError("typed_identity_reader_required")
+        self.identity_reader = identity_reader
+        if day_join_verifier is not None and (
+            type(day_join_verifier) is not DayJoinResolver or temporal_resolver is None
+        ):
+            raise ValueError("day_join_verifier_requires_resolver_and_host_plan")
+        self.day_join_verifier = day_join_verifier
+        if requirement_graph is not None and (
+            type(requirement_graph) is not EvidenceRequirementGraph or planner is not None
+        ):
+            raise ValueError("host_requirement_graph_requires_no_external_planner")
+        if proof_context_sha256 is not None:
+            validate_proof_digest(proof_context_sha256)
+            if (requirement_graph is None or type(reader_model_calls) is not int
+                    or reader_model_calls != 0):
+                raise ValueError("proof_requires_deterministic_requirement_graph")
+        self.proof_context_sha256 = proof_context_sha256
+        self.requirement_graph = requirement_graph
+        if type(reserve_research_budget) is not bool:
+            raise ValueError("invalid_reserve_research_budget")
+        if type(reader_model_calls) is not int or reader_model_calls not in (0, 1):
+            raise ValueError("invalid_reader_model_calls")
+        if (reader_model_calls == 0
+                and getattr(backend, "guard_reader_input", False) is not True):
+            raise ValueError("deterministic_reader_requires_input_guard")
+        self._reader_model_calls = reader_model_calls
+        self.reserve_research_budget = reserve_research_budget
         self.backend, self.reader, self.planner = backend, reader, planner
         self.temporal_resolver, self.view, self.decision_sink = (
             temporal_resolver,
@@ -219,19 +367,64 @@ class EvidenceResearchLoop:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
+        verifier = self.day_join_verifier
+        if verifier is not None and verifier.plan.contract.fingerprint != contract.fingerprint:
+            raise ValueError("day_join_verifier_contract_mismatch")
+        graph = self.requirement_graph
+        proof_context = self.proof_context_sha256
+        processed_refs = {}
+        reader_input_digests = []
+        if graph is not None:
+            graph.validate_contract(contract)
         if (
             hasattr(self.backend, "bound_scope")
             and contract.query.scope != self.backend.bound_scope
         ):
             raise ValueError("research_scope_outside_memory")
+        reader_model_calls = self._reader_model_calls
+        if (reader_model_calls == 0
+                and getattr(self.backend, "guard_reader_input", False) is not True):
+            raise ValueError("deterministic_reader_requires_input_guard")
         session = _Session(contract, self.decision_sink)
+        if graph is not None:
+            session.events.append(ResearchEvent("requirement_graph", graph.fingerprint))
+        if reader_model_calls == 0:
+            session.events.append(ResearchEvent("reader_model_budget", "host_declared_zero"))
         bundles, receipts, records = [], [], ()
         requirements = {r.id: r for r in contract.requirements}
         missing = tuple(requirements)
         try:
+            final_guard = getattr(self.backend, "finalize", None)
+            guard_options = {}
+            if contract.identity_review_sha256 is not None or self.identity_reader is not None:
+                reader = self.identity_reader
+                final_guard = getattr(self.backend, "finalize_reviewed", None)
+                if (reader is None or not callable(final_guard)
+                        or getattr(self.backend, "guard_reader_input", False) is not True):
+                    raise _Stop("identity_guard_unavailable")
+                if reader.reviewed.plan.contract.fingerprint != contract.fingerprint:
+                    raise _Stop("identity_guard_mismatch")
+                guard_options = {
+                    "reviewed": reader.reviewed, "catalog": reader.catalog, "store": reader.store,
+                }
+
+            require_census = getattr(self.backend, "requires_census_route", None)
+            restricted = (
+                (callable(require_census) and require_census(contract))
+                or any(r.allowed_routes == ("census",) for r in contract.requirements)
+            )
+            if restricted and (
+                len(contract.requirements) != 1 or contract.registered_question is not None
+                or contract.requirements[0].allowed_routes != ("census",)
+                or contract.requirements[0].kind not in ("enumeration", "absence")
+            ):
+                raise _Stop("restricted_census_contract_required")
+            historical = contract.query.valid_at is not None or contract.query.known_at is not None
             if contract.registered_question is not None:
                 if self.view is None:
                     return session.result("partial", "registered_view_unavailable", missing=missing)
+                if historical and getattr(self.view, "supports_history", False) is not True:
+                    raise _Stop("historical_view_unsupported")
                 # Registered questions never fall through to weaker general recall.
                 response = await session.call(
                     "registered_view", lambda a: self._read_view(contract, a)
@@ -242,32 +435,74 @@ class EvidenceResearchLoop:
                     view=response,
                     missing=missing,
                 )
-            if (
-                contract.query.valid_at is not None or contract.query.known_at is not None
-            ) and not getattr(self.backend, "supports_history", False):
+            if historical and getattr(self.backend, "supports_history", False) is not True:
                 return session.result("partial", "historical_research_unsupported", missing=missing)
 
-            pending = (None,)
+            budgeted = self.reserve_research_budget and _reserve_waves(
+                contract, self.backend, planner=self.planner is not None,
+                temporal_resolver=self.temporal_resolver is not None,
+                reader_model_calls=reader_model_calls, verify_day_join=verifier is not None,
+            )
+            if self.reserve_research_budget:
+                session.events.append(ResearchEvent(
+                    "wave_budget", "enabled" if budgeted else "ineligible_legacy"
+                ))
+            # Bounded censuses must not leak unconstrained first-wave text to
+            # either a reader or a decision sink. Never widen on a missing row.
+            pending = (
+                (EvidenceGap(contract.requirements[0].id, "census"),)
+                if restricted else (None,)
+            )
             attempted = set()
+            recovery_used = False
+            recovery_pending = False
             for round_index in range(contract.limits.max_rounds):
+                recovering = recovery_pending
+                recovery_pending = False
                 before = {r.key for r in records}
                 before_receipts = {r.signature for r in receipts}
-                for gap in pending:
+                for gap_index, gap in enumerate(pending):
                     requirement = requirements[gap.requirement_id] if gap else None
                     route = gap.route if gap else "native"
+                    search_contract = contract
+                    if budgeted and recovering:
+                        # Use the original query and full original cap exactly
+                        # once. The unique union must still fit the global cap;
+                        # never drop previously observed inputs to make room.
+                        session.events.append(ResearchEvent(
+                            "wave_recovery", "original_query_full_cap"
+                        ))
+                    elif budgeted:
+                        search_contract = _wave_contract(
+                            contract, records, initial=round_index == 0,
+                            searches_left=len(pending) - gap_index,
+                        )
+                        if search_contract is None:
+                            session.events.append(ResearchEvent(
+                                "wave_budget", "context_capacity_exhausted"
+                            ))
+                            # Fresh evidence may already support the other gaps.
+                            # Assess it before ending; do not mark unrun routes tried.
+                            if before != {r.key for r in records}:
+                                break
+                            raise _Stop("evidence_budget_exhausted")
+                        session.events.append(ResearchEvent(
+                            "wave_budget",
+                            f"tokens={search_contract.query.token_budget};items={search_contract.query.limit}",
+                        ))
                     batch = await session.call(
                         "retrieve_" + route,
-                        lambda a, r=requirement, p=route: self.backend.search(
-                            contract,
+                        lambda a, r=requirement, p=route, c=search_contract: self.backend.search(
+                            c,
                             r,
                             p,
                             a,
                         ),
                         inputs=(
-                            contract.fingerprint,
+                            search_contract.fingerprint,
                             requirement.search_text if requirement else contract.query.text,
                         ),
-                        output=contract.query.token_budget,
+                        output=search_contract.query.token_budget,
                         models=1
                         if route == "semantic" and getattr(self.backend, "semantic_model_calls", 0)
                         else 0,
@@ -276,10 +511,21 @@ class EvidenceResearchLoop:
                         raise _Stop("invalid_retrieval_batch")
                     if type(batch.receipts) is not tuple or len(batch.receipts) > 1:
                         raise _Stop("invalid_coverage_receipts")
+                    if budgeted:
+                        # A search-local fingerprint cannot authorize closed coverage.
+                        if batch.receipts:
+                            raise _Stop("unexpected_wave_coverage_receipt")
+                        local = evidence_records((batch.bundle,))
+                        if (len(local) > search_contract.query.limit
+                                or sum(token_estimate(r.text) for r in local)
+                                > search_contract.query.token_budget):
+                            raise _Stop("bounded_search_contract_exceeded")
                     if batch.partial_reason:
                         session.events.append(
                             ResearchEvent("retrieve_" + route, batch.partial_reason)
                         )
+                    if restricted and (batch.partial_reason or not batch.receipts):
+                        raise _Stop("restricted_census_unavailable")
                     fresh = evidence_records((*bundles, batch.bundle))
                     if (
                         len(fresh) > contract.limits.max_evidence_items
@@ -306,9 +552,34 @@ class EvidenceResearchLoop:
                     and before == {r.key for r in records}
                     and before_receipts == {r.signature for r in receipts}
                 ):
+                    if budgeted and not recovery_used and _can_recover_wave(
+                        session, records, round_index, reader_model_calls=reader_model_calls
+                    ):
+                        recovery_used = True
+                        recovery_pending = True
+                        pending = (None,)
+                        session.events.append(ResearchEvent(
+                            "wave_recovery", "scheduled_after_no_progress"
+                        ))
+                        continue
                     raise _Stop("no_new_evidence")
                 await session.record("evidence", "acquired", records)
-                await self._guard_model_input(session, "reader", records, bundles, receipts)
+                await self._guard_model_input(
+                    session, "reader", records, bundles, receipts,
+                    finalize=final_guard, guard_options=guard_options,
+                    required=reader_model_calls == 0,
+                )
+                # Every wave presents cumulative inputs. A reader can use even
+                # uncited text, independently of whether it emits a proof.
+                try:
+                    current_refs = dict(record_refs(records))
+                    if any(current_refs.get(k) != v for k, v in processed_refs.items()):
+                        raise ValueError("processing_record_changed")
+                    processed_refs = current_refs
+                    if proof_context is not None:
+                        reader_input_digests.append(input_digest(records))
+                except ValueError as error:
+                    raise _Stop("invalid_processing_lineage") from error
                 assessment = await session.call(
                     "reader",
                     lambda a, records=records: self.reader(
@@ -316,12 +587,14 @@ class EvidenceResearchLoop:
                     ),
                     inputs=(contract.reader_view(), tuple(asdict(r) for r in records)),
                     output=contract.limits.reader_output_tokens,
-                    models=1,
+                    models=reader_model_calls,
                     overhead=getattr(self.reader, "input_overhead_bytes", 0),
                 )
                 if type(assessment) is not ReaderAssessment:
                     raise _Stop("invalid_reader_assessment")
                 support = self._support(assessment, requirements, records)
+                if graph is not None:
+                    support = graph.ready_support(contract, support)
                 temporal = await self._resolve_temporal(session, requirements, records, support)
                 receipt_ids = {r.requirement_id for r in receipts}
                 missing = tuple(
@@ -333,21 +606,31 @@ class EvidenceResearchLoop:
                     or r.kind == "temporal"
                     and r.id not in temporal
                 )
+                if graph is not None:
+                    missing = graph.propagate_missing(contract, missing, support, temporal)
                 if not missing:
+                    if verifier is not None:
+                        verified = await session.call(
+                            "day_join_verification",
+                            lambda a: verifier.verify(
+                                deepcopy(contract), deepcopy(records), support, temporal, a
+                            ),
+                        )
+                        if verified is not True:
+                            raise _Stop("day_join_verification_failed")
                     await session.record(
                         "delivery_candidate", "ready_for_final_validation", records
                     )
                     finalized = await session.call(
                         "final_guard",
-                        lambda a: self.backend.finalize(
-                            contract,
-                            tuple(bundles),
-                            tuple(receipts),
-                            a,
+                        lambda a: final_guard(
+                            contract, tuple(bundles), tuple(receipts), a, **guard_options
                         ),
                         final=True,
                     )
                     # No model, journal or other external await after this boundary.
+                    if guard_options and finalized is None:
+                        raise _Stop("identity_changed_before_delivery")
                     if type(finalized) is not FinalizedEvidence:
                         raise _Stop("invalid_final_guard")
                     if (
@@ -386,9 +669,29 @@ class EvidenceResearchLoop:
                             return session.result(
                                 "partial", "closed_world_condition_unsatisfied", missing=(req.id,)
                             )
+                    try:
+                        final_refs = dict(record_refs(final_records))
+                    except ValueError as error:
+                        raise _Stop("processing_evidence_changed_before_delivery") from error
+                    if final_refs != processed_refs:
+                        return session.result(
+                            "partial",
+                            "processing_evidence_changed_before_delivery",
+                            missing=tuple(requirements),
+                        )
                     answer = self._render(contract, assessment, temporal, valid)
                     if not answer.strip():
                         raise _Stop("empty_answer")
+                    proof = None
+                    if proof_context is not None:
+                        try:
+                            proof = build_research_proof(
+                                contract, graph, proof_context, answer=answer, records=final_records,
+                                support=support, temporal=temporal, reader_input_digests=reader_input_digests,
+                                attempt_id=session.attempt_id, guard_call_id=session.events[-1].call_id,
+                            )
+                        except ValueError as error:
+                            raise _Stop("invalid_delivery_proof") from error
                     session.events.append(
                         ResearchEvent(
                             "delivery", "validated", evidence_keys=tuple(sorted(final_keys))
@@ -400,19 +703,33 @@ class EvidenceResearchLoop:
                         answer=answer,
                         records=final_records,
                         receipts=tuple(valid.values()),
+                        proof=proof,
                     )
+                if restricted:
+                    raise _Stop("restricted_census_incomplete")
                 if round_index + 1 == contract.limits.max_rounds:
                     raise _Stop("round_budget_exhausted")
                 gaps = assessment.gaps
+                if graph is not None:
+                    # Validate any reader proposal but use the host graph's
+                    # bounded searchable frontier rather than query derived nodes.
+                    self._gaps(gaps, requirements, missing)
+                    pending = graph.next_gaps(contract, missing, attempted)
+                    if not pending:
+                        raise _Stop("dependency_frontier_exhausted")
+                    continue
                 if self.planner is not None:
-                    await self._guard_model_input(session, "planner", records, bundles, receipts)
+                    await self._guard_model_input(
+                        session, "planner", records, bundles, receipts,
+                        finalize=final_guard, guard_options=guard_options,
+                    )
                     plan = await session.call(
                         "planner",
                         lambda a, assessment=assessment, records=records: self.planner(
                             deepcopy(contract), deepcopy(assessment), deepcopy(records), a
                         ),
                         inputs=(
-                            asdict(contract),
+                            contract.payload(),
                             asdict(assessment),
                             tuple(asdict(r) for r in records),
                         ),
@@ -451,13 +768,22 @@ class EvidenceResearchLoop:
         async with gate(contract.query.scope):
             return await self.view.read(contract, allowance)
 
-    async def _guard_model_input(self, session, stage, records, bundles, receipts):
-        if not getattr(self.backend, "guard_reader_input", False):
+    async def _guard_model_input(
+        self, session, stage, records, bundles, receipts, *, finalize, guard_options, required=False
+    ):
+        enabled = getattr(self.backend, "guard_reader_input", False)
+        if required and enabled is not True:
+            raise _Stop("deterministic_reader_requires_input_guard")
+        if not enabled:
             return
         checked = await session.call(
             stage + "_input_guard",
-            lambda a: self.backend.finalize(session.contract, tuple(bundles), tuple(receipts), a),
+            lambda a: finalize(
+                session.contract, tuple(bundles), tuple(receipts), a, **guard_options
+            ),
         )
+        if guard_options and checked is None:
+            raise _Stop("identity_changed_before_" + stage)
         if type(checked) is not FinalizedEvidence:
             raise _Stop("invalid_" + stage + "_input_guard")
         if (evidence_records(checked.bundles) != records
@@ -509,6 +835,8 @@ class EvidenceResearchLoop:
                 raise _Stop("uncited_reader_support")
             support[use.requirement_id] = use.evidence_keys
         EvidenceResearchLoop._gaps(assessment.gaps, requirements, tuple(requirements))
+        if any(gap.requirement_id in support for gap in assessment.gaps):
+            raise _Stop("contradictory_reader_assessment")
         return support
 
     @staticmethod
@@ -534,13 +862,8 @@ class EvidenceResearchLoop:
             return assessment.answer
         values = []
         for req in contract.requirements:
-            if req.kind == "enumeration":
-                value = (
-                    f"{len(receipts[req.id].source_versions)} recorded rows "
-                    f"in {req.coverage_domain}."
-                )
-            elif req.kind == "absence":
-                value = f"No recorded rows in {req.coverage_domain}."
+            if req.kind in ("enumeration", "absence"):
+                value = count_text(req, len(receipts[req.id].source_versions))
             elif req.kind == "temporal":
                 result = temporal[req.id]
                 value = ("Approximately: " if result.approximate else "") + result.value

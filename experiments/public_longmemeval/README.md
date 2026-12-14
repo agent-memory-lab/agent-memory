@@ -319,3 +319,24 @@ The optional `replay_qa --execute` harness currently requires POSIX private
 credential-file permissions. It refuses paid execution on Windows before loading
 run files or credentials; `prepare`, `--offline` and `qa_report` remain portable.
 This restriction does not apply to the separate Windows HTTPS runner above.
+
+## V8 input inventory
+
+Run from the repository root. A protocol-only check validates the pinned manifest,
+neutral case IDs, split membership and ordering. It leaves missing inputs unverified.
+
+```bash
+python -m experiments.public_longmemeval.v8_preflight
+python -m experiments.public_longmemeval.v8_preflight --require-inputs \
+  --data "$LONGMEMEVAL_FILE" --prepared "$BLIND_DIRECTORY" \
+  --candidates "$CANDIDATE_FILE" --candidates-sha256 "$FROZEN_CANDIDATE_SHA256" \
+  --ledger "$COST_FILE" --ledger-sha256 "$FROZEN_COST_SHA256"
+```
+
+Obtain both additional digests from an independent, previously frozen record.
+The command hashes input bytes and checks the prepared blind files against the
+repository protocol. It neither parses benchmark answers nor opens the separate
+evaluator gold file. A supplied invalid input exits with code 2. Strict mode also
+exits with code 2 for missing inputs. A complete set of matching digests only
+establishes byte identity. Candidate parity, prior expenditure, historical controls
+and quality still require separate verification. This command never starts a run.

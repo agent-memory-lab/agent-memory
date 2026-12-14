@@ -266,18 +266,24 @@ def test_planner_cannot_dispatch_without_reserving_delivered_evidence_body():
 def test_token_limit_and_timeout_do_not_retry_or_disclose_unvalidated_evidence(tmp_path):
     async def run():
         calls = []
+        cancelled = asyncio.Event()
 
         async def reader(c, records, allowance):
             calls.append(allowance)
-            await asyncio.sleep(0.1)
-            return ReaderAssessment()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
 
         async with sqlite_research(tmp_path / "memory.db", reader) as loop:
             result = await loop.answer(contract(limits=ResearchLimits(max_reserved_tokens=64)))
             assert result.reason == "token_budget_exhausted" and result.calls == 0
-            result = await loop.answer(contract(limits=ResearchLimits(max_elapsed_ms=50)))
+            # The former 50 ms mixed SQLite setup cost with callback cancellation.
+            # Allow setup to finish; this is a cancellation test, not a latency SLO.
+            result = await loop.answer(contract(limits=ResearchLimits(max_elapsed_ms=1000)))
             assert result.reason == "deadline_exceeded" and result.answer is None
         assert len(calls) == 1 and result.calls == 3
+        assert cancelled.is_set()
 
     asyncio.run(run())
 

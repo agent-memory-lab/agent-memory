@@ -121,6 +121,10 @@ fixture when configured; a skipped PostgreSQL case is not live-backend validatio
 
 ## Serving a restored native database
 
+For the V8 SQLite recovery lifecycle, use [`SQLiteRestoreReadiness`](design/v8.0.0/requirements.md). Keep the backup offline, call `begin` with a fresh recovery ID retained outside the backup, replay every pinned partition, then call `complete` and explicitly grant current census access. This also persists a serving barrier and invalidates the backup's census tickets. All serving processes must retain the matching gate after recovery. The checkpoint-only gate below does not declare a new recovery generation or revoke restored census grants. After offline recovery, start [MCP](../packages/mcp-server/README.md#serving-a-restored-sqlite-database) with both `--restore-checkpoints` and `--restore-recovery-id`. The CLI never performs recovery or grants permissions.
+
+A targeted deletion must correspond to an archived row or a native deletion tombstone in the same partition. A journal can contain a revision written and erased after the backup was taken. Its ID cannot recover its source key. In that case `purge_restore_identity_missing` keeps the instance offline even after successful replay. Restore a backup covering the revision or its deletion record, then repeat recovery with a fresh external ID. An unknown target, including a prior no-op deletion, can also block activation. Do not drop the journal entry to force readiness.
+
 Configure `RestoreReadiness` on the native kernel and on each `MemoryHost` that dispatches restored work. Its synchronous `latest` function must read one fresh, atomically published manifest from trusted storage outside the content backup. Map each exact writer scope to its latest stream checkpoint. Include every partition that can contribute evidence to the serving instance, including parent scopes and originating sessions. The manifest is deployment authority and must be complete.
 
 ```python

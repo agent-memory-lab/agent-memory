@@ -1,0 +1,38 @@
+{
+  "schema": "agent-memory-v8-offline-preflight/1",
+  "date": "2026-12-13",
+  "python": "3.13.5",
+  "command": "python3.13 -m experiments.public_longmemeval.v8_preflight",
+  "exit_code": 0,
+  "strict_missing_inputs_exit_code": 2,
+  "output": {
+    "cohorts": {
+      "development": 50,
+      "holdout": 450,
+      "smoke": 10
+    },
+    "dataset_revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+    "historical_controls_reproduced": false,
+    "input_hashes": {
+      "blind": "not_supplied",
+      "candidates": "not_supplied",
+      "ledger": "not_supplied",
+      "raw": "not_supplied"
+    },
+    "input_hashes_verified": false,
+    "manifest_sha256": "1b051474726327bdf3c11e080e68e0a6b960980b049d4cc577805f574e8b579f",
+    "model_calls": 0,
+    "protocol_verified": true,
+    "quality_acceptance": false,
+    "schema": "v8-input-inventory/1"
+  },
+  "test_command": "python3.13 -X warn_default_encoding -W error::EncodingWarning -W error::ResourceWarning -m pytest -q experiments/public_longmemeval/tests",
+  "pytest": {
+    "passed": 201,
+    "skipped": 2,
+    "failed": 0,
+    "new_preflight_tests_included": 11,
+    "skip_reason": "Optional full public data absent"
+  },
+  "phase_acceptance": false
+}

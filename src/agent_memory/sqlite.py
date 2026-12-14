@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -250,7 +250,8 @@ class SQLiteMemoryUnitOfWork:
 
     async def claim_ids_for_event(self, event_id: str) -> Sequence[str]:
         rows = self.connection.execute(
-            "SELECT claim_id FROM claim_sources WHERE event_id = ? ORDER BY rowid",
+            """SELECT s.claim_id FROM claim_sources s JOIN claims c ON c.id = s.claim_id
+               WHERE s.event_id = ? AND c.archived_at IS NULL ORDER BY s.rowid""",
             (event_id,),
         ).fetchall()
         return tuple(row["claim_id"] for row in rows)
@@ -664,6 +665,16 @@ class SQLiteMemoryUnitOfWork:
         from .operations import sqlite_refresh_schedule as schedule
 
         await self.refresh_scheduler_lock(scope)
+        return schedule.clock(self.connection)
+
+    async def purge_restore_clock(self, scopes):
+        """Read the singleton floor after restore verification prelocks all scopes.
+
+        Keep ordinary scheduler operations restricted to one namespace. Recovery
+        only reads this clock and already holds the native SQLite write lock.
+        """
+        from .operations import sqlite_refresh_schedule as schedule
+
         return schedule.clock(self.connection)
 
     async def refresh_scheduler_config(self, limits):
@@ -1885,6 +1896,31 @@ class SQLiteMemoryRepository:
         return SQLiteMemoryUnitOfWork(self)
 
     @staticmethod
+    def restore_generation(gate):
+        from .operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+
+        return gate.recovery_generation if type(gate) is SQLiteRestoreReadiness else None
+
+    async def fence_restore_state(self, uow, generation):
+        from .operations.sqlite_restore_state import require_generation
+
+        if uow._repository is not self:
+            raise ValueError("restore fence requires the repository's own transaction")
+        return await uow.run_sync(require_generation, generation)
+
+    async def guard_restore_state(self, generation):
+        """Native serving check; recovery maintenance uses the raw UoW separately."""
+        from .operations.sqlite_restore_state import require_generation
+
+        def read():
+            # A boundary check need not acquire a write lock on normal reads.
+            # Census writes/registration additionally check inside their own UoW.
+            with closing(self._connect()) as connection:
+                return require_generation(connection, generation)
+
+        return await asyncio.to_thread(read)
+
+    @staticmethod
     def _admission_publication_time(
         connection: sqlite3.Connection, scope: MemoryScope
     ) -> str:
@@ -2620,6 +2656,12 @@ class SQLiteMemoryRepository:
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
         async with self.unit_of_work() as uow:
+            return await uow.run_sync(self._forget_on_connection, request)
+
+    async def guarded_forget(self, request: ForgetRequest) -> ForgetResult:
+        from .operations.restore_readiness import serving_write
+
+        async with serving_write(self) as uow:
             return await uow.run_sync(self._forget_on_connection, request)
 
     def _forget_admission_records(

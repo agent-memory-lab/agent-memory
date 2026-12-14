@@ -182,12 +182,17 @@ Observation 是可供 L2/L3 使用的派生构件，L1 也直接参与检索。�
 
 | 示例 | 可以观察的行为 | 依赖 |
 | --- | --- | --- |
+| [V8 MVP](examples/v8_mvp.py) | 更正历史事实、核对两次回答的来源，仅向复核员交付更正次数 | Core |
 | [基础记忆](examples/quickstart.py) | 写入偏好、检索当前状态与来源 | Core |
 | [贡献级更正](examples/contribution_memory.py) | 旧状态终止、新值成立与来源擦除分别生效 | Core |
 | [条件 Observation](examples/derived_contextual_observation.py) | 项目 A 的中文偏好保留条件、例外与原话支持 | Core + SDK |
 | [查询与控制权限](examples/derived_controls.py) | 显式查询定义、有期限本地授权和只读交付 | Core + SDK |
 | [单请求分批发布](examples/publication_batches.py) | 一个来源分两次发布，独立闭合并核对索引覆盖 | Core + SDK |
 | [备份删除回放](examples/purge_restore.py) | 离线旧备份回放权威删除日志，保留未删除来源 | Core |
+
+运行 `python examples/v8_mvp.py` 体验注册事实。示例使用临时 SQLite 库。宿主查询同一业务日，按当时和今天的认知分别得到 A 和 B。复核员看到一次更正，撤权后无法再读。
+
+以下贡献级更正示例展示擦除来源的效果。
 
 ```bash
 python examples/contribution_memory.py

@@ -1,0 +1,91 @@
+{
+  "schema": "agent-memory-v8-postgres-restore-validation/1",
+  "recorded_at": "2026-12-14T09:21:39.500790+08:00",
+  "base_commit": "c98bfb2b05fd420ae90c9e077cca9d6294a56932",
+  "python": "3.13.5 (main, Aug 10 2026, 12:06:59) [GCC 14.2.0]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "dependency_versions": {
+    "pytest": "8.4.2",
+    "psycopg": "3.3.10",
+    "psycopg-pool": "3.3.4",
+    "agent-memory": "0.1.2",
+    "agent-memory-postgres": "0.1.2"
+  },
+  "database": {
+    "postgres": "16.2",
+    "pgvector": "0.6.2",
+    "environment": "isolated temporary cloud test instance",
+    "real_pg_dump": true,
+    "external_production_database": false
+  },
+  "command": [
+    "python3.13",
+    "-m",
+    "pytest",
+    "-o",
+    "addopts=",
+    "-q",
+    "--tb=short",
+    "tests/test_v8_postgres_restore.py",
+    "tests/test_v8_restore_kernel_guard.py",
+    "tests/test_v8_restore_worker_guard.py",
+    "tests/test_v8_restore_dispatch.py",
+    "tests/test_v8_census_restore.py",
+    "tests/test_restore_readiness.py",
+    "packages/postgres/tests/test_uow_lifecycle.py",
+    "--junitxml=../f24.xml"
+  ],
+  "required_environment": [
+    "AGENT_MEMORY_TEST_POSTGRES_DSN (test database only)",
+    "AGENT_MEMORY_ONTOLOGY_TEST_DSN (test database only)",
+    "pg_dump/psql matching the test server on PATH"
+  ],
+  "combined": {
+    "tests": 122,
+    "skipped": 0,
+    "errors": 0,
+    "failures": 0,
+    "passed": 122,
+    "seconds": 33.62,
+    "started_at": "2026-12-14T09:21:05.880790+08:00",
+    "junit_sha256": "453ec30fc7bd2730524fcbe100ea89831c419e2a40339f7a2184beb31de7f024"
+  },
+  "source_sha256": {
+    "packages/postgres/migrations/026_restore_barrier.sql": "3df7ad025ea236eac06247d814b43dad3f1da2e72890e2d0058ff31d62289962",
+    "packages/postgres/src/agent_memory_postgres/__init__.py": "11f25696583dc9b71cc22f54127f5d0b59e3530fc6bccde7729a5a1af0d5e479",
+    "packages/postgres/src/agent_memory_postgres/admission.py": "2d523d43d731ad1e4d865c9104fc60bf44515ae8c04f99bd70149fe03f4286b5",
+    "packages/postgres/src/agent_memory_postgres/repository.py": "7f6bced5ce61439402713a366d4c823259dd77dbd72b308ca4948a46fa4f9a5a",
+    "packages/postgres/src/agent_memory_postgres/restore_readiness.py": "f0238b2c34bcdc4459e0e92834c7086f5ae171a524ceaea04f8b2d7b2b548b0a",
+    "packages/postgres/src/agent_memory_postgres/restore_state.py": "61e340c72d3eda7123569ec4f8177cd1c73c1c97bb6b13044309a47fd11aeb3e",
+    "packages/postgres/tests/test_uow_lifecycle.py": "b46064f46951973b6d9e7f3cfb0c80617458c9bbf3576465f5b6226dad89e3f0",
+    "src/agent_memory/kernel.py": "6116c3876c527becb7c309c9d6cd55ff79eb3ca456f16f0ab22a8ef219cca6d7",
+    "src/agent_memory/operations/extraction_worker.py": "7f49f6de8c850550d73ddffb2a8d3699ad657f6c6ec06bae953bde15aa6fb0ad",
+    "src/agent_memory/operations/memory_host.py": "386f2d404b0d11832e08d9844432922d9622fd9f5bd0054d97aa45ff41da8c72",
+    "src/agent_memory/operations/purge_restore.py": "71dc880ea6e5a6c5c624533ca06d238a6062abd8949ad3864ae4c4ff86bcf4fc",
+    "src/agent_memory/operations/refresh_host.py": "fd5858bd0bfc106da8f3959a4f4430a499d3e22bd2dcba3e0ca1cba61ef00dd6",
+    "src/agent_memory/operations/restore_readiness.py": "5f3f27bdc23000d5090f1c4956f37ff778b084634e0abb16d00eb85227dec069",
+    "src/agent_memory/operations/sqlite_restore_readiness.py": "7cd33352f5168b7ca585f2d5c926b3a9d753cc152da876855d1a479324a2403b",
+    "src/agent_memory/operations/sqlite_restore_state.py": "650f392aaaaed0936f188da6350ec37e9447c935dbaa1340caeab5aca2b4337c",
+    "src/agent_memory/sqlite.py": "54d28f65dbe25d84f8d5285ef8b54d1262b090a204f1376255d78405e1f57437",
+    "tests/test_v8_postgres_restore.py": "3c01cf4532cfbd1f3ea5aca4b64bf037d6fcafdb108e2190edc8c9cff7f1e509",
+    "tests/test_v8_restore_kernel_guard.py": "5726e590b7e032108b166db1bb62e3b590a6cd08611d5aa5bdf81538c0b02f5a"
+  },
+  "verified": [
+    "persistent recovery ID, pending state, matching restart and superseded ID rejection",
+    "real pg_dump restore, truncated replay rollback, missing revision refusal",
+    "empty registration partitions in a 33-table core coverage inventory",
+    "multi-namespace clock verification and concurrent manifests",
+    "child process exit after committed begin and recovery by a fresh process",
+    "inflight reads/generation, typed/forget transaction fences and gate rebinding",
+    "READ COMMITTED after recovery lock wait with a REPEATABLE READ default DSN",
+    "stale replay generation and changed pins roll back inside the replay transaction"
+  ],
+  "scope_limits": [
+    "GitHub Actions PostgreSQL 17/full CI is recorded separately against its head commit",
+    "Backup exercises use pg_dump; pg_basebackup, WAL and file-level physical restores were not tested",
+    "raw maintenance and standalone legacy queue/vector/ontology adapters need host quiescence",
+    "PostgreSQL census delivery, role regrant and independent receiver remain open",
+    "No paid model calls, holdout tuning, QA/SOTA scores, throughput or P95 measurement"
+  ],
+  "phase_acceptance": false
+}

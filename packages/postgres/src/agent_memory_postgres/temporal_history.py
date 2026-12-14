@@ -63,12 +63,16 @@ class PostgresClaimHistory:
                 """
                 UPDATE agent_memory_claim_observations SET retracted = true
                 WHERE claim_id = %s AND partition_key = %s AND claim_key = %s AND NOT retracted
+                AND EXISTS (
+                    SELECT 1 FROM agent_memory_claims c
+                    WHERE c.id = agent_memory_claim_observations.claim_id AND c.archived_at IS NULL
+                )
             """,
                 (claim.corrects_id, partition, claim.key),
             )
             if cursor.rowcount != 1:
                 raise ValueError(
-                    "correction target is missing, already corrected, or outside the key/scope"
+                    "correction target is missing, archived, already corrected, or outside the key/scope"
                 )
         now = await self.next_time(connection, partition, claim.key)
         await connection.execute(

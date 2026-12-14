@@ -29,6 +29,7 @@ from .release_scan import (
     scan_release_paths,
 )
 from .repository import PostgresMemoryRepository, PostgresMemoryUnitOfWork
+from .restore_readiness import PostgresRestoreReadiness
 from .semantic import PgVectorBlockMemory
 from .sensitivity import (
     SensitivePattern,
@@ -56,6 +57,7 @@ __all__ = [
     "QueueCapacityExceeded",
     "PostgresMemoryRepository",
     "PostgresMemoryUnitOfWork",
+    "PostgresRestoreReadiness",
     "ReleasePattern",
     "ReleaseScanHit",
     "ReleaseScanPolicy",

@@ -26,6 +26,8 @@ from ..domain import (
 )
 from ..providers import ReciprocalRankFusionReranker
 from ..sqlite import SQLiteMemoryRepository
+from .census import CensusPolicy as SQLiteCensusPolicy
+from .census import CensusWindow as SQLiteCensusWindow
 from .evidence_research import EvidenceResearchLoop, evidence_records
 from .evidence_research_contracts import (
     CoverageReceipt,
@@ -36,6 +38,7 @@ from .evidence_research_contracts import (
 )
 from .packing import token_estimate
 from .semantic import SemanticVectorSpec
+from .sqlite_census_revisions import observe
 from .sqlite_delivery_guard import guard_delivery_snapshot
 from .vector_math import normalize_l2
 
@@ -67,19 +70,6 @@ def _item(row, *, score=1.0):
             "event_type": row["event_type"],
         },
     )
-
-
-@dataclass(frozen=True, slots=True)
-class SQLiteCensusPolicy:
-    domain: str
-    event_type: str
-    max_rows: int = 100
-
-    def __post_init__(self):
-        bounded_text(self.domain, "census_domain", 128)
-        bounded_text(self.event_type, "census_event_type", 128)
-        if type(self.max_rows) is not int or not 1 <= self.max_rows <= 100:
-            raise ValueError("invalid_census_max_rows")
 
 
 class SQLiteResearchBackend:
@@ -121,6 +111,7 @@ class SQLiteResearchBackend:
         self.semantic_model_calls = getattr(semantic_route, "model_calls_per_search", 0)
         if self.semantic_model_calls not in (0, 1):
             raise ValueError("semantic_route_must_be_single_call")
+        self._census_keys = None
         self._secret = secrets.token_bytes(32)
         self._authority_id = secrets.token_hex(16)
 
@@ -133,18 +124,78 @@ class SQLiteResearchBackend:
             raise ValueError("sqlite_agent_memory_required")
         result = cls(provider, repository, **options)
         result.bound_scope = memory.scope
+        result._memory_limits = memory.limits
         return result
+
+    async def enable_census_epochs(self, scope):
+        """Opt into range invalidation on a scope-bound backend before serving.
+
+        This installs persistent SQLite triggers and registers at most sixteen
+        visible partitions per policy. Repeat for each new backend instance.
+        """
+        from ..domain import MemoryScope
+        from ..operations.restore_readiness import serving_write
+        from .fact_lookup import visible_partitions
+        from .sqlite_census_epochs import register_ranges
+
+        if type(scope) is not MemoryScope or getattr(self, "bound_scope", None) != scope:
+            raise ValueError("census_epochs_require_bound_scope")
+        if not self.policies:
+            raise ValueError("census_epochs_require_policies")
+        # Once tracking is requested, a failed or interrupted setup must not
+        # silently fall back to issuing versionless receipts.
+        self._census_keys = ()
+        kinds = tuple(sorted({p.event_type for p in self.policies.values()}))
+        keys = tuple(sorted(visible_partitions(scope)))
+        async with self.serving_access(scope) as gate, serving_write(self.repository) as uow:
+            if gate is not None:
+                gate.require_partitions(keys)
+            await uow.run_sync(
+                register_ranges, keys, kinds,
+                revisions=any(p.current_revisions for p in self.policies.values()),
+                restricted=any(p.restricted for p in self.policies.values()),
+            )
+        self._census_keys = keys
+
+    async def observe_census_revision(
+        self, domain, *, source_id, revision, content, occurred_at, actor,
+    ):
+        """Append one approved source revision under a registered policy."""
+        return await observe(
+            self, domain, source_id=source_id, revision=revision,
+            content=content, occurred_at=occurred_at, actor=actor,
+        )
+
+    def requires_census_route(self, contract):
+        for req in contract.requirements:
+            if req.coverage_domain is None:
+                continue
+            policy = self.policies.get(req.coverage_domain)
+            if policy is not None and policy.restricted:
+                return True
+            # A misspelled domain must not expose unrestricted first-wave
+            # results before the census reports the missing registration.
+            if policy is None and (
+                req.allowed_routes == ("census",) or any(p.restricted for p in self.policies.values())
+            ):
+                return True
+        return False
 
     def serving_access(self, scope):
         return self.kernel.serving_access(scope)
 
     async def search(self, contract, requirement, route, allowance):
-        async with self.kernel.serving_access(contract.query.scope):
+        async with self.serving_access(contract.query.scope):
             return await self._search(contract, requirement, route, allowance)
 
     async def _search(self, contract, requirement, route, allowance):
         if hasattr(self, "bound_scope") and contract.query.scope != self.bound_scope:
             raise ValueError("research_scope_outside_memory")
+        if self.requires_census_route(contract) and (
+            route != "census" or len(contract.requirements) != 1
+            or requirement != contract.requirements[0] or not self._census_keys
+        ):
+            return RetrievalBatch(_bundle(), partial_reason="restricted_census_unavailable")
         query = replace(
             contract.query,
             text=requirement.search_text if requirement else contract.query.text,
@@ -180,12 +231,51 @@ class SQLiteResearchBackend:
         policy = self.policies.get(requirement.coverage_domain)
         if policy is None:
             return None, "unregistered_coverage_domain"
+        if policy.restricted and not self._census_keys:
+            return None, "census_versions_unavailable"
         where, params = self.repository._visible_scope_clause(contract.query.scope)
-        # The filter is a fixed host registration. No reader SQL/filter is used.
+        # The host selects a closed collection. Pick the current revision
+        # independently of time so a correction can move a source out of it.
+        if policy.restricted:
+            # Bound the set of live source rows examined, including revisions
+            # outside the window. Do not certify a truncated collection.
+            marks = ",".join("?" for _ in self._census_keys)
+            index = "FROM events INDEXED BY research_census_visible_events"
+            span = f"partition_key IN ({marks}) AND event_type=? AND archived_at IS NULL"
+            arguments = (*self._census_keys, policy.event_type)
+            count = connection.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 {index} WHERE {span} LIMIT ?)",
+                (*arguments, policy.max_scan + 1),
+            ).fetchone()[0]
+            if count > policy.max_scan:
+                return None, "census_scan_budget_exceeded"
+            predicate = f"{index} WHERE {span} AND {where}"
+            params = (*arguments, *params)
+        else:
+            predicate = f"FROM events WHERE {where} AND archived_at IS NULL AND event_type=?"
+            params = (*params, policy.event_type)
+        if policy.current_revisions:
+            # An ordinary event cannot silently drop out of a complete count.
+            # Check registration before time filtering, even on an empty result.
+            member = (
+                "SELECT 1 FROM research_census_revisions h "
+                "WHERE h.event_id=events.id AND h.partition_key=events.partition_key "
+                "AND h.event_type=events.event_type"
+            )
+            unknown = connection.execute(
+                f"SELECT 1 {predicate} AND NOT EXISTS ({member}) LIMIT 1", params,
+            ).fetchone()
+            if unknown:
+                return None, "unregistered_source_revision"
+            predicate += f" AND EXISTS ({member} AND h.is_current=1)"
+        if policy.window is not None:
+            # Native SQLite writes UTC isoformat(), retaining microseconds.
+            predicate += " AND occurred_at >= ? AND occurred_at < ?"
+            params += (policy.window.start.isoformat(), policy.window.end.isoformat())
+        predicate += " ORDER BY id LIMIT ?"
+        params += (policy.max_rows + 1,)
         headers = connection.execute(
-            f"SELECT id,length(CAST(content AS BLOB)) AS byte_count FROM events WHERE {where} "
-            "AND archived_at IS NULL AND event_type=? ORDER BY id LIMIT ?",
-            (*params, policy.event_type, policy.max_rows + 1),
+            "SELECT id,length(CAST(content AS BLOB)) AS byte_count " + predicate, params,
         ).fetchall()
         if len(headers) > policy.max_rows:
             return None, "census_row_budget_exceeded"
@@ -196,9 +286,7 @@ class SQLiteResearchBackend:
         ):
             return None, "census_context_budget_exceeded"
         rows = connection.execute(
-            f"SELECT id,event_type,content,occurred_at FROM events WHERE {where} "
-            "AND archived_at IS NULL AND event_type=? ORDER BY id LIMIT ?",
-            (*params, policy.event_type, policy.max_rows + 1),
+            "SELECT id,event_type,content,occurred_at " + predicate, params,
         ).fetchall()
         if (
             len(rows) > contract.limits.max_evidence_items
@@ -207,13 +295,29 @@ class SQLiteResearchBackend:
             return None, "census_context_budget_exceeded"
         return tuple(dict(r) for r in rows), None
 
-    def _receipt(self, contract, requirement, rows, bundle):
+    def _receipt(self, connection, contract, requirement, rows, bundle):
         versions = tuple((r["id"], digest(r)) for r in rows)
+        snapshot = (requirement.coverage_domain, versions)
+        if self._census_keys is not None:
+            from .sqlite_census_epochs import versions as range_versions
+
+            if not self._census_keys or contract.query.scope != self.bound_scope:
+                return None
+            policy = self.policies[requirement.coverage_domain]
+            counters = range_versions(
+                connection, self._census_keys, policy.event_type, revisions=policy.current_revisions,
+            )
+            if counters is None:
+                return None
+            spec = asdict(policy)
+            if not policy.restricted:
+                del spec["window"], spec["current_revisions"], spec["max_scan"]
+            snapshot = ("sqlite-census/1", spec, counters, versions)
         receipt = CoverageReceipt(
             requirement.id,
             contract.fingerprint,
             requirement.coverage_domain,
-            digest((requirement.coverage_domain, versions)),
+            digest(snapshot),
             versions,
             tuple(r.key for r in evidence_records((bundle,))),
             self._authority_id,
@@ -225,64 +329,94 @@ class SQLiteResearchBackend:
     def _read_census(self, contract, requirement):
         with self.repository._connection() as connection:
             connection.execute("BEGIN")
-            rows, reason = self._census(connection, contract, requirement)
-            if rows is None:
-                return RetrievalBatch(_bundle(), partial_reason=reason)
-            bundle = _bundle(tuple(_item(r) for r in rows), request_id=contract.query.request_id)
-            # Census raw rows pass the same source/admission/delete guard as recall.
-            bundle = guard_delivery_snapshot(self.repository, connection, contract.query, bundle)
-            if len(bundle.relevant_memories) != len(rows):
-                return RetrievalBatch(bundle, partial_reason="census_rows_not_deliverable")
-            return RetrievalBatch(bundle, (self._receipt(contract, requirement, rows, bundle),))
+            return self._census_snapshot(connection, contract, requirement)
+
+    def _census_snapshot(self, connection, contract, requirement):
+        """Use the caller's transaction for native research and durable registration."""
+        rows, reason = self._census(connection, contract, requirement)
+        if rows is None:
+            return RetrievalBatch(_bundle(), partial_reason=reason)
+        bundle = _bundle(tuple(_item(r) for r in rows), request_id=contract.query.request_id)
+        # Census raw rows pass the same source/admission/delete guard as recall.
+        bundle = guard_delivery_snapshot(self.repository, connection, contract.query, bundle)
+        if len(bundle.relevant_memories) != len(rows):
+            return RetrievalBatch(bundle, partial_reason="census_rows_not_deliverable")
+        receipt = self._receipt(connection, contract, requirement, rows, bundle)
+        if receipt is None:
+            return RetrievalBatch(_bundle(), partial_reason="census_versions_unavailable")
+        return RetrievalBatch(bundle, (receipt,))
 
     async def finalize(self, contract, bundles, receipts, allowance):
-        async with self.kernel.serving_access(contract.query.scope):
+        async with self.serving_access(contract.query.scope):
             return await asyncio.to_thread(self._finalize, contract, bundles, receipts)
 
     def _finalize(self, contract, bundles, receipts):
         with self.repository._connection() as connection:
             connection.execute("BEGIN")
+            return self._check_snapshot(connection, contract, bundles, receipts)
 
-            # The base guard verifies body/version/authority. Research also
-            # binds source occurrence coordinates used by host temporal policy.
-            def current_time(item):
-                if item.kind != MemoryKind.EVENT:
-                    return True
-                row = connection.execute(
-                    "SELECT occurred_at FROM events WHERE id=?", (item.id,)
-                ).fetchone()
-                return row is not None and row["occurred_at"] == item.occurred_at.isoformat()
+    async def finalize_reviewed(self, contract, bundles, receipts, allowance, *,
+                                reviewed, catalog, store):
+        """Run the final identity and source checks in the same worker boundary."""
+        from .sqlite_identity_guard import reviewed_snapshot
 
-            guarded = []
-            for bundle in bundles:
-                current = replace(
-                    bundle,
-                    relevant_memories=tuple(i for i in bundle.relevant_memories if current_time(i)),
-                    episodes=tuple(i for i in bundle.episodes if current_time(i)),
-                    procedures=tuple(i for i in bundle.procedures if current_time(i)),
-                )
-                guarded.append(
-                    guard_delivery_snapshot(self.repository, connection, contract.query, current)
-                )
-            final_keys = {r.key for r in evidence_records(guarded)}
-            valid = []
-            requirements = {r.id: r for r in contract.requirements}
-            for receipt in receipts:
-                req = requirements.get(receipt.requirement_id)
-                if req is None or req.coverage_domain != receipt.domain:
-                    continue
-                rows, reason = self._census(connection, contract, req)
-                if reason is not None:
-                    continue
-                bundle = _bundle(tuple(_item(r) for r in rows))
-                expected = self._receipt(contract, req, rows, bundle)
-                if (
-                    hmac.compare_digest(expected.signature, receipt.signature)
-                    and expected == receipt
-                    and set(receipt.evidence_keys) <= final_keys
-                ):
-                    valid.append(receipt)
-            return FinalizedEvidence(tuple(guarded), tuple(valid))
+        if receipts or (hasattr(self, "bound_scope") and contract.query.scope != self.bound_scope):
+            return None
+
+        def check():
+            with reviewed_snapshot(
+                self.repository, contract, reviewed, catalog, store
+            ) as connection:
+                if connection is None:
+                    return None
+                return self._check_snapshot(connection, contract, bundles, receipts)
+
+        async with self.serving_access(contract.query.scope):
+            return await asyncio.to_thread(check)
+
+    def _check_snapshot(self, connection, contract, bundles, receipts):
+        # The base guard verifies body/version/authority. Research also
+        # binds source occurrence coordinates used by host temporal policy.
+        def current_time(item):
+            if item.kind != MemoryKind.EVENT:
+                return True
+            row = connection.execute(
+                "SELECT occurred_at FROM events WHERE id=?", (item.id,)
+            ).fetchone()
+            return row is not None and row["occurred_at"] == item.occurred_at.isoformat()
+
+        guarded = []
+        for bundle in bundles:
+            current = replace(
+                bundle,
+                relevant_memories=tuple(i for i in bundle.relevant_memories if current_time(i)),
+                episodes=tuple(i for i in bundle.episodes if current_time(i)),
+                procedures=tuple(i for i in bundle.procedures if current_time(i)),
+            )
+            guarded.append(
+                guard_delivery_snapshot(self.repository, connection, contract.query, current)
+            )
+        final_keys = {r.key for r in evidence_records(guarded)}
+        valid = []
+        requirements = {r.id: r for r in contract.requirements}
+        for receipt in receipts:
+            req = requirements.get(receipt.requirement_id)
+            if req is None or req.coverage_domain != receipt.domain:
+                continue
+            rows, reason = self._census(connection, contract, req)
+            if reason is not None:
+                continue
+            bundle = _bundle(tuple(_item(r) for r in rows))
+            expected = self._receipt(connection, contract, req, rows, bundle)
+            if expected is None:
+                continue
+            if (
+                hmac.compare_digest(expected.signature, receipt.signature)
+                and expected == receipt
+                and set(receipt.evidence_keys) <= final_keys
+            ):
+                valid.append(receipt)
+        return FinalizedEvidence(tuple(guarded), tuple(valid))
 
 
 @dataclass(frozen=True, slots=True)

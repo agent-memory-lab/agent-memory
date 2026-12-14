@@ -1,0 +1,204 @@
+{
+  "schema": "agent-memory-v8-postgres-census-validation/1",
+  "recorded_at": "2026-12-14T09:36:10.818314+08:00",
+  "base_commit": "dccfe31132293cd2ebae2ccbd50118d2a9f57007",
+  "python": "3.13.5 (main, Aug 10 2026, 12:06:59) [GCC 14.2.0]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "dependency_versions": {
+    "pytest": "8.4.2",
+    "psycopg": "3.3.10",
+    "psycopg-pool": "3.3.4",
+    "agent-memory": "0.1.2",
+    "agent-memory-postgres": "0.1.2"
+  },
+  "database": {
+    "postgres": "16.2",
+    "pgvector": "0.6.2",
+    "environment": "isolated temporary cloud test instance",
+    "real_pg_dump": true,
+    "external_production_database": false
+  },
+  "command": [
+    "python3.13",
+    "-m",
+    "pytest",
+    "-o",
+    "addopts=",
+    "-q",
+    "--tb=short",
+    "tests/test_v8_census_delivery.py",
+    "tests/test_v8_census_epochs.py",
+    "tests/test_v8_census_handoff.py",
+    "tests/test_v8_census_restore.py",
+    "tests/test_v8_census_revision_inputs.py",
+    "tests/test_v8_census_windows.py",
+    "tests/test_v8_delivery_inputs.py",
+    "tests/test_v8_deterministic_reader.py",
+    "tests/test_v8_evidence_proof.py",
+    "tests/test_v8_evidence_proof_integration.py",
+    "tests/test_v8_historical_projection.py",
+    "tests/test_v8_history_routing.py",
+    "tests/test_v8_identity_epoch.py",
+    "tests/test_v8_identity_join.py",
+    "tests/test_v8_identity_join_integration.py",
+    "tests/test_v8_orion.py",
+    "tests/test_v8_postgres_census.py",
+    "tests/test_v8_postgres_restore.py",
+    "tests/test_v8_requirement_graph.py",
+    "tests/test_v8_restore_dispatch.py",
+    "tests/test_v8_restore_kernel_guard.py",
+    "tests/test_v8_restore_worker_guard.py",
+    "tests/test_v8_temporal_join.py",
+    "tests/test_v8_temporal_join_integration.py",
+    "tests/test_v8_verified_days.py",
+    "tests/test_v8_wave_budget_integration.py",
+    "tests/test_restore_readiness.py",
+    "tests/test_purge_restore.py",
+    "tests/test_purge_restore_stream.py",
+    "tests/test_purge_stream_process.py",
+    "tests/test_atom_admission.py",
+    "tests/test_atom_extraction.py",
+    "tests/test_memory_host_v71.py",
+    "tests/test_runtime_extraction_commit_guards_v71.py",
+    "tests/test_consolidation_outbox.py",
+    "tests/test_domain_verification.py",
+    "tests/test_publication_batches.py",
+    "tests/test_refresh_demand.py",
+    "tests/test_refresh_host_policy.py",
+    "packages/postgres/tests",
+    "--junitxml=../g24.xml"
+  ],
+  "required_environment": [
+    "AGENT_MEMORY_TEST_POSTGRES_DSN (test database only)",
+    "AGENT_MEMORY_ONTOLOGY_TEST_DSN (test database only)",
+    "pg_dump/psql matching the test server on PATH"
+  ],
+  "combined": {
+    "tests": 1022,
+    "skipped": 0,
+    "errors": 0,
+    "failures": 0,
+    "passed": 1022,
+    "seconds": 485.563,
+    "started_at": "2026-12-14T09:28:05.255314+08:00",
+    "junit_sha256": "506bc25de033190aff9cdcee4d533ce7eaaab8c40902167497a3e77d6a0ce7ed"
+  },
+  "source_sha256": {
+    "packages/postgres/migrations/026_restore_barrier.sql": "3df7ad025ea236eac06247d814b43dad3f1da2e72890e2d0058ff31d62289962",
+    "packages/postgres/migrations/027_census.sql": "e732470b5d957efe699b1c272d3fc25c09c35270ca21c3a86670ec4fe7be9eb4",
+    "packages/postgres/src/agent_memory_postgres/__init__.py": "11f25696583dc9b71cc22f54127f5d0b59e3530fc6bccde7729a5a1af0d5e479",
+    "packages/postgres/src/agent_memory_postgres/admission.py": "2d523d43d731ad1e4d865c9104fc60bf44515ae8c04f99bd70149fe03f4286b5",
+    "packages/postgres/src/agent_memory_postgres/census.py": "0ed67458fd42c8f414999847c985b8f84d80827eeb8520b2e6b03c934babfe48",
+    "packages/postgres/src/agent_memory_postgres/repository.py": "7f6bced5ce61439402713a366d4c823259dd77dbd72b308ca4948a46fa4f9a5a",
+    "packages/postgres/src/agent_memory_postgres/restore_readiness.py": "f0238b2c34bcdc4459e0e92834c7086f5ae171a524ceaea04f8b2d7b2b548b0a",
+    "packages/postgres/src/agent_memory_postgres/restore_state.py": "1c6295a899de940d5e1b2730a62bf810fa83050fc8fbc2eb37f691fa1a35e398",
+    "packages/postgres/tests/test_uow_lifecycle.py": "b46064f46951973b6d9e7f3cfb0c80617458c9bbf3576465f5b6226dad89e3f0",
+    "src/agent_memory/kernel.py": "6116c3876c527becb7c309c9d6cd55ff79eb3ca456f16f0ab22a8ef219cca6d7",
+    "src/agent_memory/operations/extraction_worker.py": "7f49f6de8c850550d73ddffb2a8d3699ad657f6c6ec06bae953bde15aa6fb0ad",
+    "src/agent_memory/operations/memory_host.py": "386f2d404b0d11832e08d9844432922d9622fd9f5bd0054d97aa45ff41da8c72",
+    "src/agent_memory/operations/purge_restore.py": "71dc880ea6e5a6c5c624533ca06d238a6062abd8949ad3864ae4c4ff86bcf4fc",
+    "src/agent_memory/operations/refresh_host.py": "fd5858bd0bfc106da8f3959a4f4430a499d3e22bd2dcba3e0ca1cba61ef00dd6",
+    "src/agent_memory/operations/restore_readiness.py": "8f5bb611a70e0cc169fb2fefdf1cc043d350d87e7f18bb2e28df1a76e6d89c75",
+    "src/agent_memory/operations/sqlite_restore_readiness.py": "7cd33352f5168b7ca585f2d5c926b3a9d753cc152da876855d1a479324a2403b",
+    "src/agent_memory/operations/sqlite_restore_state.py": "a662994daa0c7a856c9d92a4d4f8260ad5a7c0d0c9cc33b0e0bb7d84305a9092",
+    "src/agent_memory/retrieval/census.py": "8fbf53015c796e82ee7513a6af32b7f2ac73871e9341505486bb7aafcfa1b4a5",
+    "src/agent_memory/retrieval/evidence_research.py": "38985311804875c89674bca966d1705355414be0e5f675b30e42d49bf7ab2bfa",
+    "src/agent_memory/retrieval/evidence_research_adapters.py": "40762ecae7b7cec11db0cd670fe851fc9e56ead36f9909128753c023ea8f5e66",
+    "src/agent_memory/retrieval/sqlite_census_delivery.py": "17c8f91e6d56d0e2131485e66694d56ebd0eece961a4f6a365af268797d6bf56",
+    "src/agent_memory/retrieval/sqlite_census_epochs.py": "a40027b4510fa1f3e9a82fe57b43b60ce35aaf800f741b95d5c75e222a40ddf9",
+    "src/agent_memory/retrieval/sqlite_census_revisions.py": "33b23e881b431c51bd9de293d1e5fdfee2beb6fd80ce325d6e23a5dd4d4a7011",
+    "src/agent_memory/sqlite.py": "54d28f65dbe25d84f8d5285ef8b54d1262b090a204f1376255d78405e1f57437",
+    "tests/test_v8_census_delivery.py": "3f444f97d4d6bdfafb047a7b05b3e6c5693da9286bd96a4b29e6f9eeae514866",
+    "tests/test_v8_census_restore.py": "f5f90b16a31e8700da39b48ffa6f96bc29181c372ae756a77bed6de6f1d5edaa",
+    "tests/test_v8_postgres_census.py": "d785d2fcac33277cd7648ff759912a978b56a6e628fded1a4732bc90573070b4",
+    "tests/test_v8_postgres_restore.py": "3c01cf4532cfbd1f3ea5aca4b64bf037d6fcafdb108e2190edc8c9cff7f1e509",
+    "tests/test_v8_restore_kernel_guard.py": "5726e590b7e032108b166db1bb62e3b590a6cd08611d5aa5bdf81538c0b02f5a"
+  },
+  "verified": [
+    "PG and SQLite shared input, revision identity, contract, grant binding, TTL and idempotency rules",
+    "PG empty inherited ranges, revisions, trigger failure, repair and TRUNCATE",
+    "PG two pools, rollback before commit, lost acknowledgement after commit, expiry after lock wait",
+    "PG pg_dump logical restore, new store ID, explicit regrant, request history preserved"
+  ],
+  "scope_limits": [
+    "GitHub Actions PostgreSQL 17/full CI is recorded separately against its head commit",
+    "Backup exercises use pg_dump; pg_basebackup, WAL and file-level physical restores were not tested",
+    "raw maintenance and standalone legacy queue/vector/ontology adapters need host quiescence",
+    "PostgreSQL registration only. Role handoff, external IAM and independent receivers remain open.",
+    "No paid model calls, holdout tuning, QA scores or production throughput measurements"
+  ],
+  "phase_acceptance": false,
+  "latency_probe": {
+    "client": "Sequential prepare then commit, warmed connection pool, 10 warmups per size, nearest rank, localhost, separate cluster sharing CPU with the suite",
+    "results": [
+      {
+        "revisions": 0,
+        "current": 0,
+        "n": 100,
+        "prepare_ms": {
+          "p50": 3.427,
+          "p95": 4.411
+        },
+        "commit_ms": {
+          "p50": 3.51,
+          "p95": 4.417
+        },
+        "total_ms": {
+          "p50": 6.961,
+          "p95": 8.654
+        }
+      },
+      {
+        "revisions": 1,
+        "current": 1,
+        "n": 100,
+        "prepare_ms": {
+          "p50": 3.923,
+          "p95": 4.79
+        },
+        "commit_ms": {
+          "p50": 3.752,
+          "p95": 5.586
+        },
+        "total_ms": {
+          "p50": 7.831,
+          "p95": 9.686
+        }
+      },
+      {
+        "revisions": 128,
+        "current": 1,
+        "n": 100,
+        "prepare_ms": {
+          "p50": 5.158,
+          "p95": 7.638
+        },
+        "commit_ms": {
+          "p50": 4.826,
+          "p95": 6.602
+        },
+        "total_ms": {
+          "p50": 10.05,
+          "p95": 15.575
+        }
+      },
+      {
+        "revisions": 1024,
+        "current": 1,
+        "n": 100,
+        "prepare_ms": {
+          "p50": 7.701,
+          "p95": 9.726
+        },
+        "commit_ms": {
+          "p50": 7.488,
+          "p95": 10.657
+        },
+        "total_ms": {
+          "p50": 15.146,
+          "p95": 19.641
+        }
+      }
+    ]
+  }
+}

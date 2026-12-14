@@ -1,0 +1,18 @@
+test_allocator_invariants (test_wave_budget.WaveBudgetTests.test_allocator_invariants) ... ok
+test_closed_empty_receipt_fingerprint_not_changed (test_wave_budget.WaveBudgetTests.test_closed_empty_receipt_fingerprint_not_changed) ... ok
+test_default_matches_original (test_wave_budget.WaveBudgetTests.test_default_matches_original) ... ok
+test_duplicate_evidence_stops (test_wave_budget.WaveBudgetTests.test_duplicate_evidence_stops) ... ok
+test_final_slot_and_transport_budget_not_bypassed (test_wave_budget.WaveBudgetTests.test_final_slot_and_transport_budget_not_bypassed) ... ok
+test_gap_deferred_when_new_evidence_exhausts_context (test_wave_budget.WaveBudgetTests.test_gap_deferred_when_new_evidence_exhausts_context) ... ok
+test_ineligible_fallback (test_wave_budget.WaveBudgetTests.test_ineligible_fallback) ... ok
+test_invalid_opt_in_type (test_wave_budget.WaveBudgetTests.test_invalid_opt_in_type) ... ok
+test_over_budget_batch_fail_closed (test_wave_budget.WaveBudgetTests.test_over_budget_batch_fail_closed) ... ok
+test_revocation_after_reader_blocks_final_delivery (test_wave_budget.WaveBudgetTests.test_revocation_after_reader_blocks_final_delivery) ... ok
+test_revocation_before_second_reader (test_wave_budget.WaveBudgetTests.test_revocation_before_second_reader) ... ok
+test_source_verified_failure_and_repair (test_wave_budget.WaveBudgetTests.test_source_verified_failure_and_repair) ... ok
+test_unexpected_receipt_fail_closed (test_wave_budget.WaveBudgetTests.test_unexpected_receipt_fail_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.439s
+
+OK

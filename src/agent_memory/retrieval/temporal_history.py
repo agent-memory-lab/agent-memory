@@ -95,6 +95,18 @@ def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
     return tuple(segments)
 
 
+def claim_as_known(claim: Claim, known_at: datetime) -> Claim:
+    """Hide later publication boundaries from a selected historical assertion.
+
+    A subsequent write can close the original snapshot after the requested
+    cutoff. Keep that timestamp in the audit history only. The validity end is
+    independent: a scheduled change may already be known at the cutoff.
+    """
+    if claim.system_to is not None and claim.system_to > known_at:
+        return replace(claim, system_to=None)
+    return claim
+
+
 def temporal_candidates(claims, text: str, limit: int) -> tuple[MemoryItem, ...]:
     terms = set(lexical_terms(text))
     items = []
@@ -189,12 +201,16 @@ class SQLiteClaimHistory:
                 """
                 UPDATE claim_observations SET retracted = 1
                 WHERE claim_id = ? AND partition_key = ? AND claim_key = ? AND retracted = 0
+                AND EXISTS (
+                    SELECT 1 FROM claims c
+                    WHERE c.id = claim_observations.claim_id AND c.archived_at IS NULL
+                )
             """,
                 (claim.corrects_id, partition, claim.key),
             )
             if cursor.rowcount != 1:
                 raise ValueError(
-                    "correction target is missing, already corrected, or outside the key/scope"
+                    "correction target is missing, archived, already corrected, or outside the key/scope"
                 )
         now = self.next_time(connection, partition, claim.key)
         connection.execute(

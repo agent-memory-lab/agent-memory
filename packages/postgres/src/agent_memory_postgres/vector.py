@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from re import fullmatch
 from typing import Any
 
 from agent_memory import MemoryScope
@@ -11,6 +12,8 @@ from agent_memory import MemoryScope
 class VectorHit:
     memory_id: str
     distance: float
+    block_version: int | None = None
+    block_sha256: str | None = None
 
 
 class PgVectorIndex:
@@ -51,6 +54,15 @@ class PgVectorIndex:
                     )
                     """
                 )
+                # Existing vectors have no trustworthy primary revision. Only an
+                # explicit reindex can bind them to a current block.
+                await connection.execute(
+                    """
+                    ALTER TABLE agent_memory_vectors
+                        ADD COLUMN IF NOT EXISTS block_version bigint,
+                        ADD COLUMN IF NOT EXISTS block_sha256 text
+                    """
+                )
                 await connection.execute(
                     """
                     CREATE INDEX IF NOT EXISTS agent_memory_vectors_scope_idx
@@ -73,20 +85,42 @@ class PgVectorIndex:
         embedding: Sequence[float],
         *,
         model: str,
+        block_version: int | None = None,
+        block_sha256: str | None = None,
     ) -> None:
+        """An unbound write may update only an unbound row in the exact scope."""
+        if not model.strip():
+            raise ValueError("model is required")
+        if block_version is not None or block_sha256 is not None:
+            if (
+                type(block_version) is not int
+                or not 1 <= block_version < 2**63
+                or not isinstance(block_sha256, str)
+                or not fullmatch("[0-9a-f]{64}", block_sha256)
+            ):
+                raise ValueError("a positive block version and SHA-256 digest are required")
         vector = self._validated_vector(embedding)
         async with self._pool.connection() as connection:
             cursor = await connection.execute(
                 """
                 INSERT INTO agent_memory_vectors (
                     memory_id, partition_key, tenant_id, namespace, user_id, agent_id,
-                    workspace_id, session_id, embedding, model
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s)
+                    workspace_id, session_id, embedding, model, block_version, block_sha256
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s)
                 ON CONFLICT (memory_id) DO UPDATE SET
                     embedding = excluded.embedding,
                     model = excluded.model,
+                    block_version = excluded.block_version,
+                    block_sha256 = excluded.block_sha256,
                     created_at = now()
                 WHERE agent_memory_vectors.partition_key = excluded.partition_key
+                  AND (
+                    (agent_memory_vectors.block_version IS NULL
+                     AND agent_memory_vectors.block_sha256 IS NULL)
+                    OR agent_memory_vectors.block_version < excluded.block_version
+                    OR (agent_memory_vectors.block_version = excluded.block_version
+                        AND agent_memory_vectors.block_sha256 = excluded.block_sha256)
+                  )
                 """,
                 (
                     memory_id,
@@ -99,10 +133,15 @@ class PgVectorIndex:
                     scope.session_id,
                     self._literal(vector),
                     model,
+                    block_version,
+                    block_sha256,
                 ),
             )
             if cursor.rowcount == 0:
-                raise ValueError("memory id is already indexed outside the authorized scope")
+                raise ValueError(
+                    "memory id is indexed outside the authorized scope or conflicts "
+                    "with the indexed block revision"
+                )
 
     async def search(
         self,
@@ -110,7 +149,10 @@ class PgVectorIndex:
         embedding: Sequence[float],
         *,
         limit: int,
+        model: str | None = None,
+        require_binding: bool = False,
     ) -> tuple[VectorHit, ...]:
+        """Rank visible rows for an exact model. Omitting it searches all models."""
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         vector = self._literal(self._validated_vector(embedding))
@@ -124,10 +166,17 @@ class PgVectorIndex:
         ):
             clauses.append(f"({column} IS NULL OR {column} = %s)")
             params.append(value)
+        if model is not None:
+            if not model.strip():
+                raise ValueError("model is required")
+            clauses.append("model = %s")
+            params.append(model)
+        if require_binding:
+            clauses.append("block_version IS NOT NULL AND block_sha256 IS NOT NULL")
         async with self._pool.connection() as connection:
             cursor = await connection.execute(
                 f"""
-                SELECT memory_id, embedding <=> %s::vector AS distance
+                SELECT memory_id, block_version, block_sha256, embedding <=> %s::vector AS distance
                 FROM agent_memory_vectors
                 WHERE {" AND ".join(clauses)}
                 ORDER BY embedding <=> %s::vector
@@ -136,7 +185,12 @@ class PgVectorIndex:
                 (vector, *params, vector, limit),
             )
             return tuple(
-                VectorHit(memory_id=row["memory_id"], distance=float(row["distance"]))
+                VectorHit(
+                    memory_id=row["memory_id"],
+                    distance=float(row["distance"]),
+                    block_version=row["block_version"],
+                    block_sha256=row["block_sha256"],
+                )
                 for row in await cursor.fetchall()
             )
 

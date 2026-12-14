@@ -151,9 +151,9 @@ def test_forget_targeted_event_removes_orphan_claim(tmp_path) -> None:
     run(scenario())
 
 
-@pytest.mark.parametrize("reverse_commit_order", [False, True])
+@pytest.mark.parametrize("latest_version", [None, 1, 3], ids=["race", "first", "third"])
 def test_multiple_kernels_can_ingest_same_key_without_multiple_active_claims(
-    tmp_path, reverse_commit_order
+    tmp_path, latest_version
 ) -> None:
     async def scenario() -> None:
         db_path = tmp_path / "memory.db"
@@ -164,13 +164,7 @@ def test_multiple_kernels_can_ingest_same_key_without_multiple_active_claims(
 
         scope = MemoryScope("tenant-a", user_id="user-a", session_id="session-a")
 
-        right_finished = asyncio.Event()
-        right_completed = 0
-
         async def ingest_with(kernel, value: str) -> None:
-            nonlocal right_completed
-            if reverse_commit_order and kernel is left:
-                await right_finished.wait()
             await kernel.ingest_event(
                 MemoryEvent(
                     scope,
@@ -190,22 +184,28 @@ def test_multiple_kernels_can_ingest_same_key_without_multiple_active_claims(
                 )
             )
 
-            if kernel is right:
-                right_completed += 1
-                if right_completed == 3:
-                    right_finished.set()
-
-        await asyncio.gather(
-            *(ingest_with(left, str(index)) for index in range(1, 4)),
-            *(ingest_with(right, str(index)) for index in range(4, 7)),
-        )
+        # gather schedules tasks concurrently, it does not order their commits.
+        # Exercise the unconstrained race and both known orders for the latest
+        # effective value. Earlier facts arriving later must not displace it.
+        if latest_version is None:
+            await asyncio.gather(
+                *(ingest_with(left, value) for value in "123"),
+                *(ingest_with(right, value) for value in "456"),
+            )
+        else:
+            if latest_version == 1:
+                await ingest_with(right, "6")
+            await asyncio.gather(ingest_with(right, "4"), ingest_with(right, "5"))
+            if latest_version == 3:
+                await ingest_with(right, "6")
+            await asyncio.gather(*(ingest_with(left, value) for value in "123"))
 
         state = await left.get_state(scope)
         assert len(state) == 1
         # Effective-time order need not match concurrent transaction order.
         assert state[0].value == "6"
-        if reverse_commit_order:
-            assert state[0].version == 3
+        if latest_version is not None:
+            assert state[0].version == latest_version
         with closing(sqlite3.connect(db_path)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -213,7 +213,13 @@ def test_multiple_kernels_can_ingest_same_key_without_multiple_active_claims(
                 ("contact.preference",),
             ).fetchall()
         assert [row["version"] for row in rows] == list(range(1, 7))
-        assert {json.loads(row["value_json"]) for row in rows} == set("123456")
+        values = [json.loads(row["value_json"]) for row in rows]
+        assert set(values) == set("123456")
+        latest = rows[values.index("6")]
+        assert (state[0].id, state[0].version) == (latest["id"], latest["version"])
+        if latest_version is not None:
+            assert set(values[:3]) == set("456")
+            assert set(values[3:]) == set("123")
         assert [row["status"] for row in rows] == ["superseded"] * 5 + ["active"]
         assert rows[0]["supersedes"] is None
         assert rows[-1]["superseded_by"] is None
