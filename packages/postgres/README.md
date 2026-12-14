@@ -131,6 +131,30 @@ An incomplete collection cannot prove absence. The source protection check
 also traverses visible admission dependencies, independently of that limit.
 See the [PG contracts](../../tests/test_v8_postgres_census.py) for live tests.
 
+### Single recipient handoff
+
+Migration `028_census_recipient.sql` adds the recipient binding and acceptance
+time to the existing request. The trusted host verifies both identities and
+owns the route grant. After a successful registration it can run the following
+operations in the same store.
+
+```python
+from agent_memory.retrieval.census_handoff import CensusRoute
+from agent_memory_postgres.census import PostgresCensusHandoff
+
+link = PostgresCensusHandoff(ledger)
+route = CensusRoute("Lin", "Kai", "reviewer", "audit", "aug")
+await link.set_route(route, allowed=True)
+await link.stage(ticket, contract, route)
+await link.accept(ticket, contract, route)
+summary = await link.read(ticket, contract, route)
+```
+
+Only the returned summary may cross the role boundary. A request binds at most
+one recipient. Every retry and read checks both grants, the original expiry
+and the current sources. Recovery requires fresh grants and a new request.
+This API performs no network delivery.
+
 ## Durable semantic MemoryBlock search
 
 `PgVectorBlockMemory` is an optional sidecar for semantic MemoryBlock retrieval. Each vector

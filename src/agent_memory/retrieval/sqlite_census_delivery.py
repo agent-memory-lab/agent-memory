@@ -20,7 +20,7 @@ from .census import (
     prepare_attempt,
     registration_status,
     ticket_error,
-    valid_ticket as _valid_ticket,
+    valid_ticket,
 )
 from .evidence_research_adapters import SQLiteResearchBackend
 from .evidence_research_contracts import digest
@@ -86,7 +86,9 @@ class SQLiteCensusDelivery:
 
     async def set_access(self, *, actor, purpose, domain, allowed):
         """Trusted administrative operation. A grant binds the exact registered policy."""
-        key = access_key(self.scope, actor, purpose, domain)
+        await self._grant(access_key(self.scope, actor, purpose, domain), domain, allowed)
+
+    async def _grant(self, key, domain, allowed):
         policy = self.backend.policies.get(domain)
         if type(allowed) is not bool or (allowed and (policy is None or not policy.restricted)):
             raise ValueError("invalid_census_grant")
@@ -142,7 +144,7 @@ class SQLiteCensusDelivery:
 
     async def commit(self, ticket, contract, *, actor, purpose):
         """Return a status only. Re-check even a previously accepted request."""
-        if not _valid_ticket(ticket):
+        if not valid_ticket(ticket):
             return "invalid_ticket"
         contract = deepcopy(contract)
         try:

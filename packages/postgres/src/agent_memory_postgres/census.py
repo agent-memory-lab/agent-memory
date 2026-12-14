@@ -2,7 +2,7 @@
 
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from time import time_ns
 
 from agent_memory.operations.restore_readiness import serving_write
@@ -19,12 +19,21 @@ from agent_memory.retrieval.census import (
     ticket_error,
     valid_ticket,
 )
+from agent_memory.retrieval.census_handoff import CensusHandoff, summary_for, transition
 from agent_memory.retrieval.evidence_research_contracts import digest
 from agent_memory.retrieval.fact_lookup import visible_partitions
 from agent_memory.retrieval.packing import token_estimate
 
 from . import admission
 from .repository import PostgresMemoryRepository
+
+
+@dataclass(frozen=True, slots=True)
+class _LockedCensus:
+    store: str
+    attempt: dict | None
+    counters: list | None
+    grants: dict[str, int]
 
 
 class PostgresCensusDelivery:
@@ -40,6 +49,10 @@ class PostgresCensusDelivery:
         self._scope, self._limits, self._policy = memory.scope, memory.limits, policy
         self._spec = digest(asdict(policy))
         self._keys = sorted(visible_partitions(self._scope))
+
+    @property
+    def scope(self):
+        return self._scope
 
     @asynccontextmanager
     async def _transaction(self):
@@ -67,7 +80,8 @@ class PostgresCensusDelivery:
         cursor = await db.execute(
             "SELECT partition_key,registration,epoch FROM agent_memory_census_epochs "
             "WHERE partition_key=ANY(%s) AND event_type=%s "
-            "AND agent_memory_census_tracking_ready() ORDER BY partition_key FOR UPDATE", (self._keys, self._policy.event_type),
+            "AND agent_memory_census_tracking_ready() ORDER BY partition_key FOR UPDATE",
+            (self._keys, self._policy.event_type),
         )
         rows = await cursor.fetchall()
         return rows if len(rows) == len(self._keys) else None
@@ -103,7 +117,9 @@ class PostgresCensusDelivery:
             return result
 
     async def set_access(self, *, actor, purpose, domain, allowed):
-        key = access_key(self._scope, actor, purpose, domain)
+        await self._grant(access_key(self._scope, actor, purpose, domain), domain, allowed)
+
+    async def _grant(self, key, domain, allowed):
         if type(allowed) is not bool or domain != self._policy.domain:
             raise ValueError("invalid_census_grant")
         async with self._transaction() as (uow, _):
@@ -158,7 +174,7 @@ class PostgresCensusDelivery:
             self._scope, {self._policy.domain: self._policy}, contract, actor, purpose,
         )
 
-    async def _load(self, db, request, access):
+    async def _load(self, db, request, *keys):
         cursor = await db.execute(
             "SELECT store_id FROM agent_memory_census_store WHERE singleton=1"
         )
@@ -167,25 +183,26 @@ class PostgresCensusDelivery:
             raise PermissionError("census_store_unavailable")
         counters = await self._versions(db)
         cursor = await db.execute(
-            "SELECT generation FROM agent_memory_census_access WHERE access_key=%s "
-            "AND policy_hash=%s AND allowed FOR UPDATE", (access, self._spec),
+            "SELECT access_key,generation FROM agent_memory_census_access "
+            "WHERE access_key=ANY(%s) AND policy_hash=%s AND allowed "
+            "ORDER BY access_key FOR UPDATE", (list(keys), self._spec),
         )
-        grant = await cursor.fetchone()
+        grants = {r["access_key"]: r["generation"] for r in await cursor.fetchall()}
         cursor = await db.execute(
             "SELECT * FROM agent_memory_census_attempts WHERE request_key=%s FOR UPDATE",
             (request,),
         )
-        return row["store_id"], await cursor.fetchone(), counters, grant
+        return _LockedCensus(row["store_id"], await cursor.fetchone(), counters, grants)
 
-    async def _resolve(self, db, contract, access, store, counters, grant):
-        if not counters or not grant:
+    async def _resolve(self, db, contract, access, locked):
+        if not locked.counters or access not in locked.grants:
             return None
         versions = await self._snapshot(db, contract)
         if versions is None:
             return None
-        snapshot = digest(("postgres-census/1", self._spec, counters, versions))
+        snapshot = digest(("postgres-census/1", self._spec, locked.counters, versions))
         return decision(
-            contract, store, access, grant["generation"], snapshot, versions, len(versions),
+            contract, locked.store, access, locked.grants[access], snapshot, versions, len(versions),
         )
 
     async def prepare(self, contract, *, actor, purpose, ttl_seconds=60):
@@ -194,15 +211,28 @@ class PostgresCensusDelivery:
         request, access = self._context(contract, actor, purpose)
         async with self._transaction() as (uow, _):
             db = uow.connection
-            store, row, counters, grant = await self._load(db, request, access)
-            resolved = await self._resolve(db, contract, access, store, counters, grant)
-            ticket, values = prepare_attempt(store, request, resolved, row, ttl_seconds, time_ns())
+            locked = await self._load(db, request, access)
+            resolved = await self._resolve(db, contract, access, locked)
+            ticket, values = prepare_attempt(
+                locked.store, request, resolved, locked.attempt, ttl_seconds, time_ns(),
+            )
             if values:
                 await db.execute(
-                    "INSERT INTO agent_memory_census_attempts VALUES(%s,%s,%s,%s,%s,%s,NULL)",
+                    "INSERT INTO agent_memory_census_attempts "
+                    "(request_key,attempt_id,binding,result_sha256,issued_ns,expires_ns) "
+                    "VALUES(%s,%s,%s,%s,%s,%s)",
                     values,
                 )
             return ticket
+
+    async def _validate(self, db, ticket, contract, access, locked):
+        error = ticket_error(ticket, locked.store, locked.attempt, time_ns())
+        if error:
+            return error, None, None
+        resolved = await self._resolve(db, contract, access, locked)
+        now = time_ns()
+        status = registration_status(locked.attempt, resolved, now)
+        return status, resolved[2] if resolved else None, now
 
     async def commit(self, ticket, contract, *, actor, purpose):
         if not valid_ticket(ticket):
@@ -214,13 +244,8 @@ class PostgresCensusDelivery:
             return "invalid_context"
         async with self._transaction() as (uow, _):
             db = uow.connection
-            store, row, counters, grant = await self._load(db, request, access)
-            error = ticket_error(ticket, store, row, time_ns())
-            if error:
-                return error
-            resolved = await self._resolve(db, contract, access, store, counters, grant)
-            now = time_ns()
-            status = registration_status(row, resolved, now)
+            locked = await self._load(db, request, access)
+            status, _, now = await self._validate(db, ticket, contract, access, locked)
             if status != "prepared":
                 return status
             cursor = await db.execute(
@@ -230,3 +255,41 @@ class PostgresCensusDelivery:
             if cursor.rowcount != 1:
                 raise RuntimeError("delivery_registration_not_written")
             return "accepted"
+
+
+class PostgresCensusHandoff(CensusHandoff):
+    """Only the already-locked attempt stores the binding and acceptance timestamp."""
+
+    def __init__(self, ledger):
+        if type(ledger) is not PostgresCensusDelivery:
+            raise ValueError("census_delivery_required")
+        self._ledger = ledger
+
+    async def _execute(self, operation, ticket, contract, request, access, key):
+        ledger = self._ledger
+        async with ledger._transaction() as (uow, _):
+            db = uow.connection
+            locked = await ledger._load(db, request, access, key)
+            if key not in locked.grants:
+                raise PermissionError("census_handoff_unavailable")
+            status, count, now = await ledger._validate(db, ticket, contract, access, locked)
+            if status != "already_registered":
+                raise PermissionError("census_handoff_unavailable")
+            row = locked.attempt
+            summary = summary_for(
+                request, ticket, key, locked.grants[key], req=contract.requirements[0],
+                window=ledger._policy.window, count=count,
+            )
+            result = transition(
+                operation, summary, stored=row["recipient_binding"],
+                accepted=row["accepted_ns"] is not None,
+            )
+            if result in ("staged", "accepted"):
+                cursor = await db.execute(
+                    "UPDATE agent_memory_census_attempts SET recipient_binding=%s,accepted_ns=%s "
+                    "WHERE request_key=%s",
+                    (summary.proof_sha256, now if result == "accepted" else None, request),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("census_inbox_not_written")
+            return result
