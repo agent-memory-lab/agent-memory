@@ -72,6 +72,24 @@ def registered_questions(questions: Mapping[str, FactGroup] | None):
     return MappingProxyType(routes)
 
 
+def validate_fact_pair(scope, groups):
+    """The first native pair port is restricted to two distinct local plain fields."""
+    if (
+        type(scope) is not MemoryScope
+        or type(groups) is not tuple
+        or len(groups) != 2
+        or any(
+            type(group) is not FactGroup
+            or not group.claim_key
+            or group.value_template is not None
+            or scope.project(group.scope_level) != scope
+            for group in groups
+        )
+        or groups[0].claim_key == groups[1].claim_key
+    ):
+        raise ValueError("two_distinct_local_plain_fact_groups_required")
+
+
 class FactGroupOverflow(ValueError):
     """All members are required to determine the state of this group."""
 

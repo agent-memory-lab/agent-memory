@@ -9,80 +9,96 @@ from .fact_lookup import (
     attach_source_quote,
     authorized_snapshot,
     project_group,
+    validate_fact_pair,
     visible_partitions,
 )
 from .temporal_history import SQLiteClaimHistory
 
 
 def read_fact_group(repository, scope, group, valid_at, known_at):
-    projected = scope.project(group.scope_level)
-    # The generic write context drains outstanding lexical work on commit.
-    # A point read uses only authority tables, even when the index is behind.
+    # Do not drain unrelated lexical work on a point read.
     with closing(repository._connect()) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
-        key = group.key(scope)
-        if group.claim_key:
-            claims = SQLiteClaimHistory(repository).read(
-                conn,
-                scope,
-                valid_at,
-                known_at,
-                legacy_only=True,
-                fact_key=(projected.partition_key(), key),
+        return _read_fact_group(conn, repository, scope, group, valid_at, known_at)
+
+
+def read_fact_pair(repository, scope, groups, valid_at, known_at):
+    """Read both complete groups in one authority snapshot, not two transactions."""
+    validate_fact_pair(scope, groups)
+    with closing(repository._connect()) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        return tuple(
+            _read_fact_group(conn, repository, scope, group, valid_at, known_at)
+            for group in groups
+        )
+
+
+def _read_fact_group(conn, repository, scope, group, valid_at, known_at):
+    projected = scope.project(group.scope_level)
+    key = group.key(scope)
+    if group.claim_key:
+        claims = SQLiteClaimHistory(repository).read(
+            conn,
+            scope,
+            valid_at,
+            known_at,
+            legacy_only=True,
+            fact_key=(projected.partition_key(), key),
+        )
+        info = {"conflicts": [], "atom_support": {}}
+        rows, versions = len(claims), 0
+    else:
+        try:
+            records = repository._admission_snapshot(
+                conn, projected, known_at=known_at, slot_key=key
             )
-            info = {"conflicts": [], "atom_support": {}}
-            rows, versions = len(claims), 0
-        else:
-            try:
-                records = repository._admission_snapshot(
-                    conn, projected, known_at=known_at, slot_key=key
-                )
-            except FactGroupOverflow:
-                return FactSnapshot((), records_read=1025, partial_reason="group_capacity")
-            claims, info, rows, versions = project_group(records, valid_at, known_at)
-        if not claims:
-            return FactSnapshot((), info, rows, versions)
-        live = {
-            r[0]
-            for r in conn.execute(
-                "SELECT id FROM claims WHERE partition_key=? AND archived_at IS NULL "
-                "AND id IN (SELECT value FROM json_each(?))",
-                (projected.partition_key(), json.dumps([c.id for c in claims])),
-            )
-        }
-        ids = sorted({i for c in claims for i in c.provenance.source_event_ids})
-        sources = {
-            r[0]
-            for r in conn.execute(
-                "SELECT id FROM events WHERE tenant_id=? AND namespace=? AND archived_at IS NULL "
-                "AND id IN (SELECT value FROM json_each(?))",
-                (scope.tenant_id, scope.namespace, json.dumps(ids)),
-            )
-        }
-        if group.claim_key and sources:
-            sources -= _protected(conn, scope, sources)
-        snapshot = authorized_snapshot(group, claims, info, rows, versions, live, sources)
-        if not group.claim_key or not snapshot.claims or not snapshot.claims[0].text.strip():
-            return snapshot
-        # A promoted Claim can remain authorized outside its raw source scope.
-        # Only return quote coordinates for a visible, current source.
-        claim = snapshot.claims[0]
-        where, params = repository._visible_scope_clause(scope)
-        row = conn.execute(
-            "SELECT id, content_hash, instr(content,?) AS position, content=? AS whole_source "
-            f"FROM events WHERE {where} "
-            "AND archived_at IS NULL AND id IN (SELECT value FROM json_each(?)) "
-            "AND instr(content,?)>0 ORDER BY whole_source DESC, id LIMIT 1",
-            (
-                claim.text,
-                claim.text,
-                *params,
-                json.dumps(claim.provenance.source_event_ids),
-                claim.text,
-            ),
-        ).fetchone()
-        return attach_source_quote(group, snapshot, row)
+        except FactGroupOverflow:
+            return FactSnapshot((), records_read=1025, partial_reason="group_capacity")
+        claims, info, rows, versions = project_group(records, valid_at, known_at)
+    if not claims:
+        return FactSnapshot((), info, rows, versions)
+    live = {
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM claims WHERE partition_key=? AND archived_at IS NULL "
+            "AND id IN (SELECT value FROM json_each(?))",
+            (projected.partition_key(), json.dumps([c.id for c in claims])),
+        )
+    }
+    ids = sorted({i for c in claims for i in c.provenance.source_event_ids})
+    sources = {
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM events WHERE tenant_id=? AND namespace=? AND archived_at IS NULL "
+            "AND id IN (SELECT value FROM json_each(?))",
+            (scope.tenant_id, scope.namespace, json.dumps(ids)),
+        )
+    }
+    if group.claim_key and sources:
+        sources -= _protected(conn, scope, sources)
+    snapshot = authorized_snapshot(group, claims, info, rows, versions, live, sources)
+    if not group.claim_key or not snapshot.claims or not snapshot.claims[0].text.strip():
+        return snapshot
+    # A promoted Claim can remain authorized outside its raw source scope.
+    # Only return quote coordinates for a visible, current source.
+    claim = snapshot.claims[0]
+    where, params = repository._visible_scope_clause(scope)
+    row = conn.execute(
+        "SELECT id, content_hash, instr(content,?) AS position, content=? AS whole_source "
+        f"FROM events WHERE {where} "
+        "AND archived_at IS NULL AND id IN (SELECT value FROM json_each(?)) "
+        "AND instr(content,?)>0 ORDER BY whole_source DESC, id LIMIT 1",
+        (
+            claim.text,
+            claim.text,
+            *params,
+            json.dumps(claim.provenance.source_event_ids),
+            claim.text,
+        ),
+    ).fetchone()
+    return attach_source_quote(group, snapshot, row)
 
 
 def _protected(conn, scope, sources):
