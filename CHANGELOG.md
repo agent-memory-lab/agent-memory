@@ -31,6 +31,11 @@ the first stable release.
 
 ### Fixed
 
+- Prevent later writes and corrections from reviving a forgotten interval on
+  SQLite and PostgreSQL. Existing observations may gain an internal
+  `retained_windows` field when coverage shrinks. Upgrade writers together
+  before resuming writes. See the [upgrade notes](docs/BITEMPORAL_MEMORY.md).
+
 - Forward native retrieval options through the SQLite plugin and local facade.
   PostgreSQL accepts lossless packing and rejects explicit source expansion before
   connecting. Native factories reject unknown options and verify passage rerankers.
