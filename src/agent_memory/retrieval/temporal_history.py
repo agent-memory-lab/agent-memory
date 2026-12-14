@@ -8,6 +8,7 @@ All intervals are half-open. System timestamps come from the trusted writer.
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -56,7 +57,7 @@ def load_claim(payload: str | dict) -> Claim:
     return Claim(**data)
 
 
-def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
+def materialize(claims: list[Claim], *, windows=None) -> tuple[Claim, ...]:
     """Resolve valid intervals by effective time, never by arrival order.
 
     Newer effective starts take precedence. Equal starts use observation order.
@@ -65,7 +66,8 @@ def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
     """
     if len(claims) > MAX_OBSERVATIONS_PER_KEY:
         raise ValueError("temporal observation limit reached for this key")
-    boundaries: set[datetime] = set()
+    windows = windows or {}
+    boundaries = {t for edges in windows.values() for t in edges}
     for claim in claims:
         start = aware(claim.valid_from, "valid_from")
         end = aware(claim.valid_to, "valid_to") if claim.valid_to else None
@@ -75,6 +77,8 @@ def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
         if end is not None:
             boundaries.add(end)
     segments: list[Claim] = []
+    if len(boundaries) > 2 * MAX_OBSERVATIONS_PER_KEY:
+        raise ValueError("temporal interval limit reached for this key")
     points = sorted(boundaries)
     for index, start in enumerate(points):
         end = points[index + 1] if index + 1 < len(points) else None
@@ -82,6 +86,7 @@ def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
             c
             for c in claims
             if c.valid_from <= start and (c.valid_to is None or start < c.valid_to)
+            and (c.id not in windows or bisect_right(windows[c.id], start) % 2)
         ]
         if not visible:
             continue
@@ -93,6 +98,70 @@ def materialize(claims: list[Claim]) -> tuple[Claim, ...]:
                 replace(winner, valid_from=start, valid_to=end, status=ClaimStatus.ACTIVE)
             )
     return tuple(segments)
+
+
+def _instant(value):
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def _payload(value):
+    return json.loads(value) if isinstance(value, str) else dict(value)
+
+
+def scrub_payload(payload, removed):
+    data = _payload(payload)
+    source = data["provenance"]
+    source["source_event_ids"] = [s for s in source["source_event_ids"] if s not in removed]
+    return json.dumps(data, sort_keys=True)
+
+
+def republish(rows, previous, new_ids):
+    """Older observations can only lose coverage. A fresh one may fill a gap.
+
+    The previous snapshot includes a live target being corrected, so moving
+    its start later can still expose the prior value. Erasure and archival
+    remove coverage instead. Persist only restrictions, never erased values.
+    """
+    # Adjacent half-open segments share an endpoint. Keep only transitions
+    # into or out of coverage, with no final end for an open interval.
+    if len(previous) > 2 * MAX_OBSERVATIONS_PER_KEY:
+        raise ValueError("temporal interval limit reached for this key")
+    edges = []
+    for row in previous:
+        start, end = _instant(row["valid_from"]), _instant(row["valid_to"])
+        if edges and edges[-1] == start:
+            edges.pop()
+        else:
+            edges.append(start)
+        if end is not None:
+            edges.append(end)
+    claims, windows, updates = [], {}, []
+    for row in rows:
+        payload = _payload(row["payload_json"])
+        saved = payload.pop("retained_windows", None)
+        observed = _instant(row["observed_at"])
+        claim = load_claim({**payload, "provenance": _payload(row["provenance_json"])})
+        claims.append(replace(claim, system_from=observed))
+        if claim.id in new_ids:
+            continue
+        if saved is None:
+            prior = [claim.valid_from]
+            if claim.valid_to:
+                prior.append(claim.valid_to)
+        else:
+            prior = [_instant(t) for t in saved]
+        # Intersect the observation's retained intervals with the live snapshot.
+        kept = []
+        for t in sorted(set(prior).union(edges)):
+            visible = bisect_right(prior, t) % 2 and bisect_right(edges, t) % 2
+            if visible != len(kept) % 2:
+                kept.append(t)
+        if kept != prior:
+            payload["retained_windows"] = [t.isoformat() for t in kept]
+            updates.append((json.dumps(payload, sort_keys=True), claim.id))
+        if saved is not None or kept != prior:
+            windows[claim.id] = kept
+    return materialize(claims, windows=windows), updates
 
 
 def claim_as_known(claim: Claim, known_at: datetime) -> Claim:
@@ -170,7 +239,7 @@ class SQLiteClaimHistory:
         # Migration publishes only the surviving state; previous overwritten
         # interpretations are unknowable and must not be represented as history.
         floor = utc_now()
-        keys = set()
+        keys = {}
         for row in connection.execute("""
             SELECT * FROM claims WHERE archived_at IS NULL AND status IN ('active', 'superseded')
             AND id NOT IN (SELECT claim_id FROM claim_observations)
@@ -182,9 +251,9 @@ class SQLiteClaimHistory:
                 "INSERT INTO claim_observations VALUES (?, ?, ?, ?, ?, 0, 1)",
                 (claim.id, row["partition_key"], claim.key, floor.isoformat(), dump_claim(claim)),
             )
-            keys.add((claim.scope.partition_key(), claim.key))
+            keys.setdefault((row["partition_key"], claim.key), set()).add(claim.id)
         for partition, key in keys:
-            self.publish(connection, partition, key, floor)
+            self.publish(connection, partition, key, floor, new_ids=keys[partition, key])
 
     def record(self, connection, claim: Claim) -> None:
         start = aware(claim.valid_from, "valid_from")
@@ -217,7 +286,7 @@ class SQLiteClaimHistory:
             "INSERT INTO claim_observations VALUES (?, ?, ?, ?, ?, 0, 0)",
             (claim.id, partition, claim.key, now.isoformat(), dump_claim(claim)),
         )
-        self.publish(connection, partition, claim.key, now)
+        self.publish(connection, partition, claim.key, now, new_ids=(claim.id,))
 
     def next_time(self, connection, partition, key):
         row = connection.execute(
@@ -239,7 +308,7 @@ class SQLiteClaimHistory:
             now = self.next_time(connection, row["partition_key"], row["claim_key"])
             self.publish(connection, row["partition_key"], row["claim_key"], now)
 
-    def publish(self, connection, partition, key, now):
+    def publish(self, connection, partition, key, now, *, new_ids=()):
         rows = connection.execute(
             """
             SELECT o.*, c.provenance_json FROM claim_observations o
@@ -250,20 +319,21 @@ class SQLiteClaimHistory:
         """,
             (partition, key, MAX_OBSERVATIONS_PER_KEY + 1),
         ).fetchall()
-        claims = []
-        for row in rows:
-            original = load_claim(row["payload_json"])
-            current = json.loads(row["provenance_json"])
-            current["source_event_ids"] = tuple(current["source_event_ids"])
-            current["created_at"] = datetime.fromisoformat(current["created_at"])
-            claims.append(
-                replace(
-                    original,
-                    provenance=Provenance(**current),
-                    system_from=datetime.fromisoformat(row["observed_at"]),
-                )
+        previous = ()
+        if len(rows) > len(new_ids):
+            previous = connection.execute(
+                """SELECT v.valid_from, v.valid_to FROM claim_versions v
+                   JOIN claims c ON c.id = v.claim_id
+                   WHERE v.partition_key = ? AND v.claim_key = ?
+                   AND v.system_to IS NULL AND c.archived_at IS NULL
+                   ORDER BY v.valid_from LIMIT ?""",
+                (partition, key, 2 * MAX_OBSERVATIONS_PER_KEY + 1),
+            ).fetchall()
+        segments, updates = republish(rows, previous, new_ids)
+        if updates:
+            connection.executemany(
+                "UPDATE claim_observations SET payload_json = ? WHERE claim_id = ?", updates
             )
-        segments = materialize(claims)
         connection.execute(
             "UPDATE claim_versions SET system_to = ? "
             "WHERE partition_key = ? AND claim_key = ? AND system_to IS NULL",
@@ -372,13 +442,7 @@ class SQLiteClaimHistory:
                 f"SELECT {identity}, payload_json FROM {table} WHERE claim_id = ?", (claim_id,)
             ).fetchall()
             for row in rows:
-                claim = load_claim(row["payload_json"])
-                sources = tuple(
-                    source for source in claim.provenance.source_event_ids if source not in removed
-                )
-                payload = dump_claim(
-                    replace(claim, provenance=replace(claim.provenance, source_event_ids=sources))
-                )
+                payload = scrub_payload(row["payload_json"], removed)
                 connection.execute(
                     f"UPDATE {table} SET payload_json = ? WHERE {identity} = ?",
                     (payload, row[identity]),

@@ -1,8 +1,8 @@
-# V8.0.0 实施计划 · 修订 8
+# V8.0.0 实施计划 · 修订 9
 
 2026-12-14　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
 
-当前在 `design/v8-evidence-runtime` 的 [Draft PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 实施阶段 01。01F 统一恢复流程，01G 验证 PostgreSQL 受限登记。01H 复用两库的登记状态，完成同库单角色交接。当前先交付单库 MVP，保持默认策略。每批以已验证的分支提交为起点。
+集成分支为 [dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8)。[PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 已合入该分支，基线为 [33a1add5](https://github.com/agent-memory-lab/agent-memory/commit/33a1add54526388cc0790a3926ddce840e12fc2a)。阶段 01 继续核对写入、历史查询、授权、恢复及遗忘。每次从已验证的开发分支提交出发，独立核对变更与测试。发布和主分支合并另行验收。
 
 ## 先运行，再复核
 
@@ -21,12 +21,12 @@ python -m pytest -q tests/test_v8_mvp.py -k "not postgres"
 | 改动前 | 记录远端提交、现有失败及受影响的调用链，重跑已有 V8 套件 | 区分已有问题与本批回归，能用反例复现待修问题 |
 | 开发中 | 运行上面的示例和快检。为新行为增加成功、拒绝、重试或回滚用例 | 检查实际来源和接收人的可见字段，不能只检查调用成功 |
 | 推送前 | 在临时 SQLite 与 PostgreSQL 测试库执行下方回归，复核依赖方向和变更差异 | 涉及两库的用例均执行。记录失败、跳过、耗时和代码摘要。出现退化先修复 |
-| 推送后 | 在 [PR 检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks) 按本次提交核对 core 和 postgres-live 的完整结果及 `full-dual.xml` | 不沿用旧提交的结果。未跑到的后端标记待验。阶段验收另查真实效果 |
+| 推送后 | 在 [GitHub Actions](https://github.com/agent-memory-lab/agent-memory/actions/workflows/ci.yml) 按本次 PR 提交核对 core 和 postgres-live 的完整结果及 `full-dual.xml` | 不沿用旧提交的结果。未跑到的后端标记待验。阶段验收另查真实效果 |
 
-以下命令在已配置测试库和 PostgreSQL 适配器的环境运行。仅限隔离测试库，需设置 `AGENT_MEMORY_TEST_POSTGRES_DSN` 并提供 `pg_dump`。具体扩展回归见[本批记录](phase-01-mvp-validation.json)。
+以下命令在已配置测试库和 PostgreSQL 适配器的环境运行。仅限隔离测试库，需设置 `AGENT_MEMORY_TEST_POSTGRES_DSN` 并提供 `pg_dump`。具体扩展回归见[本批记录](phase-01-replay-validation.json)。
 
 ```bash
-python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_registered_fact_lookup.py tests/test_evidence_research*.py -ra
+python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_registered_fact_lookup.py tests/test_bitemporal_claims.py tests/test_evidence_research*.py -ra
 ```
 
 ## 阶段安排
@@ -53,6 +53,7 @@ python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_reg
 | 01G | V8-16、17、19 | 单一清单的现行来源、时间窗、受限登记和恢复后重新授权，见[联合回归](phase-01g-validation.json)。 |
 | 01H | V8-18 | 一个请求绑定一个接收人，接收和读取均重新授权，见[两库回归](phase-01h-validation.json)。 |
 | MVP | V8-21 | [一次更正](../../../examples/v8_mvp.py)同时支持历史引用和受限计数，沿用既有写事务、登记与终验。 |
+| MVP 回放 | V8-22 | [PR 状态与双库重启](../../../tests/test_v8_mvp.py)验证旧说明和最新状态的引用。擦除后其他日期的写入不得恢复缺失区间。 |
 
 ### 已有能力与待核对项
 
@@ -67,7 +68,8 @@ python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_reg
 
 | 优先级 | 验收链路 | 应观察到的结果 |
 | --- | --- | --- |
-| 1 | MVP 接入复核 | 复用现有入口回放一组真实脱敏的历史更正，核对错误引用、错误拒答、断开重开后的状态及延迟。将失败样例固化为回归。 |
+| 1 | MVP 业务复核 | 已回放仓库状态变化和双库重启。继续用获授权的脱敏业务样本区分错误引用、错误拒答和确实缺少来源，按查询类型报告延迟。 |
+| 1 | 升级复核 | 核验旧备份重放、部分来源删除与并发写入，区分升级前已被错误重建的历史与升级后新增的空档。 |
 | 后续 | 01I · 独立接收端的恢复边界 | 先构造独立接收库提交后丢确认、发送库回退和撤权的故障场景。由接收端保留业务去重键。授权不可用时拒绝读取。 |
 | 2 | 跨角色冲突 | 两个来源按权限交集处理分歧与反证。接收人有权取得结论仍不能推出无权读取的字段。 |
 | 3 | 派生索引与历史输入 | 复测摘要、缓存、外部审批和跨库删除竞态。度量孤立向量数量、回收延迟、重查率、P95 和写放大。 |

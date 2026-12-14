@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timedelta
 
 import pytest
 import test_atom_admission as base
@@ -228,3 +229,89 @@ def test_runnable_example(tmp_path):
                  "duplicate": True, "after_erasure": "unknown"},
         "reviewer": {"corrections": 1, "after_revocation": "denied"},
     }
+
+
+@pytest.mark.parametrize("erase", [False, True])
+def test_reopen_and_later_publications_preserve_a_forgotten_interval(store, tmp_path, erase):
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            repo = engine.repository
+            memory, first, prior = await seed(repo, scope, clock)
+            saved = await memory.remember_fact(QUESTION, "B", **correction(prior))
+            await memory.forget(memory_ids=(saved.event_id,), erase=erase)
+            if hasattr(repo, "pool"):
+                fresh = type(repo).from_dsn(repo.pool.conninfo, max_size=2)
+            else:
+                fresh = type(repo)(tmp_path / "admission.db")
+            await memory.provider.close()
+            kernel = configured(fresh, {QUESTION: GROUP}, require_delivery_guard=True)
+            async with AgentMemory(kernel, scope) as reopened:
+                async def check_gap(day):
+                    a = await reopened.recall_fact(QUESTION, valid_at=at(day))
+                    assert (a.status, a.value, a.citations) == ("unknown", None, ())
+
+                clock[0] = at(16)
+                await check_gap(7)
+                later = await reopened.remember_fact(
+                    QUESTION, "C", valid_from=at(16), idempotency_key="r4",
+                )
+                await check_gap(5)
+                await check_gap(12)
+                clock[0] = at(20)
+                await reopened.remember_fact(
+                    QUESTION, "C", valid_from=at(19), idempotency_key="r5",
+                    corrects_id=later.claim_ids[0],
+                )
+                await check_gap(17)
+                old = await reopened.recall_fact(QUESTION, valid_at=at(7), known_at=at(12))
+                assert old.citations == (Citation(first.claim_ids[0], (first.event_id,)),)
+                assert (await reopened.recall_fact(QUESTION, valid_at=at(19))).value == "C"
+                clock[0] = at(21)
+                restored = await reopened.remember_fact(
+                    QUESTION, "D", valid_from=at(10), idempotency_key="r6",
+                )
+                await check_gap(9)
+                direct = await reopened.recall_fact(QUESTION, valid_at=at(10))
+                assert direct.value == "D"
+                assert direct.citations == (Citation(restored.claim_ids[0], (restored.event_id,)),)
+
+    asyncio.run(run())
+
+
+def test_pr49_stale_plan_and_merge_record_are_cited_at_their_cutoffs(store):
+    """Replay repository facts offline. Only arrival times are simulated."""
+    draft = datetime.fromisoformat("2026-12-14T03:02:01Z")  # 739e83d5, plan.md
+    merged = datetime.fromisoformat("2026-12-14T03:43:07Z")  # PR #49 merged_at
+    tick = timedelta(seconds=1)
+    question = "第 49 号合并请求是什么状态？"
+    group = FactGroup(ScopeLevel.SESSION, claim_key="pr.49.state")
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            memory = await AgentMemory(
+                configured(engine.repository, {question: group}), scope,
+                require_delivery_guard=True,
+            ).initialize()
+            clock[0] = draft
+            original = await memory.remember_fact(
+                question, "草稿", valid_from=draft, idempotency_key="739e83d5/plan",
+            )
+            clock[0] = merged + tick
+            stale = await memory.remember_fact(
+                question, "草稿", valid_from=merged, idempotency_key="33a1add5/plan",
+            )
+            clock[0] = merged + 2 * tick
+            actual = await memory.remember_fact(
+                question, "已合并", valid_from=merged, idempotency_key="pull/49/merged_at",
+                corrects_id=stale.claim_ids[0],
+            )
+            for valid, known, expected, source in (
+                (draft, clock[0], "草稿", original),
+                (merged, merged + tick, "草稿", stale),
+                (merged, clock[0], "已合并", actual),
+            ):
+                answer = await memory.recall_fact(question, valid_at=valid, known_at=known)
+                assert (answer.status, answer.value) == ("supported", expected)
+                assert answer.citations == (Citation(source.claim_ids[0], (source.event_id,)),)
+
+    asyncio.run(run())
