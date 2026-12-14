@@ -524,6 +524,11 @@ class EvidenceResearchLoop:
                         session.events.append(
                             ResearchEvent("retrieve_" + route, batch.partial_reason)
                         )
+                    # A closed pair must not fall through to open acquisition or
+                    # disclose one operand when the other could not be certified.
+                    if (batch.partial_reason
+                            and getattr(self.backend, "require_complete_retrieval", False) is True):
+                        raise _Stop(batch.partial_reason)
                     if restricted and (batch.partial_reason or not batch.receipts):
                         raise _Stop("restricted_census_unavailable")
                     fresh = evidence_records((*bundles, batch.bundle))
