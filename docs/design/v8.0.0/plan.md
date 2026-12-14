@@ -1,8 +1,8 @@
-# V8.0.0 实施计划 · 修订 4
+# V8.0.0 实施计划 · 修订 5
 
-2026-12-13　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
+2026-12-14　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
 
-当前在 `design/v8-evidence-runtime` 的 [Draft PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 实施阶段 01。恢复实现以 `9c753c40` 为基线。交接与索引批次接续[恢复提交](https://github.com/agent-memory-lab/agent-memory/commit/3785f0c829ffde4b7f3963933761b8ef390b1129)。优先保证历史、身份和交付正确，随后再用独立实验决定是否增加检索轮次、长期视图或学习策略。每个阶段独立提交、独立评估。阶段通过不自动变更默认策略。
+当前在 `design/v8-evidence-runtime` 的 [Draft PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 实施阶段 01。SQLite 恢复批次以 `9c753c40` 为基线；01F PostgreSQL 批次接续 `c98bfb2b`。交接与索引批次接续[恢复提交](https://github.com/agent-memory-lab/agent-memory/commit/3785f0c829ffde4b7f3963933761b8ef390b1129)。优先保证历史、身份和交付正确，随后再用独立实验决定是否增加检索轮次、长期视图或学习策略。每个阶段独立提交、独立评估。阶段通过不自动变更默认策略。
 
 | 顺序 | 需要回答的问题 | 继承的实验与任务 |
 | --- | --- | --- |
@@ -35,12 +35,32 @@
 
 | 优先级 | 验收链路 | 应观察到的结果 |
 | --- | --- | --- |
-| 1 | PostgreSQL 严格恢复与受限登记 | 同一组 SQLite 反例移植到真实 PG。旧备份、缺失修订、撤权重授、双连接登记、进程中断和恢复后新请求均验证。记录迁移与回退边界。 |
+| 1 | PostgreSQL 受限登记与角色权限 | 01F 已补原生持久恢复屏障，验证旧备份、缺失修订、双连接、进程中断、快照与过时重放。接续实现 PG census 范围版本、双连接登记、撤权重授与恢复后显式新授权；不能用原生门禁代替交付授权。 |
 | 2 | 跨服务交付与角色冲突 | 将本地接收扩展到独立接收库。用同一业务键重试，覆盖远端提交后丢确认、发送端回退、接收端重启和授权服务不可用。双来源按权限交集处理分歧，无权字段不传播。 |
 | 3 | 派生索引与历史输入 | 复测摘要、缓存、外部审批和跨库删除竞态。度量孤立向量数量、回收延迟、重查率、P95 和写放大。 |
 | 并行准备 | 阶段 02 输入冻结 | 先核对数据、50/450 划分、候选、来源版本和费用账本。阶段 01 验收前不使用留出集选策略或宣称效果提升。 |
 
 优先复用已有依赖存储、删除日志和队列。每批分别记录工作区测试、对应提交 CI、双后端验收与独立效果。真实外部发送、模型与工具调用均需独立受控环境。
+
+### 01F · PostgreSQL 原生恢复屏障
+
+以 `c98bfb2b` 为基线，新增 `PostgresRestoreReadiness` 与 026 增量迁移。原生入口通过后端协议校验恢复代次；恢复声明、重放、全部分区验收和开放服务分开执行。PG 写事务先取共享恢复锁，恢复开始与完成先取独占锁；锁等待前固定 READ COMMITTED，命名空间全部预锁后才核对全局调度时钟。重放的代次和外部清单检查进入真正的写事务，SQLite 同步修复相同竞态。
+
+本批验收覆盖实际 pg_dump 备份与恢复、缺少来源修订、空登记分区、在途结果、子进程退出和并发恢复。记录见 [01F 验证](phase-01.md) 与 [机器记录](phase-01f-validation.json)。原生恢复不等于 PG 受限清单交付完成；独立队列、向量和本体适配器继续由宿主在恢复期间停止服务。新增锁的吞吐、写放大和 P95 待测，阶段 01 仍保持开放。
+
+### 01G · PG 受限登记的最小闭环
+
+接续 V8-16、17、19，先实现“显式来源修订与时间窗 → prepare → commit → 恢复后重新授权”。第一批限一个已注册 domain、单项 enumeration/absence 与 census 路由。先确定当前修订再应用半开时间窗，保持 SQLite 的输入和预算约束。同库角色交接在登记通过之后单独验收。
+
+| 顺序 | 实现范围 | 退出条件 |
+| --- | --- | --- |
+| G1 | PG census epochs/revisions、单一 current 修订约束及事件区间索引；空父分区也登记。写入、更正、归档、删除、TRUNCATE 均推进相关范围版本。 | 空集首写、同值恢复、跨窗更正和缺失触发器使旧范围证明失效；幂等重放不推进修订。 |
+| G2 | 在同一 UoW 观察来源修订和读取清单；来源校验使用已有连接。分别约束扫描、行数、字节和正文预算。 | 未登记来源、无权输入或截断结果不得形成完整/缺席证明；正常对照与 SQLite 一致。 |
+| G3 | 独立 delivery store/access/attempts 表；绑定 actor、purpose、scope、policy、授权代次、范围摘要和结果。复用恢复锁与 admission 锁。 | 双连接 prepare 仅一个 attempt，commit 仅一次 accepted；重试不延长 TTL，已登记重试也复核当前授权和范围。 |
+| G4 | 新恢复代次的 begin 同事务轮换 store ID、关闭 grant 并推进授权代次，保留 attempts。新分区表加入 01F 覆盖清单。 | 旧票和旧授权失效；同 ID 重启保留恢复后的新授权；新 ID 再次使旧凭据失效；不清空去重历史。 |
+| G5 | 真 PG 提交前中断、提交后丢确认、锁等待后到期和恢复后重新授权。随后再实现同库 stage/accept/read。 | 登记与交接分开记录。独立接收库、网络发送、外部 IAM 与自由文本不计入 01G 完成范围。 |
+
+新 ledger 不复用仅承载 target/sequence 的 `retention_delivery`。统一锁顺序为 shared recovery → admission namespace → census 范围 → 授权 → request/attempt；锁等待与重算后重新检查到期时间。上述接口描述操作语义，实施时逐项评审并保留独立迁移与回退边界。
 
 ### 接口边界
 

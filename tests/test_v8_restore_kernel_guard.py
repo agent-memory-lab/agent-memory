@@ -210,3 +210,128 @@ class RestoreKernelGuardTests(IsolatedAsyncioTestCase):
                 body_computed = True
                 self.assertEqual(await gate.begin(self.repository), "pending")
         self.assertTrue(body_computed)
+
+    async def test_superseded_replay_cannot_commit_before_its_postcheck(self):
+        pins, body = await self._pins()
+        first = SQLiteRestoreReadiness(lambda: pins, recovery_id="replay-old")
+        newer = SQLiteRestoreReadiness(lambda: pins, recovery_id="replay-new")
+        await first.begin(self.repository)
+        operator = self._operator()
+        replay = operator._replay_verified_stream
+
+        async def supersede(*args):
+            await newer.begin(self.repository)
+            return await replay(*args)
+
+        with patch.object(operator, "_replay_verified_stream", supersede):
+            with self.assertRaisesRegex(RetentionError, "generation_mismatch"):
+                await first.replay(operator, io.BytesIO(body), reason="replay-race")
+        async with self.repository.unit_of_work() as uow:
+            self.assertEqual(await uow.purge_restore_count(self.scope), 0)
+            self.assertEqual(await uow.purge_head(self.scope), 0)
+        await newer.replay(operator, io.BytesIO(body), reason="replay-race")
+        self.assertEqual(await newer.complete(self.repository), "ready")
+        self.kernel.restore_readiness = newer
+        await self._read_control()
+
+    async def test_external_pin_change_after_receipt_write_rolls_back_replay(self):
+        pins, body = await self._pins()
+        original_pin = pins[self.scope]
+        gate = SQLiteRestoreReadiness(lambda: pins, recovery_id="replay-pin-race")
+        await gate.begin(self.repository)
+        uow_type = type(self.repository.unit_of_work())
+        put = uow_type.purge_restore_put
+
+        async def advance_pin(uow, *args):
+            await put(uow, *args)
+            pins[self.scope] = dict(original_pin, authority_id="replacement-authority")
+
+        with patch.object(uow_type, "purge_restore_put", advance_pin):
+            with self.assertRaisesRegex(RetentionError, "pin_changed"):
+                await gate.replay(self._operator(), io.BytesIO(body), reason="pin-race")
+        async with self.repository.unit_of_work() as uow:
+            self.assertEqual(await uow.purge_restore_count(self.scope), 0)
+        pins[self.scope] = original_pin
+        await gate.replay(self._operator(), io.BytesIO(body), reason="pin-race")
+        self.assertEqual(await gate.complete(self.repository), "ready")
+
+    async def test_forget_rechecks_generation_inside_the_deletion_transaction(self):
+        pins, _ = await self._pins()
+        gate = SQLiteRestoreReadiness(lambda: pins, recovery_id="forget-race")
+        original = self.repository.guarded_forget
+
+        async def restore_before_delete(request):
+            await gate.begin(self.repository)
+            return await original(request)
+
+        from agent_memory.domain import ForgetMode, ForgetRequest
+
+        with patch.object(self.repository, "guarded_forget", restore_before_delete):
+            with self.assertRaises(RetentionError):
+                await self.kernel.forget(ForgetRequest(
+                    self.scope, all_in_scope=True, mode=ForgetMode.ERASE,
+                ))
+        async with self.repository.unit_of_work() as uow:
+            self.assertEqual(await uow.purge_head(self.scope), 0)
+            self.assertEqual(await uow.retention_epoch(self.scope), 0)
+
+    async def test_begin_cannot_recreate_a_missing_marker(self):
+        _, pins, _ = await self._ready()
+        async with self.repository.unit_of_work() as uow:
+            await uow.run_sync(lambda db: db.execute("DELETE FROM retention_restore_state"))
+        newer = SQLiteRestoreReadiness(lambda: pins, recovery_id="new")
+        with self.assertRaisesRegex(RetentionError, "state_unavailable"):
+            await newer.begin(self.repository)
+
+    async def test_derived_only_partition_needs_a_pin(self):
+        pins, body = await self._pins()
+        other = MemoryScope(self.scope.tenant_id, session_id="derived-only")
+        async with self.repository.unit_of_work() as uow:
+            await uow.derived_put(other, "subscription_index", "scope", {"epoch": 1})
+        gate = SQLiteRestoreReadiness(lambda: pins, recovery_id="incomplete")
+        await gate.begin(self.repository)
+        await gate.replay(self._operator(), io.BytesIO(body), reason="missing-partition")
+        with self.assertRaisesRegex(RetentionError, "partition_not_pinned"):
+            await gate.complete(self.repository)
+
+    async def test_pin_loss_during_ingest_rolls_back_event(self):
+        from agent_memory.domain import MemoryEvent
+
+        _, pins, _ = await self._ready()
+        uow_type = type(self.repository.unit_of_work())
+        append = uow_type.append_event
+
+        async def lose_pin(uow, event):
+            await append(uow, event)
+            pins.clear()
+
+        event = MemoryEvent(self.scope, "user.message", "Interrupted write")
+        with patch.object(uow_type, "append_event", lose_pin):
+            with self.assertRaisesRegex(RetentionError, "pin_unavailable"):
+                await self.kernel.ingest_event(event)
+        async with self.repository.unit_of_work() as uow:
+            self.assertIsNone(await uow.get_source_event(self.scope, event.id))
+
+    async def test_legacy_gate_cannot_verify_or_replay_a_managed_store(self):
+        _, pins, body = await self._ready()
+        legacy = RestoreReadiness(lambda: pins)
+        with self.assertRaisesRegex(RetentionError, "generation_mismatch"):
+            await legacy.verify(self.repository, self.scope)
+        with self.assertRaisesRegex(RetentionError, "generation_mismatch"):
+            await legacy.replay(self._operator(), io.BytesIO(body), reason="native-restore-test")
+
+    async def test_kernel_and_direct_gate_check_each_native_boundary_once(self):
+        gate, _, _ = await self._ready()
+        repo = self.repository
+        for access in (gate.access(repo, self.scope), self.kernel.serving_access(self.scope)):
+            with patch.object(repo, "guard_restore_state", wraps=repo.guard_restore_state) as check:
+                async with access:
+                    self.assertEqual(check.await_count, 1)
+                self.assertEqual(check.await_count, 2)
+
+    async def test_decision_write_uses_the_restored_kernel_gate(self):
+        from agent_memory import MemoryUsage
+
+        await self._ready()
+        decision = await self.memory.record_decision("answer", memory_usage=MemoryUsage.NONE)
+        self.assertTrue(await self.memory.feedback_status(decision.id, "decision"))

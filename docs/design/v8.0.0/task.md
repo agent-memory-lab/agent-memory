@@ -1,8 +1,8 @@
-# V8.0.0 任务台账 · 修订 4
+# V8.0.0 任务台账 · 修订 5
 
-2026-12-13　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
+2026-12-14　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
 
-**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。V8-17、18 已实现受限清单的同库交接，V8-19 接入 SQLite 恢复与 MCP 重启。V8-08 增加版本绑定与真实 PostgreSQL 回归用例。跨库恢复、独立接收端和真实效果仍待验证。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
+**当前阶段 01 · 可信状态**。[01B 与 01C 回归](phase-01.md)已覆盖历史输入投影、SQLite 受审身份核对及范围版本。V8-16 已覆盖 SQLite 事件清单、显式来源修订与发生时间窗。V8-17、18 已实现受限清单的同库交接，V8-19 已接入 SQLite/MCP，并增加真实 PostgreSQL 原生恢复屏障验收。V8-08 增加版本绑定与真实 PostgreSQL 回归用例。PG 受限清单、独立接收端和真实效果仍待验证。后续阶段保持待验收。编号表示工作项，批次表示实施顺序。历史结果见[前期验证](validation.md)和[12 月 12 日记录](followup-2026-12-12.md)。
 
 ## 01　可信状态
 
@@ -19,7 +19,7 @@
 | V8-17 | 01C、01D | SQLite 部分实现 | [登记](../../../src/agent_memory/retrieval/sqlite_census_delivery.py)与[受限交付](../../../src/agent_memory/retrieval/sqlite_census_handoff.py)共用一次复算。授权、准备、登记与接收在提交前复查外部清单。同库丢确认重试只登记一次。独立发送端、外部授权、其他回答类型和 PG 待验收。 |
 | V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
 | V8-18 | 01D | 同库试点 | [交接回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
-| V8-19 | 01D | SQLite 部分实现 | [恢复门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)复用原生删除日志，持久 pending、恢复代次、旧清单授权/票据失效和全分区验收。覆盖真实备份、丢 gate 的普通读取、同步/typed 写入、后台派发/发布、进程中断、缺失修订拒绝、提交前清单变动回滚、MCP 恢复重启及恢复后新授权正例，见[本批验证](phase-01.md)。PostgreSQL、外部授权与完整跨角色链路仍待验收。 |
+| V8-19 | 01D、01F | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG census 授权与票据轮换、独立队列和完整跨角色链路仍待验收。 |
 
 ## 02—04　质量、成本与迁移
 

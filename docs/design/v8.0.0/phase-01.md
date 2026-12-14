@@ -1,6 +1,6 @@
 # 阶段 01 · 可信状态验证记录
 
-2026-12-13　|　[架构第 12 章及完整方案](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [计划](plan.md) · [任务](task.md) · [文件校验清单](manifest.json) · [PR 检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks)
+2026-12-14　|　[架构第 12 章及完整方案](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [计划](plan.md) · [任务](task.md) · [文件校验清单](manifest.json) · [PR 检查](https://github.com/agent-memory-lab/agent-memory/pull/49/checks)
 
 ## 01A　Reader 输入终验与冲突判定
 
@@ -262,3 +262,37 @@ python3.13 -m pytest -q tests/test_provider_configuration_contract.py tests/test
 ```
 
 另做同库交接压力检查。16 个独立实例、8 个不同请求，每个请求并发确认 16 次。累计首次接收 8 次，重复 120 次。撤权重授后，旧请求的 128 次确认和 128 次读取都被拒绝。SQLite 完整性检查返回 `ok`。这次临时演练单独记录，不计入仓库测试数量。
+
+
+## 01F · PostgreSQL 持久恢复与事务终验
+
+本批以 [c98bfb2b](https://github.com/agent-memory-lab/agent-memory/commit/c98bfb2b05fd420ae90c9e077cca9d6294a56932) 为基线。实现 [PostgresRestoreReadiness](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)、[持久恢复状态](../../../packages/postgres/src/agent_memory_postgres/restore_state.py)和 [026 增量迁移](../../../packages/postgres/migrations/026_restore_barrier.sql)。复用原生删除日志与恢复回执，不新增一套删除协议。软件版本、检索默认策略和阶段验收状态保持原值。
+
+### 行为与复核发现
+
+| 场景 | 本批行为与证据 |
+| --- | --- |
+| 恢复开始、进程重启、同 ID 重试 | 持久 `pending → ready`；同 ID 幂等，已被替代 ID 无法复活。子进程提交 begin 后 `os._exit(23)`，新进程仍必须回放并完成恢复。 |
+| 忘记配置 gate、旧版 gate、错误 ID | 已打开的原生读取、同步写入和 typed admission 均拒绝；相同 ID 的新实例可在 ready 后正常读取和写入。 |
+| 旧备份与缺失修订 | 实际 `pg_dump` 备份经过删除重放后才能使用。日志游标正确但缺少原生删除身份仍拒绝，不能把未知 ID 人工补成已证明修订。 |
+| 空登记分区 | 覆盖 33 张核心分区表，包括只有长期问题定义、document/interpretation 头而没有 events 的分区。漏 pin 时不能完成恢复。 |
+| 多命名空间和调度时钟 | 全部 namespace 先按固定顺序加锁，再读取单例时钟；保留普通调度事务的单 namespace 限制。双 pool、逆序 manifest 的并发 verify 均完成。 |
+| 隔离级别与锁等待 | 原生 UoW 在首次锁 SQL 前设置 READ COMMITTED；真实默认 REPEATABLE READ 连接等待新恢复提交后，仍读到新代次并拒绝旧请求。 |
+| 读取或生成中切换恢复代次 | 旧结果不能借宿主后来换上的新 gate 发布；正常的新请求仍可成功。 |
+| 重放验证完成后被新恢复替代 | 代次与外部 pin 在真正 replay UoW 的进入和可回滚退出处检查；旧 replay 不删来源、不推进日志、不写回执。重复回执也执行退出检查。 |
+| 删除入口检查后开始恢复 | Kernel 的 forget/forget_block 进入原生 `guarded_forget`，在实际删除事务内再次核对捕获的代次。SQLite 同步补齐此边界。 |
+| 恢复 marker 丢失 | 普通 initialize 不重新插入 unmanaged；保持拒绝，交由宿主处理损坏。 |
+
+两库共用恢复状态机，适配器只实现锁、存储和事务调用。入口首尾核对代次，写事务在提交前再次核对外部清单。恢复声明和完成使用独占锁，普通事务使用共享锁。新增 SQLite 反例覆盖元数据分区、丢失标记、旧门禁直调与写入中换 pin。
+
+### 已执行验证
+
+Python 3.13.5、PostgreSQL 16.2 和 pgvector 0.6.2 临时实例上，恢复专项共 **122 通过，0 失败，0 跳过**。其中 [PG 恢复](../../../tests/test_v8_postgres_restore.py) 25 项，包含真实逻辑备份还原、独立连接池、锁等待与子进程退出。完整命令和源码摘要见 [phase-01f-validation.json](phase-01f-validation.json)。GitHub Actions 的 PostgreSQL 17 结果按[实际提交](https://github.com/agent-memory-lab/agent-memory/pull/49/checks)单独核对。
+
+### 本批边界与下一步
+
+- 已实现原生恢复子集。PG census 范围版本、受限登记、角色授权轮换和独立接收库尚未完成；阶段 01 继续开放。
+- 恢复 ID 与最新 pin 必须独立于内容备份保管。宿主须在开放服务前声明物理恢复，不能靠库内元数据检测未声明的备份替换。当前实际备份用例使用 pg_dump 逻辑导出与恢复，未验证 pg_basebackup、WAL 或文件级物理备份。
+- 原始 repository/UoW 是可信维护接口；独立 `PostgresConsolidationQueue`、pgvector 和 ontology 适配器有独立生命周期。恢复期间由宿主停止这些入口，本批不声称已覆盖其所有直接操作。
+- 026 为增量迁移；启用恢复门禁后，不允许以删表、清 marker 或直接切回旧二进制作为回退。须先停止宿主，再使用理解该门禁的版本恢复服务。
+- 新增全分区检查、共享/独占锁的吞吐、锁等待和 P95 尚未实测。没有运行收费模型、使用留出集选策略或产生新的 QA/SOTA 成绩。

@@ -2,11 +2,10 @@
 
 import asyncio
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 from ..derived.model import DerivedError, timestamp
-from .restore_readiness import native_restore_access
+from .restore_readiness import serving_access
 from .worker_runtime import BoundedWorker
 from .worker_tasks import WorkerLease, WorkerLimits
 
@@ -90,11 +89,7 @@ class RefreshHost:
         gate = self.restore_readiness
 
         async def apply():
-            async with (
-                native_restore_access(self.queue.repository, gate),
-                gate.access(self.queue.repository, task.scope)
-                if gate is not None else nullcontext(),
-            ):
+            async with serving_access(self.queue.repository, gate, task.scope):
                 return await self.queue.apply(task, checkpoint)
 
         work = asyncio.create_task(apply())
@@ -129,10 +124,7 @@ class RefreshHost:
         if self._stop.is_set():
             return None
         gate = self.restore_readiness
-        async with (
-            native_restore_access(self.queue.repository, gate),
-            gate.access(self.queue.repository) if gate is not None else nullcontext(),
-        ):
+        async with serving_access(self.queue.repository, gate):
             return await self._run_once()
 
     async def _run_once(self):

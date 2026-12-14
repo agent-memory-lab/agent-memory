@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from inspect import isawaitable
@@ -73,7 +72,8 @@ from .operations.consolidation_outbox import (
 from .operations.restore_readiness import (
     RestoreReadiness,
     native_restore_access,
-    native_restore_fence,
+    serving_access,
+    serving_write,
 )
 from .ports import (
     BitemporalMemoryRepository,
@@ -179,27 +179,15 @@ class MemoryKernel:
     def _native_restore_access(self):
         return native_restore_access(self._repository, self.restore_readiness)
 
-    @asynccontextmanager
-    async def serving_access(self, scope):
-        async with self._native_restore_access():
-            if self.restore_readiness is None:
-                yield
-            else:
-                async with self.restore_readiness.access(self._repository, scope):
-                    yield
+    def serving_access(self, scope):
+        return serving_access(self._repository, self.restore_readiness, scope)
 
     @property
     def retrieval_options(self) -> NativeRetrievalOptions:
         return self._retrieval_options
 
-    @asynccontextmanager
-    async def forwarding_read(self, scope):
-        async with self._native_restore_access():
-            if self.restore_readiness is None:
-                yield
-            else:
-                async with self.restore_readiness.forwarding_read(self._repository, scope):
-                    yield
+    def forwarding_read(self, scope):
+        return serving_access(self._repository, self.restore_readiness, scope, forwarding=True)
 
     async def initialize(self) -> None:
         await self._repository.initialize()
@@ -364,8 +352,7 @@ class MemoryKernel:
         duplicate_result = None
         stored_event = None
         if event.idempotency_key:
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
                     self._check_lifecycle_duplicate(stored, event)
@@ -405,8 +392,7 @@ class MemoryKernel:
                 rejections=tuple(rejected),
             )
 
-        async with self._repository.unit_of_work() as uow:
-            await native_restore_fence(self._repository, uow)
+        async with serving_write(self._repository) as uow:
             if event.idempotency_key:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
@@ -1007,8 +993,7 @@ class MemoryKernel:
                 idempotency_key=query.request_id,
                 delivery_stage="pre_delivery",
             )
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 bundle = replace(bundle, bundle_id=await persist_trace(uow, trace))
         # This is deliberately the last awaited boundary. Reranking, context
         # expansion and even trace persistence can yield to a completed erase.
@@ -1018,8 +1003,7 @@ class MemoryKernel:
 
     async def propose(self, proposal: MemoryProposal) -> ProposalResult:
         async with self.serving_access(proposal.scope):
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 return await self._propose_in_uow(uow, proposal)
 
     async def _propose_in_uow(
@@ -1156,8 +1140,7 @@ class MemoryKernel:
         result: ConsolidationResult,
     ) -> tuple[ProposalResult, ...]:
         async with self.serving_access(None):
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 sourced = (*result.claims, *result.episodes, *result.procedures)
                 for item in sourced:
                     source_event_ids = (
@@ -1182,8 +1165,7 @@ class MemoryKernel:
 
     async def record_episode(self, episode: Episode) -> str:
         async with self.serving_access(episode.scope):
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 if not episode.provenance.source_event_ids or not await uow.events_exist(
                     episode.scope, episode.provenance.source_event_ids
                 ):
@@ -1193,8 +1175,7 @@ class MemoryKernel:
 
     async def publish_procedure(self, procedure: Procedure) -> str:
         async with self.serving_access(procedure.scope):
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 if not procedure.provenance.source_event_ids or not await uow.events_exist(
                     procedure.scope, procedure.provenance.source_event_ids
                 ):
@@ -1213,8 +1194,7 @@ class MemoryKernel:
                 block,
                 provenance=replace(block.provenance, source_event_ids=block.event_ids),
             )
-            async with self._repository.unit_of_work() as uow:
-                await native_restore_fence(self._repository, uow)
+            async with serving_write(self._repository) as uow:
                 if not await uow.events_exist(block.scope, block.event_ids):
                     raise ValueError("source evidence is missing or outside the authorized scope")
                 return await uow.save_block(candidate, expected_version)
@@ -1284,8 +1264,7 @@ class MemoryKernel:
             and record.evaluator_id not in self._trusted_evaluator_ids
         ):
             raise ValueError("evaluation source is not authorized by the host")
-        async with self._repository.unit_of_work() as uow:
-            await native_restore_fence(self._repository, uow)
+        async with self.serving_access(record.scope), serving_write(self._repository) as uow:
             if record_type == "decision" and isinstance(record, DecisionRecord):
                 await self._validate_decision_bundle(uow, record)
             existing = await uow.find_feedback_record(record.id, record_type)
@@ -1444,7 +1423,8 @@ class MemoryKernel:
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
         async with self.serving_access(request.scope):
-            result = await self._repository.forget(request)
+            forget = getattr(self._repository, "guarded_forget", self._repository.forget)
+            result = await forget(request)
             if self._consolidation_scheduler is not None:
                 try:
                     await self._consolidation_scheduler.cancel_forget(request)
@@ -1468,7 +1448,8 @@ class MemoryKernel:
             block = await self._repository.read_block(scope, block_id)
             if block is None:
                 return ForgetResult(0, 0, 0, mode)
-            return await self._repository.forget(
+            forget = getattr(self._repository, "guarded_forget", self._repository.forget)
+            return await forget(
                 ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
             )
 

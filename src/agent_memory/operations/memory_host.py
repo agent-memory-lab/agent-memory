@@ -7,7 +7,6 @@ queues, ledgers and deletion fences remain the durable owners.
 
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict
 from functools import partial
 from ipaddress import ip_address
@@ -17,7 +16,7 @@ from ..domain import utc_now
 from ..retrieval.model_contracts import ModelError
 from .extraction_worker import DurableAtomHandler, ExtractionQueue, processing_configuration_sha256
 from .refresh_host import RefreshHost
-from .restore_readiness import native_restore_access, native_restore_fence
+from .restore_readiness import native_restore_access, native_restore_fence, serving_access
 from .retention import DurableReceiver, RetentionError
 from .worker_runtime import BoundedWorker
 from .worker_tasks import WorkerLimits
@@ -369,14 +368,8 @@ class MemoryHost:
         async with self._serving_access():
             return await self._metrics()
 
-    @asynccontextmanager
-    async def _serving_access(self):
-        gate = self.restore_readiness
-        async with (
-            native_restore_access(self.repository, gate),
-            gate.access(self.repository, self.scope) if gate is not None else nullcontext(),
-        ):
-            yield gate
+    def _serving_access(self):
+        return serving_access(self.repository, self.restore_readiness, self.scope)
 
     async def _metrics(self):
         backlog = await self.verification.backlog() if self.verification else None

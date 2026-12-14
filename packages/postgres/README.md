@@ -26,6 +26,69 @@ The database role must own its schema. pgvector is not enabled by the base migra
 call `PgVectorIndex.initialize()` only when the database has the `vector` extension or
 the deployment role is authorized to install it.
 
+## Physical restore and serving readiness
+
+`PostgresRestoreReadiness` adds a persistent physical-restore barrier to the native
+kernel and the `MemoryHost` paths using its native transaction fences. Keep an old
+backup offline, apply the current package migrations, then declare recovery with
+an ID retained outside the content backup. Use a **new ID for each physical
+restore** and the **same ID for retries and process restarts**. Independently
+retained deletion checkpoints are also required; a checkpoint hash is not a
+replacement for the physical recovery ID.
+
+```python
+from agent_memory.operations.purge_restore import PurgeRestore
+from agent_memory_postgres import (
+    PostgresMemoryRepository, PostgresRestoreReadiness, build_postgres_kernel,
+)
+
+repository = PostgresMemoryRepository.from_dsn(dsn)
+await repository.initialize()
+gate = PostgresRestoreReadiness(read_current_external_pins, recovery_id=recovery_id)
+try:
+    await gate.begin(repository)  # durable pending; ordinary serving is blocked
+    for scope, signed_stream in pinned_streams:
+        operator = PurgeRestore(
+            repository, scope, authority_id=authority_id,
+            secret=journal_integrity_key, actor="recovery-host",
+        )
+        await gate.replay(operator, signed_stream, reason="physical-backup-restore")
+    await gate.complete(repository)  # full journal, identities and partitions
+finally:
+    await repository.close()
+
+memory = build_postgres_kernel(dsn, restore_readiness=gate)
+await memory.initialize()
+```
+
+The callback must return a fresh, atomic manifest covering every core persisted
+partition, including registrations with no events. Keep the replay actor and
+reason stable across retries of the same checkpoint. A fresh gate with the same
+external ID can reopen the ready database. Missing, legacy, wrong or superseded
+gates fail closed. Interrupted replay remains pending; stale replay is checked
+inside its actual transaction, before mutations and before commit. A targeted
+deletion whose revision is absent from the backup requires trustworthy recovery
+material: its journal cursor alone cannot promote that backup.
+
+Migration `026_restore_barrier.sql` is additive. It writes an unmanaged sentinel
+only when creating the state table; ordinary reinitialization cannot repair a
+deleted marker by silently returning to unmanaged mode. Native UoWs use explicit
+READ COMMITTED transactions and acquire the shared recovery advisory lock before
+namespace locks. `begin` and `complete` start with its exclusive form. Verification
+prelocks all namespaces before reading the global scheduler clock. No connection
+is held across model generation, and the transaction fence reuses the caller's
+connection.
+
+The host must stop legacy programs and optional raw adapters during recovery.
+Direct repository/UoW operations remain trusted maintenance interfaces; standalone
+`PostgresConsolidationQueue`, pgvector and ontology operations have separate
+lifecycles. This gate does not grant external authorization, implement PostgreSQL
+census delivery/role handoff, detect an undeclared restore, or make an old binary
+safe to run against a managed database. Rollback after enabling recovery requires
+a quiescent host and a compatible gate; deleting barrier metadata is not rollback.
+See [V8 phase 01](../../docs/design/v8.0.0/phase-01.md) for executed evidence and
+remaining acceptance work. Throughput, lock contention and P95 remain unmeasured.
+
 ## Durable semantic MemoryBlock search
 
 `PgVectorBlockMemory` is an optional sidecar for semantic MemoryBlock retrieval. Each vector

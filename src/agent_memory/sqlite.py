@@ -666,6 +666,16 @@ class SQLiteMemoryUnitOfWork:
         await self.refresh_scheduler_lock(scope)
         return schedule.clock(self.connection)
 
+    async def purge_restore_clock(self, scopes):
+        """Read the singleton floor after restore verification prelocks all scopes.
+
+        Keep ordinary scheduler operations restricted to one namespace. Recovery
+        only reads this clock and already holds the native SQLite write lock.
+        """
+        from .operations import sqlite_refresh_schedule as schedule
+
+        return schedule.clock(self.connection)
+
     async def refresh_scheduler_config(self, limits):
         from .operations import sqlite_refresh_schedule as schedule
 
@@ -1884,6 +1894,19 @@ class SQLiteMemoryRepository:
     def unit_of_work(self) -> SQLiteMemoryUnitOfWork:
         return SQLiteMemoryUnitOfWork(self)
 
+    @staticmethod
+    def restore_generation(gate):
+        from .operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+
+        return gate.recovery_generation if type(gate) is SQLiteRestoreReadiness else None
+
+    async def fence_restore_state(self, uow, generation):
+        from .operations.sqlite_restore_state import require_generation
+
+        if uow._repository is not self:
+            raise ValueError("restore fence requires the repository's own transaction")
+        return await uow.run_sync(require_generation, generation)
+
     async def guard_restore_state(self, generation):
         """Native serving check; recovery maintenance uses the raw UoW separately."""
         from .operations.sqlite_restore_state import require_generation
@@ -2632,6 +2655,12 @@ class SQLiteMemoryRepository:
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
         async with self.unit_of_work() as uow:
+            return await uow.run_sync(self._forget_on_connection, request)
+
+    async def guarded_forget(self, request: ForgetRequest) -> ForgetResult:
+        from .operations.restore_readiness import serving_write
+
+        async with serving_write(self) as uow:
             return await uow.run_sync(self._forget_on_connection, request)
 
     def _forget_admission_records(

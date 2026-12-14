@@ -49,6 +49,15 @@ class FakeConnection:
             raise RuntimeError("transaction construction failed")
         return FakeTransaction(self.pool)
 
+    async def execute(self, statement, params=None):
+        if "pg_advisory_xact_lock" not in statement:
+            return
+        if self.pool.mode == "restore-lock-error":
+            raise RuntimeError("restore lock failed")
+        if self.pool.mode == "restore-lock-cancel":
+            self.pool.lock_started.set()
+            await asyncio.Event().wait()
+
 
 class FakePool(AsyncConnectionPool):
     def __init__(self, mode):
@@ -59,6 +68,7 @@ class FakePool(AsyncConnectionPool):
         self.connection_exits = []
         self.transaction_exits = []
         self.started = asyncio.Event()
+        self.lock_started = asyncio.Event()
         self.cleanup_started = asyncio.Event()
         self.allow_cleanup = asyncio.Event()
         self.allow_cleanup.set()
@@ -161,6 +171,22 @@ def test_pool_entry_failure_clears_unentered_context():
         assert pool.borrowed == pool.returned == 0
         assert uow.connection is None and uow._exit_stack is None
         assert not pool.connection_exits and not pool.transaction_exits
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["restore-lock-error", "restore-lock-cancel"])
+def test_recovery_lock_failure_rolls_back_entered_transaction_and_returns_connection(mode):
+    async def scenario():
+        pool = FakePool(mode)
+        uow = PostgresMemoryUnitOfWork(SimpleNamespace(pool=pool))
+        task = asyncio.create_task(uow.__aenter__())
+        if mode == "restore-lock-cancel":
+            await asyncio.wait_for(pool.lock_started.wait(), 2)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if mode.endswith("cancel") else RuntimeError):
+            await task
+        assert_released(uow, pool, entered=True)
 
     asyncio.run(scenario())
 

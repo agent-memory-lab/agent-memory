@@ -1,6 +1,7 @@
 """Host-only replay of an independently pinned deletion journal into an offline backup."""
 
 import hmac
+from contextlib import asynccontextmanager
 from hashlib import sha256
 
 from ..domain import ForgetMode, ForgetRequest, MemoryScope, canonical_json, utc_now
@@ -221,7 +222,9 @@ class PurgeRestore:
             raise RetentionError("purge_restore_integrity_unavailable")
         return checkpoint
 
-    async def replay_stream(self, source, *, expected_checkpoint, restore_id, reason):
+    async def replay_stream(
+        self, source, *, expected_checkpoint, restore_id, reason, transaction_guard=None,
+    ):
         """Verify the *whole* stream, then replay atomically into an offline backup.
 
         Only bounded frames enter memory. A private temporary file isolates the
@@ -256,15 +259,30 @@ class PurgeRestore:
                     or check.finish(head, epoch) != checkpoint["entries_sha256"]):
                 raise RetentionError("purge_restore_integrity_unavailable")
             verified.seek(0)
-            return await self._replay_verified_stream(verified, checkpoint, restore_id, reason)
+            return await self._replay_verified_stream(
+                verified, checkpoint, restore_id, reason, transaction_guard,
+            )
 
-    async def _replay_verified_stream(self, verified, checkpoint, restore_id, reason):
+    @asynccontextmanager
+    async def _replay_transaction(self, guard):
+        async with self.repository.unit_of_work() as uow:
+            if guard is not None:
+                await guard(uow)
+            yield uow
+            # Generation and external pins are rechecked while an early return
+            # (including a duplicate receipt) can still be rolled back.
+            if guard is not None:
+                await guard(uow)
+
+    async def _replay_verified_stream(
+        self, verified, checkpoint, restore_id, reason, transaction_guard=None,
+    ):
         from .purge_restore_stream import JournalCheck, check_position, journal_pages, read_frame
 
         operation = "purge-restore:" + digest([self.scope.partition_key(), restore_id])
         contract = digest([checkpoint, self.actor, reason])
         head, epoch = checkpoint["head"], checkpoint["scope_epoch"]
-        async with self.repository.unit_of_work() as uow:
+        async with self._replay_transaction(transaction_guard) as uow:
             await self._open(uow)
             local_head = await uow.purge_head(self.scope)
             local_epoch = await uow.retention_epoch(self.scope)

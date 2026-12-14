@@ -8,7 +8,6 @@ This adapter supports host-approved local generators and exact-scope outputs.
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -18,7 +17,7 @@ from ..consolidation.admission import authority_to_payload
 from ..domain import utc_now
 from ..serialization import to_jsonable
 from .reprocessing import checked_records
-from .restore_readiness import native_restore_access, native_restore_fence
+from .restore_readiness import native_restore_access, native_restore_fence, serving_access
 from .retention import DurableReceiver, RetentionError, _identity, _time
 from .source_revisions import source_is_current
 from .worker_tasks import WorkerLease, WorkerQueueError, WorkerTask, WorkerTaskStatus
@@ -380,10 +379,7 @@ class DurableAtomHandler:
         if task.scope != self.queue.scope:
             raise stale()
         gate = self.restore_readiness
-        async with (
-            native_restore_access(self.queue.repository, gate),
-            gate.access(self.queue.repository, task.scope) if gate is not None else nullcontext(),
-        ):
+        async with serving_access(self.queue.repository, gate, task.scope):
             return await self._process(task, checkpoint, gate)
 
     async def _before_dispatch(self, gate, scope):

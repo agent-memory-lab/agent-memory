@@ -7,6 +7,7 @@ Persisting a pending marker cannot detect a backup that the host never declares.
 
 from uuid import uuid4
 
+from .restore_readiness import PARTITION_TABLES, validate_generation
 from .retention import RetentionError
 
 
@@ -28,19 +29,11 @@ def read_state(db):
 
 
 def require_generation(db, generation, *, ready=True):
-    state = read_state(db)
-    if state is None:
-        if generation is not None:
-            raise RetentionError("purge_restore_not_started")
-        return None
-    if generation is None or state[0] != generation:
-        raise RetentionError("purge_restore_generation_mismatch")
-    if ready and state[1] != "ready":
-        raise RetentionError("purge_restore_not_ready")
-    return state
+    return validate_generation(read_state(db), generation, ready=ready)
 
 
 def begin(db, generation):
+    row = read_state(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS retention_restore_state ("
         "singleton INTEGER PRIMARY KEY CHECK(singleton=1), recovery_id TEXT NOT NULL, "
@@ -50,9 +43,6 @@ def begin(db, generation):
         "CREATE TABLE IF NOT EXISTS retention_restore_attempts ("
         "recovery_id TEXT PRIMARY KEY)"
     )
-    row = db.execute(
-        "SELECT recovery_id,state FROM retention_restore_state WHERE singleton=1"
-    ).fetchone()
     if row and row[0] == generation:
         return row[1]
     if db.execute(
@@ -76,7 +66,7 @@ def begin(db, generation):
 
 def require_covered_partitions(db, keys):
     # Registered empty ranges and inherited partitions are dependencies too.
-    for table in ("events", "research_census_epochs", "retention_purge_heads"):
+    for table in (*PARTITION_TABLES, "research_census_epochs"):
         if _exists(db, table) and any(
             row[0] not in keys for row in db.execute(f"SELECT DISTINCT partition_key FROM {table}")
         ):
