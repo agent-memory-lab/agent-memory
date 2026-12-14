@@ -99,6 +99,7 @@
     "tests/test_v8_orion.py": "32923072d023d121e379e4c73cd6333c9654e660",
     "tests/test_v8_postgres_census.py": "9631b82d0d35a06724c321e50ec46954c62637ff",
     "tests/test_v8_postgres_restore.py": "c4cb400eb66f8daa6f9fac0a2b203f0a3d754961",
+    "tests/test_v8_registered_date_binding.py": "37fc67a8b3dddbae3894055025cf719664b765f0",
     "tests/test_v8_requirement_graph.py": "137aaffc3444928a275af7507effd9c9fea74900",
     "tests/test_v8_restore_dispatch.py": "7188cc604331fc1232ec03cf558d6962a5ca7e2a",
     "tests/test_v8_restore_kernel_guard.py": "061821bea1aa0aa0722f4b2a35f95c196adab8ee",
