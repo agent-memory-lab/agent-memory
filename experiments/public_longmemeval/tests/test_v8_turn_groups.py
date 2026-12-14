@@ -95,6 +95,40 @@ class TurnGroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             groups.select("switch", sessions, windows, candidates, budget=2049)
 
+    def test_completed_turn_delivered_in_source_order_after_suffix_anchor(self):
+        sessions, windows = fixture()
+        candidates = pool(windows, "b", "a", "n")
+        cap = sum(token_estimate(windows[wid]["text"]) for wid in ("a", "b"))
+        arms = groups.select("formal switch", sessions, windows, candidates, budget=cap, limit=2)
+        for name, spans in arms.items():
+            with self.subTest(arm=name):
+                self.assertEqual([span[0] for span in spans], ["a", "b"])
+
+    def test_overlapping_admitted_groups_share_ordered_component(self):
+        windows = {
+            "a": dict(session_id="s", body_start=0, text="T:alpha", prefix_chars=2),
+            "b": dict(session_id="s", body_start=5, text="T:beta", prefix_chars=2),
+            "c": dict(session_id="s", body_start=9, text="T:gamma", prefix_chars=2),
+            "n": dict(session_id="other", body_start=0, text="T:noise", prefix_chars=2),
+        }
+        candidates = pool(windows, "c", "n", "b", "a")
+        cap = sum(token_estimate(row["text"]) for row in windows.values())
+        spans = groups._pack(windows, candidates, (("b", "c"), ("a", "b")),
+                             group_first=False, budget=cap, limit=4)
+        self.assertEqual([span[0] for span in spans], ["a", "b", "c", "n"])
+        self.assertEqual(sum(token_estimate(windows[span[0]]["text"]) for span in spans), cap)
+
+    def test_overlap_after_missing_prefix_is_rejected(self):
+        sessions = [session("s", "alpha beta gamma")]
+        windows = {
+            "a": dict(session_id="s", body_start=12, text="T:beta ", prefix_chars=2,
+                      occurred_at="2025-01-01"),
+            "b": dict(session_id="s", body_start=14, text="T:ta gamma", prefix_chars=2,
+                      occurred_at="2025-01-01"),
+        }
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            groups.complete_turns(sessions, windows, pool(windows, "a", "b"))
+
     def test_new_audit_freeze_must_match_before_gold(self):
         frozen = Mock()
         frozen.read_bytes.return_value = b'{"rows":{"case":[]}}'

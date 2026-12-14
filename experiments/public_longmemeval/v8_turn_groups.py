@@ -1,6 +1,7 @@
 """Isolated V8-02 ablation: score only complete turns in frozen candidates.
 
-An accepted turn unit buys all of its windows atomically. Raw rank fallback
+An accepted turn unit buys all of its windows atomically. Fully selected
+matching groups are delivered together in source order. Raw rank fallback
 may still carry incidental partial turns; neither arm asserts semantic support
 or resolves conflicts. The original selector and its frozen artifact stay intact.
 """
@@ -47,14 +48,14 @@ def complete_turns(sessions, windows, pool):
     for identity in ranked:
         _, start, end = identity
         pieces = sorted(parts[identity])
-        cursor = start
+        cursor, complete = start, True
         for lo, hi, _, _ in pieces:
             if lo < cursor:
                 raise ValueError("overlapping turn windows")
             if lo != cursor:
-                break
+                complete = False
             cursor = hi
-        if cursor != end:
+        if not complete or cursor != end:
             continue
         ids = tuple(p[2] for p in pieces)
         key = f"complete-turn-{len(texts):06d}"
@@ -62,6 +63,28 @@ def complete_turns(sessions, windows, pool):
         texts.append(BlindSession(key, windows[ids[0]]["occurred_at"],
                                   "".join(p[3] for p in pieces)))
     return texts, groups
+
+
+def _ordered_delivery(windows, chosen, units):
+    """Keep selection fixed; emit connected complete groups at their first slot."""
+    components = {}
+    for unit in units:
+        group = set(unit)
+        if not group <= chosen.keys():
+            continue
+        # Adjacent turns may share windows. Merge their ordering constraints.
+        merged = group.union(*(components.get(wid, ()) for wid in group))
+        for wid in merged:
+            components[wid] = merged
+    delivered, seen = [], set()
+    for wid in chosen:
+        if wid in seen:
+            continue
+        group = components.get(wid, {wid})
+        ordered = sorted(group, key=lambda i: (windows[i]["body_start"], i))
+        delivered.extend(chosen[i] for i in ordered)
+        seen.update(group)
+    return delivered
 
 
 def _pack(windows, pool, units, *, group_first, budget, limit):
@@ -85,7 +108,7 @@ def _pack(windows, pool, units, *, group_first, budget, limit):
         for wid in new:
             chosen[wid] = [wid, 0, len(windows[wid]["text"])]
         used += cost
-    return list(chosen.values())
+    return _ordered_delivery(windows, chosen, units)
 
 
 def select(question, sessions, windows, pool, *, budget=None, limit=None):

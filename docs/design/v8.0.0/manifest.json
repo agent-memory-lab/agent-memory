@@ -110,8 +110,8 @@
     "tests/test_v8_restore_worker_guard.py": "19eb966e1bf2e2ccf3f8c7c9f39082daa03f5689",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    "experiments/public_longmemeval/v8_turn_groups.py": "1695f05707243480d4b2f86481bdc40bd29d18c4",
-    "experiments/public_longmemeval/tests/test_v8_turn_groups.py": "a463cf84d99793fedbc725f98f79335fbaf30906"
+    "experiments/public_longmemeval/v8_turn_groups.py": "826bfc6eac04f18ec4732e6b9d97c5d905e35fd1",
+    "experiments/public_longmemeval/tests/test_v8_turn_groups.py": "1b487adbd4c04ffedc0c5f291859fca12875ecc0"
   },
   "sha256": "3f8610536706de815543edd329a676fc2454f232597cf91df3f18822100485d5",
   "document_hashes": {
