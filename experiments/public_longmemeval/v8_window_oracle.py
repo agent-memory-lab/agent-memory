@@ -1,0 +1,172 @@
+"""Evaluator-only V8 diagnostic on the frozen 50-case development split.
+
+The question is whether *one* set of complete retrieved windows can cover all
+labelled turn bodies. No selector or Reader receives labels or oracle choices.
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+
+from agent_memory.retrieval.packing import token_estimate
+from . import candidate_attribution as ca
+from . import development_retrieval as dev
+from .answer_turn_coverage import labelled_turn_ranges
+from .public_retrieval import DATASET_SHA256, sha, stable
+from .question_packing_replay import paired_intervals
+from .v8_selection import eligible, freeze, read_artifact
+
+
+def feasibility(windows, pool, labels, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT):
+    """Return candidate-full, joint maximum, required count and cost for all turns.
+
+    Turn-aligned source windows partition the transcript body (date prefixes
+    are repeated). Every window intersecting a turn is therefore mandatory for
+    that turn. Enumerate unions of those sets, not subsets of 60 candidates.
+    At most five labelled turns occur in a case on the pinned split.
+    """
+    eligible(windows, pool)
+    costs = {wid: token_estimate(windows[wid]["text"]) for wid in pool}
+
+    required = []
+    for session, turns in labels.items():
+        for start, end in turns:
+            if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                raise ValueError("invalid turn")
+            pieces = {}
+            for wid, w in windows.items():
+                if w["session_id"] != session:
+                    continue
+                lo = w["body_start"]
+                hi = lo + len(w["text"]) - w["prefix_chars"]
+                if max(lo, start) < min(hi, end):
+                    pieces[wid] = (max(lo, start) - start, min(hi, end) - start)
+            if (dev.merged_length(pieces.values(), end - start) != end - start
+                    or sum(b - a for a, b in pieces.values()) != end - start):
+                raise ValueError("windows must partition the labelled turn")
+            required.append(frozenset(pieces))
+
+    available = [group for group in required if group <= costs.keys()]
+    choices = {frozenset()}
+    for group in available:
+        unions = (choice | group for choice in choices)
+        choices |= {ids for ids in unions if len(ids) <= limit and sum(costs[i] for i in ids) <= budget}
+    maximum = max(sum(group <= choice for group in available) for choice in choices)
+    if len(required) != len(available):
+        return len(available), maximum, None, None
+    needed = frozenset().union(*required)
+    return len(available), maximum, len(needed), sum(costs[i] for i in needed)
+
+
+def delivery(spans, windows):
+    items = []
+    for wid, start, end in spans:
+        text = windows[wid]["text"]
+        items.append(dict(text=text[start:end], source_ids=[wid], source_chars=len(text),
+                          source_span=dict(unit="characters", start=start, end=end)))
+    return dev.evidence_result(items, windows, token_estimate)
+
+
+def audit(prepared, candidates, matched, data, selections):
+    frozen, selected_hash = read_artifact(selections)
+    replay, traced, paired = freeze(prepared, candidates, matched)
+    if frozen != replay:
+        raise ValueError("selection or input changed")
+    selected, manifest = set(frozen["rows"]), frozen["prepared_manifest_sha256"]
+    if dev.pinned_inputs(prepared, score=True) != (selected, manifest) or sha(data) != DATASET_SHA256:
+        raise ValueError("evaluator identity mismatch")
+    gold = dev.read_selected(prepared / "gold.evaluator-only.jsonl", selected)
+    if any(r["split"] != "development" for r in gold.values()):
+        raise ValueError("holdout not eligible")
+    records = dev.read_selected(prepared / "corpus.jsonl", selected)
+    labels = {}
+    for record in json.loads(data.read_bytes()):
+        cid = "case-" + stable(record["question_id"])[:24]
+        if cid in selected:
+            labels[cid] = labelled_turn_ranges(record)
+    excluded, cases = Counter(), []
+    clusters = {}
+    for cid in sorted(selected):
+        turns, unusable = labels[cid]
+        if gold[cid]["abstention"] or unusable or not turns:
+            excluded["abstention" if gold[cid]["abstention"] else "unusable" if unusable else "missing"] += 1
+            continue
+        windows = dev.make_windows(records.pop(cid), window_mode="turn-aligned")
+        stages = traced[cid]["stages"]
+        available, maximum, items_needed, tokens = feasibility(windows, stages["reranked_exact"], turns)
+        native = ca.original_turn_hits(stages["delivered_exact"], windows, turns)
+        total = len(native)
+        delivered = sum(h == n for h, n in native)
+        if delivered == total:
+            outcome = "native_complete"
+        elif available < total:
+            outcome = "missing_candidate"
+        elif maximum < total:
+            outcome = "whole_windows_over_budget"
+        else:
+            outcome = "feasible_but_incomplete"
+        answer_ids = set(gold[cid]["answer_source_ids"])
+        clusters[cid] = sorted(source for source, ids in gold[cid]["original_source_map"].items()
+                               if answer_ids.intersection(ids))
+        arms = {"native": paired[cid, dev.ARMS[1]], "bm25": paired[cid, dev.ARMS[0]]}
+        for name, spans in frozen["rows"][cid].items():
+            arms[name] = delivery(spans, windows)
+        scores = {}
+        for name, row in arms.items():
+            hits = native if name == "native" else ca.original_turn_hits(row["window_spans"], windows, turns)
+            scores[name] = dict(full=sum(h == n for h, n in hits), tokens=row["estimated_content_tokens"],
+                                recall=len(answer_ids.intersection(row["ranking"])) / len(answer_ids))
+        cases.append(dict(case_id=cid, question_type=gold[cid]["question_type"], outcome=outcome,
+                          turns=total, candidate_full=available, whole_window_max=maximum,
+                          required_windows=items_needed, required_tokens=tokens,
+                          native_partial=sum(0 < h < n for h, n in native), scores=scores))
+    metrics = summarize(cases, clusters)
+    return dict(schema="v8-development-whole-window-oracle/1", split="development",
+                **{k: v for k, v in frozen.items() if k not in ("rows", "schema")},
+                evaluator_sha256=sha(Path(__file__)), dataset_sha256=DATASET_SHA256,
+                selections_sha256=selected_hash, cases=len(cases),
+                labelled_turns=sum(c["turns"] for c in cases), excluded=dict(excluded),
+                outcomes=dict(Counter(c["outcome"] for c in cases)), metrics=metrics,
+                model_calls=0, answer_accuracy=None, quality_acceptance=False, per_case=cases)
+
+
+def summarize(cases, clusters):
+    metrics = {}
+    for name in cases[0]["scores"]:
+        values = [c["scores"][name] for c in cases]
+        full = [r["full"] / c["turns"] for r, c in zip(values, cases, strict=True)]
+        stats = dict(turns=sum(r["full"] for r in values), case_macro=sum(full) / len(cases),
+                     mean_estimated_tokens=sum(r["tokens"] for r in values) / len(cases),
+                     all_full_cases=full.count(1), session_recall=sum(r["recall"] for r in values) / len(cases))
+        for base in ("native", "bm25"):
+            if name == base:
+                continue
+            pairs = []
+            for c, rate in zip(cases, full, strict=True):
+                other = c["scores"][base]["full"] / c["turns"]
+                pairs.append((clusters[c["case_id"]], (rate - other, int(rate == 1) - int(other == 1))))
+            stats["vs_" + base] = {
+                "improved": sum(delta[0] > 0 for _, delta in pairs),
+                "regressed": sum(delta[0] < 0 for _, delta in pairs),
+                **paired_intervals(pairs, names=("case_macro", "all_full_cases_rate")),
+            }
+        metrics[name] = stats
+    for key in ("candidate_full", "whole_window_max"):
+        metrics[key] = dict(turns=sum(c[key] for c in cases),
+                            all_full_cases=sum(c[key] == c["turns"] for c in cases),
+                            case_macro=sum(c[key] / c["turns"] for c in cases) / len(cases))
+    return metrics
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("prepared", "candidates", "matched", "data", "selections", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    report = audit(args.prepared, args.candidates, args.matched, args.data, args.selections)
+    dev.write_new(args.output, report)
+    print(json.dumps({k: v for k, v in report.items() if k != "per_case"}))
+
+
+if __name__ == "__main__":
+    main()

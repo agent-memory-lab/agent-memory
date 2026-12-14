@@ -340,3 +340,36 @@ evaluator gold file. A supplied invalid input exits with code 2. Strict mode als
 exits with code 2 for missing inputs. A complete set of matching digests only
 establishes byte identity. Candidate parity, prior expenditure, historical controls
 and quality still require separate verification. This command never starts a run.
+
+## V8 development selection replay
+
+From a clean checkout with the development dependencies, run both retrieval
+commands at the same revision. Use a fresh output directory. Skip the download
+if the pinned file is already present. The SQLite control and instrumented run
+build fresh databases, so allow several minutes. No provider is used.
+
+```sh
+python -m experiments.public_longmemeval.download_full
+data=experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+out=$(mktemp -d)
+python -m experiments.public_longmemeval.public_retrieval prepare --data "$data" --output "$out/prepared"
+python -m experiments.public_longmemeval.development_retrieval retrieve --window-mode turn-aligned \
+  --prepared "$out/prepared" --output "$out/matched.json"
+python -m experiments.public_longmemeval.candidate_attribution retrieve \
+  --prepared "$out/prepared" --output "$out/candidates.json"
+python -m experiments.public_longmemeval.v8_selection --prepared "$out/prepared" \
+  --matched "$out/matched.json" --candidates "$out/candidates.json" --output "$out/selections.json"
+python -m experiments.public_longmemeval.v8_window_oracle --prepared "$out/prepared" \
+  --matched "$out/matched.json" --candidates "$out/candidates.json" --selections "$out/selections.json" \
+  --data "$data" --output "$out/report.json"
+```
+
+The selector takes only pinned blind inputs and the two retrieval artifacts.
+The evaluator repeats selection before reading gold, verifies exact character
+spans and budgets, and scores only eligible development cases. The upper bound
+uses complete windows. The two reservation arms may also use Native excerpts.
+Keep all generated files outside Git. Compare the canonical control digest,
+metrics and per-case differences with the [development record](../../docs/design/v8.0.0/phase-02-window-replay.md).
+Timing and revision fields can change the raw artifact hashes. A changed pool or
+delivery fails the replay. Investigate drift before establishing any new reference.
+The experiment does not evaluate answers, authorize delivery or change defaults.

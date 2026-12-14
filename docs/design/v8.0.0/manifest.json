@@ -15,8 +15,12 @@
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
     "examples/v8_mvp.py": "5218fa37408b15f8edc05e5e39c13d4ad9d7826c",
+    "experiments/public_longmemeval/question_packing_replay.py": "7caeaba26d422a95dee7b9027af23f288ffc59f7",
     "experiments/public_longmemeval/tests/test_v8_preflight.py": "46a1cf062cede3a36da4a7e1c566a24b9f80ed82",
+    "experiments/public_longmemeval/tests/test_v8_window_oracle.py": "9d039da848e87b7579dea8499e0042d4a14b6964",
     "experiments/public_longmemeval/v8_preflight.py": "b9bc3ca2494e8f17c44ea7dccd475695d5428b75",
+    "experiments/public_longmemeval/v8_selection.py": "b047dcc59d976d885a67f3ea696e010d194a188c",
+    "experiments/public_longmemeval/v8_window_oracle.py": "3e3c087f20cb13c53803101491ecaac00b156155",
     "packages/mcp-server/src/agent_memory_mcp/cli.py": "273660151da652d3102efa5249ed61e155473135",
     "packages/mcp-server/tests/test_restore_cli.py": "f06f3475dfddfa19d590510799592d56e51d9ccc",
     "packages/postgres/migrations/026_restore_barrier.sql": "2c2e73d37b74a65628c72f0760203742789eb608",
@@ -117,13 +121,14 @@
     "docs/design/v8.0.0/phase-01g-validation.json": "a56132279645034688179a872b79105f6eff816843723bdbb5ab427c665c4b35",
     "docs/design/v8.0.0/phase-01h-validation.json": "fffe036420d3076b02c1bbda48acb9678ddec524a1edb098c94df4b76dd78501",
     "docs/design/v8.0.0/phase-02-preflight.json": "3f8cb57c0e7466edc18f776e214e74fa91281a78181003c5d1ebb14bcfe50d82",
-    "docs/design/v8.0.0/plan.md": "aaf6b6f16fffd71fabc553826c0bd7a99fe2724c33fd22acb4537acfc94b5f33",
+    "docs/design/v8.0.0/phase-02-window-replay.md": "80cabe3787d8f357d9c8c78f27414f51e222a01e60f3fc54935a11b01391ece4",
+    "docs/design/v8.0.0/plan.md": "c4de9c0ef56e81ea93bb110166644f23540695fea39aae1803cac13867fe1588",
     "docs/design/v8.0.0/requirements.md": "352beea7873a632b81968616cf64b12a17e2ea47d0dadc2479188d73dc139716",
-    "docs/design/v8.0.0/task.md": "52c9794885cd7642b73e352b99f6273e6eeab38b2dcde91f15d8280fdef73c17",
+    "docs/design/v8.0.0/task.md": "a682aa38f57e2d1005cdfe5703ea8526fa85eff9f81cc2f49b6e516704bdc4a5",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
-    "experiments/public_longmemeval/README.md": "11918270a74fddc52afd45e8dfa6015bfb96dc9933140a65b01afbadb5b20dcc",
+    "experiments/public_longmemeval/README.md": "52d2278c91cdca98416a9c4079eac0e94cc7ea49b10ebf46b021773d02eca09d",
     "packages/mcp-server/README.md": "70b7005b56b9f22b3ea8de473cadc209eedb5fb5f3d6d1f4f866c87d17e9df51",
     "packages/postgres/README.md": "1dd4a0a943f84611c091786c4217bd2c0ca921b8c1536d59210370db1e45ce36"
   },
@@ -137,5 +142,6 @@
   "implementation_batch_base": "22d6e83bd3e484ca88e5f7f8495ea5e961f64f07",
   "requirements": "requirements.md",
   "implementation_batch_validation": "phase-01-mvp-validation.json",
-  "evaluation_preflight": "phase-02-preflight.json"
+  "evaluation_preflight": "phase-02-preflight.json",
+  "evaluation_replay": "phase-02-window-replay.md"
 }
