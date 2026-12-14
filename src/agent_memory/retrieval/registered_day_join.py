@@ -2,8 +2,9 @@
 
 No general historical search, model extraction, inferred entity binding, or
 cross-request proof reuse. All three pair reads use the same native authority
-and fixed valid/known coordinates. The host is responsible for mapping the
-canonical event identities in its plan to the registered field aliases.
+and fixed valid/known coordinates. The host must separately register canonical
+event identities to plain fields in the authoritative kernel configuration.
+This path cannot adjudicate disagreements between independent sources.
 """
 from dataclasses import asdict, replace
 
@@ -52,6 +53,11 @@ class _RegisteredDayJoinBackend:
         groups = tuple(kernel._fact_questions.get(o.search_text.strip())
                        for _, o in plan.operands)
         validate_fact_pair(query.scope, groups)
+        if any(
+            kernel._fact_event_fields.get((operand.entity_id, operand.event_id)) != group.claim_key
+            for (_, operand), group in zip(plan.operands, groups, strict=True)
+        ):
+            raise ValueError("operand_field_mismatch")
         self.kernel, self.plan, self.groups = kernel, plan, groups
         self.bound_scope = query.scope
 
@@ -184,6 +190,6 @@ async def research_registered_days(memory, plan, *, decision_sink=None):
     return await EvidenceResearchLoop(
         backend, backend.reader, temporal_resolver=resolver, day_join_verifier=resolver,
         reader_model_calls=0, requirement_graph=graph, decision_sink=decision_sink,
-        proof_context_sha256=digest(("native-registered-day-research/1",
+        proof_context_sha256=digest(("native-registered-day-research/2",
                                     tuple(asdict(g) for g in backend.groups))),
     ).answer(contract)

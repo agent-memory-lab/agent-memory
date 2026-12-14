@@ -90,7 +90,13 @@ from .ports import (
     supports_source_context,
 )
 from .retrieval.config import NativeRetrievalOptions
-from .retrieval.fact_lookup import FACT_EVENT, FactGroup, is_fact_event, registered_questions
+from .retrieval.fact_lookup import (
+    FACT_EVENT,
+    FactGroup,
+    is_fact_event,
+    registered_event_fields,
+    registered_questions,
+)
 from .retrieval.lossless_packing import LosslessBudget
 from .retrieval.packing import contiguous_excerpt, pack_native_evidence
 from .retrieval.packing_policy import PACKING_VERSIONS
@@ -138,6 +144,7 @@ class MemoryKernel:
         fact_questions: Mapping[str, FactGroup] | None = None,
         restore_readiness: RestoreReadiness | None = None,
         require_delivery_guard: bool = False,
+        fact_event_fields: Mapping[tuple[str, str], str] | None = None,
     ) -> None:
         self._retrieval_options = NativeRetrievalOptions(
             packing_version, passage_reranker, enable_source_context,
@@ -145,6 +152,7 @@ class MemoryKernel:
         )
         self.restore_readiness = restore_readiness
         self._fact_questions = registered_questions(fact_questions)
+        self._fact_event_fields = registered_event_fields(fact_event_fields, self._fact_questions)
         if self._fact_questions and not all(
             callable(getattr(repository, method, None))
             for method in ("read_fact_group", "save_fact_lookup_trace")

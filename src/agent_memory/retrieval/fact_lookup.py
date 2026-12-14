@@ -72,6 +72,36 @@ def registered_questions(questions: Mapping[str, FactGroup] | None):
     return MappingProxyType(routes)
 
 
+def registered_event_fields(
+    fields: Mapping[tuple[str, str], str] | None,
+    questions: Mapping[str, FactGroup],
+):
+    """Freeze host-adjudicated canonical event identities to registered plain fields."""
+    if fields is None:
+        return MappingProxyType({})
+    if not isinstance(fields, Mapping):
+        raise ValueError("invalid registered event field")
+    plain_keys = {
+        group.claim_key for group in questions.values()
+        if group.claim_key and group.value_template is None
+    }
+    bindings = {}
+    used = set()
+    for identity, key in fields.items():
+        if (
+            type(identity) is not tuple or len(identity) != 2
+            or any(type(part) is not str or not part or part != part.strip()
+                   or len(part) > 128 for part in identity)
+            or type(key) is not str or key not in plain_keys
+        ):
+            raise ValueError("invalid registered event field")
+        if key in used:
+            raise ValueError("ambiguous registered event field")
+        bindings[identity] = key
+        used.add(key)
+    return MappingProxyType(bindings)
+
+
 def validate_fact_pair(scope, groups):
     """The first native pair port is restricted to two distinct local plain fields."""
     if (

@@ -21,6 +21,10 @@ from agent_memory.retrieval.temporal_join import EventDateOperand, compile_day_j
 store = base.store
 SWITCH = "Orion switch date"
 ACCEPT = "Orion acceptance date"
+EVENT_FIELDS = {
+    ("orion", "switch"): "orion.switch.date",
+    ("orion", "acceptance"): "orion.acceptance.date",
+}
 
 
 def instant(month, day=1):
@@ -33,7 +37,8 @@ async def seed(repo, scope, clock):
         ACCEPT: FactGroup(ScopeLevel.SESSION, claim_key="orion.acceptance.date"),
     }
     memory = await AgentMemory(
-        configured(repo, groups, require_delivery_guard=True), scope,
+        configured(repo, groups, require_delivery_guard=True,
+                   fact_event_fields=EVENT_FIELDS), scope,
     ).initialize()
     clock[0] = instant(9)
     original = await memory.remember_fact(

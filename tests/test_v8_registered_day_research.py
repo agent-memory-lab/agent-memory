@@ -6,14 +6,15 @@ import pytest
 import test_atom_admission as base
 from test_registered_fact_lookup import configured
 from test_v8_native_fact_pair import GROUPS
-from test_v8_registered_date_binding import ACCEPT, SWITCH, instant, seed
+from test_v8_registered_date_binding import ACCEPT, EVENT_FIELDS, SWITCH, instant, seed
 
 from agent_memory import AgentMemory
-from agent_memory.domain import MemoryQuery
+from agent_memory.domain import MemoryQuery, ScopeLevel
 from agent_memory.retrieval.evidence_proof import ProvenResearchResult, validate_proven_result
 from agent_memory.retrieval.evidence_research_contracts import (
     EvidenceUse, ReaderAssessment, ResearchLimits,
 )
+from agent_memory.retrieval.fact_lookup import FactGroup, registered_event_fields
 from agent_memory.retrieval.registered_day_join import (
     _RegisteredDayJoinBackend, research_registered_days,
 )
@@ -71,6 +72,7 @@ def test_registered_history_uses_original_source_and_revision_in_real_proof(stor
     ("erase", "research_evidence", "evidence_changed_before_reader"),
     ("erase", "research_delivery_candidate", "evidence_changed_before_delivery"),
     ("correction", "research_delivery_candidate", "evidence_changed_before_delivery"),
+    ("same_value", "research_delivery_candidate", "evidence_changed_before_delivery"),
 ])
 def test_whole_native_pair_rechecked_at_input_and_final_delivery(store, change, stage, reason):
     async def run():
@@ -85,8 +87,10 @@ def test_whole_native_pair_rechecked_at_input_and_final_delivery(store, change, 
                 if change == "erase":
                     await memory.forget(memory_ids=(acceptance.event_id,), erase=True)
                 else:
+                    same = change == "same_value"
                     await memory.remember_fact(
-                        ACCEPT, "2025-09-02", valid_from=instant(9, 2),
+                        ACCEPT, "2025-09-03" if same else "2025-09-02",
+                        valid_from=instant(9, 3) if same else instant(9, 2),
                         corrects_id=acceptance.claim_ids[0], idempotency_key="accept-revised",
                     )
 
@@ -130,7 +134,7 @@ def test_partial_or_unattested_pair_is_never_reader_input(store, kind, reason):
         async with store() as (engine, _, scope, clock):
             memory = await AgentMemory(
                 configured(engine.repository, {SWITCH: GROUPS[0], ACCEPT: GROUPS[1]},
-                           require_delivery_guard=True), scope,
+                           require_delivery_guard=True, fact_event_fields=EVENT_FIELDS), scope,
             ).initialize()
             clock[0] = instant(9)
             if kind == "legacy":
@@ -177,5 +181,73 @@ def test_pair_does_not_bypass_budgets_or_swap_operands(store, monkeypatch):
             monkeypatch.setattr(_RegisteredDayJoinBackend, "reader", swapped)
             denied(await research_registered_days(memory, plan(scope, instant(12))),
                    "day_join_verification_failed")
+
+    asyncio.run(run())
+
+
+def test_event_registry_is_explicit_frozen_and_unambiguous():
+    routes = {SWITCH: GROUPS[0], ACCEPT: GROUPS[1]}
+    supplied = dict(EVENT_FIELDS)
+    bindings = registered_event_fields(supplied, routes)
+    supplied.clear()
+    assert dict(bindings) == EVENT_FIELDS
+    assert not registered_event_fields(None, routes)
+    with pytest.raises(TypeError):
+        bindings[("orion", "switch")] = GROUPS[1].claim_key
+    with pytest.raises(ValueError, match="ambiguous registered event field"):
+        registered_event_fields(
+            {**EVENT_FIELDS, ("orion", "rehearsal"): GROUPS[0].claim_key}, routes,
+        )
+    with pytest.raises(ValueError, match="invalid registered event field"):
+        registered_event_fields({("orion", "rehearsal"): "unregistered"}, routes)
+
+
+def test_canonical_event_binding_rejects_a_different_genuine_registered_date(store):
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            rehearsal = "Orion rehearsal date"
+            group = FactGroup(ScopeLevel.SESSION, claim_key="orion.rehearsal.date")
+            routes = {SWITCH: GROUPS[0], ACCEPT: GROUPS[1], rehearsal: group}
+            fields = {**EVENT_FIELDS, ("orion", "rehearsal"): group.claim_key}
+            memory = await AgentMemory(
+                configured(engine.repository, routes, require_delivery_guard=True,
+                           fact_event_fields=fields), scope,
+            ).initialize()
+            clock[0] = instant(8, 15)
+            await memory.remember_fact(
+                rehearsal, "2025-08-15", valid_from=instant(8, 15), idempotency_key="rehearsal",
+            )
+            clock[0] = instant(9)
+            switch = await memory.remember_fact(
+                SWITCH, "2025-09-01", valid_from=instant(9), idempotency_key="switch",
+            )
+            clock[0] = instant(9, 3)
+            accept = await memory.remember_fact(
+                ACCEPT, "2025-09-03", valid_from=instant(9, 3), idempotency_key="accept",
+            )
+            clock[0] = instant(10)
+            p = plan(scope, instant(10))
+            result = await research_registered_days(memory, p)
+            assert type(result) is ProvenResearchResult
+            validate_proven_result(result)
+            assert "2 calendar days" in result.answer
+            assert [r.source_id for r in result.evidence] == [switch.event_id, accept.event_id]
+            # Both alternative sources are real, but neither can certify the
+            # switch unless its canonical host identity matches the field.
+            with pytest.raises(ValueError, match="operand_field_mismatch"):
+                await research_registered_days(memory, plan(scope, instant(10), first=rehearsal))
+            wrong_entity = compile_day_join(
+                p.contract.query, EventDateOperand("other", "switch", SWITCH),
+                EventDateOperand("orion", "acceptance", ACCEPT), limits=p.contract.limits,
+            )
+            with pytest.raises(ValueError, match="operand_field_mismatch"):
+                await research_registered_days(memory, wrong_entity)
+            unbound = await AgentMemory(
+                configured(engine.repository, routes, require_delivery_guard=True), scope,
+            ).initialize()
+            assert (await unbound.recall_fact(SWITCH, valid_at=instant(9, 3),
+                                              known_at=instant(10))).value == "2025-09-01"
+            with pytest.raises(ValueError, match="operand_field_mismatch"):
+                await research_registered_days(unbound, p)
 
     asyncio.run(run())
