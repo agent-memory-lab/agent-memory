@@ -92,7 +92,15 @@ remaining acceptance work. Throughput, lock contention and P95 remain unmeasured
 After kernel initialization, migration `027_census.sql` tracks mutations for
 registered ranges. Supply only approved content that can also be visible in
 ordinary recall. A trusted host authenticates the actor and grants access to
-one current-revision collection. A window is optional.
+one current-revision collection. A window is optional for that collection.
+
+For the [registered fact MVP](../../examples/v8_mvp.py), use
+`CensusPolicy("audit", group.correction_event_type(memory.scope), window=window)`
+and `PostgresCensusDelivery(memory, policy)`. Call `register()` and grant access.
+Use `memory.remember_fact` alone to write a correction. This policy counts
+retained correction events written through that method in the recording
+window. It excludes ordinary claim writes. Keep the database and the host's
+memory handle private to the trusted host. See the [dual-backend test](../../tests/test_v8_mvp.py).
 
 ```python
 from datetime import UTC, datetime

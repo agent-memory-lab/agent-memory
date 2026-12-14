@@ -183,12 +183,17 @@ Run these from the repository root. **Core** means `python -m pip install -e .`;
 
 | Try this | What to inspect | Install |
 | --- | --- | --- |
+| [V8 MVP](examples/v8_mvp.py) | Correct a past fact, verify both sources and share only a count with a reviewer | Core |
 | [Basic memory](examples/quickstart.py) | A saved preference, current state, and source citations | Core |
 | [Contribution correction](examples/contribution_memory.py) | A move, independent termination evidence, and safe erasure | Core |
 | [Conditional language](examples/derived_contextual_observation.py) | Project conditions, exceptions, and qualified Observation output | + SDK |
 | [Host-controlled views](examples/derived_controls.py) | Versioned query definitions, expiring host permissions, and read-only delivery | + SDK |
 | [Batched publication](examples/publication_batches.py) | Partial publication, closure, and complete index coverage | + SDK |
 | [Backup deletion replay](examples/purge_restore.py) | Recover an old backup without restoring erased evidence | Core |
+
+Run `python examples/v8_mvp.py` for the registered fact demo. It uses a temporary SQLite database. The host sees A and B for the same date at different knowledge cutoffs. The reviewer sees one correction and loses access on revocation.
+
+The contribution example shows the effect of source erasure.
 
 ```bash
 python examples/contribution_memory.py

@@ -318,7 +318,7 @@ class PostgresMemoryUnitOfWork:
         cursor = await self.connection.execute(
             """
             SELECT id FROM agent_memory_claims
-            WHERE provenance_json -> 'source_event_ids' ? %s
+            WHERE archived_at IS NULL AND provenance_json -> 'source_event_ids' ? %s
             ORDER BY created_at
             """,
             (event_id,),

@@ -7,6 +7,7 @@ from uuid import uuid4
 from ..consolidation.admission_runtime import ATOM_EVENT_TYPES
 from ..domain import IngestResult, MemoryChannel, MemoryEvent, canonical_json
 from .evidence_research_contracts import QueryContract, bounded_text, digest
+from .fact_lookup import CORRECTION_PREFIX, is_fact_event
 
 
 def _utc(value):
@@ -51,6 +52,11 @@ class CensusPolicy:
             raise ValueError("invalid_census_window")
         if type(self.current_revisions) is not bool:
             raise ValueError("invalid_census_revision_policy")
+        if is_fact_event(self.event_type) and (
+            not self.event_type.startswith(CORRECTION_PREFIX)
+            or self.window is None or self.current_revisions
+        ):
+            raise ValueError("fact_correction_window_required")
         if type(self.max_scan) is not int or not self.max_rows <= self.max_scan <= 100_000:
             raise ValueError("invalid_census_scan_limit")
 

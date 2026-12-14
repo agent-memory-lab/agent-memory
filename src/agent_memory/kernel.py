@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from inspect import isawaitable
 from json import dumps
 from typing import TYPE_CHECKING, Any
@@ -90,7 +90,7 @@ from .ports import (
     supports_source_context,
 )
 from .retrieval.config import NativeRetrievalOptions
-from .retrieval.fact_lookup import FactGroup, registered_questions
+from .retrieval.fact_lookup import FACT_EVENT, FactGroup, is_fact_event, registered_questions
 from .retrieval.lossless_packing import LosslessBudget
 from .retrieval.packing import contiguous_excerpt, pack_native_evidence
 from .retrieval.packing_policy import PACKING_VERSIONS
@@ -342,20 +342,65 @@ class MemoryKernel:
             ),
         )
 
+    async def ingest_fact(
+        self, scope: MemoryScope, question: str, value: str, *, valid_from: datetime,
+        corrects_id: str | None, idempotency_key: str, actor: str, max_metadata_bytes: int,
+    ) -> IngestResult:
+        """Use the host's registered field and publish its source and value atomically."""
+        if any(type(v) is not str or not v.strip() for v in (question, actor, idempotency_key)):
+            raise ValueError("question, actor and idempotency_key must be nonempty text")
+        group = self._fact_questions.get(question.strip())
+        if not group or not group.claim_key or group.value_template is not None:
+            raise ValueError("registered plain fact required")
+        if scope.project(group.scope_level) != scope:
+            raise ValueError("fact write cannot broaden scope")
+        if not isinstance(valid_from, datetime) or valid_from.utcoffset() is None:
+            raise ValueError("valid_from must include a timezone")
+        start = valid_from.astimezone(UTC)
+        metadata = {
+            "claim_key": group.claim_key, "valid_from": start.isoformat(), "corrects_id": corrects_id,
+        }
+        if len(dumps(metadata, ensure_ascii=False, default=str).encode()) > max_metadata_bytes:
+            raise ValueError("event metadata exceeds max_metadata_bytes")
+        now = utc_now()
+        event = MemoryEvent(
+            scope, group.correction_event_type(scope) if corrects_id else FACT_EVENT, value,
+            metadata=metadata, actor=actor, occurred_at=now, ingested_at=now,
+            idempotency_key=idempotency_key,
+        )
+        draft = ClaimDraft(
+            group.claim_key, value, value, scope_level=group.scope_level,
+            valid_from=start, corrects_id=corrects_id,
+            provenance=Provenance(
+                (event.id,), "registered_fact", self._manifest.name, created_at=now,
+            ),
+        )
+        async with self.serving_access(scope):
+            if not await self._policy.should_extract(event) or not await self._policy.accept_claim(
+                event, draft,
+            ):
+                raise PermissionError("registered fact rejected by policy")
+            return await self._ingest_event(event, fact=draft)
+
     async def ingest_event(self, event: MemoryEvent) -> IngestResult:
+        if is_fact_event(event.event_type):
+            raise ValueError("registered facts require remember_fact")
         async with self.serving_access(event.scope):
             return await self._ingest_event(event)
 
-    async def _ingest_event(self, event: MemoryEvent) -> IngestResult:
+    async def _ingest_event(
+        self, event: MemoryEvent, *, fact: ClaimDraft | None = None,
+    ) -> IngestResult:
         if event.event_type in ATOM_EVENT_TYPES:
             raise ValueError("typed atom events require admit_event or resolve_atom")
         duplicate_result = None
         stored_event = None
-        if event.idempotency_key:
+        # Registered writes have no model work. Check their key once in the write UoW.
+        if event.idempotency_key and fact is None:
             async with serving_write(self._repository) as uow:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
-                    self._check_lifecycle_duplicate(stored, event)
+                    self._check_event_duplicate(stored, event)
                     claim_ids = tuple(await uow.claim_ids_for_event(stored.id))
                     duplicate_result = IngestResult(stored.id, claim_ids, (), True, ())
                     stored_event = stored
@@ -365,7 +410,9 @@ class MemoryKernel:
 
         drafts: Sequence[ClaimDraft] = ()
         diagnostic = ExtractionDiagnostic("skipped")
-        if not is_memory_context(event) and await self._policy.should_extract(event):
+        if fact is not None:
+            drafts = (fact,)
+        elif not is_memory_context(event) and await self._policy.should_extract(event):
             await self._check_restore_dispatch(event.scope)
             report = await self._extract_with_diagnostic(event)
             accepted: list[ClaimDraft] = []
@@ -396,8 +443,10 @@ class MemoryKernel:
             if event.idempotency_key:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
-                    self._check_lifecycle_duplicate(stored, event)
+                    self._check_event_duplicate(stored, event)
                     claim_ids = tuple(await uow.claim_ids_for_event(stored.id))
+                    if fact is not None and len(claim_ids) != 1:
+                        raise ValueError("registered fact no longer available")
                     duplicate_result = IngestResult(stored.id, claim_ids, (), True, ())
                     stored_event = stored
                     await self._save_consolidation_intent(uow, stored, duplicate_result)
@@ -428,7 +477,11 @@ class MemoryKernel:
         return await self._finish_ingestion(event, result)
 
     @staticmethod
-    def _check_lifecycle_duplicate(stored: MemoryEvent, incoming: MemoryEvent) -> None:
+    def _check_event_duplicate(stored: MemoryEvent, incoming: MemoryEvent) -> None:
+        if is_fact_event(stored.event_type) or is_fact_event(incoming.event_type):
+            if (stored.event_type != incoming.event_type or stored.actor != incoming.actor
+                    or stored.content != incoming.content or stored.metadata != incoming.metadata):
+                raise ValueError("registered fact idempotency conflict")
         stored_lifecycle = stored.metadata.get("lifecycle")
         incoming_lifecycle = incoming.metadata.get("lifecycle")
         stored_hash = (

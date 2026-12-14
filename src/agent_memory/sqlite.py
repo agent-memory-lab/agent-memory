@@ -250,7 +250,8 @@ class SQLiteMemoryUnitOfWork:
 
     async def claim_ids_for_event(self, event_id: str) -> Sequence[str]:
         rows = self.connection.execute(
-            "SELECT claim_id FROM claim_sources WHERE event_id = ? ORDER BY rowid",
+            """SELECT s.claim_id FROM claim_sources s JOIN claims c ON c.id = s.claim_id
+               WHERE s.event_id = ? AND c.archived_at IS NULL ORDER BY s.rowid""",
             (event_id,),
         ).fetchall()
         return tuple(row["claim_id"] for row in rows)

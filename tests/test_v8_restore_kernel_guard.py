@@ -94,6 +94,9 @@ class RestoreKernelGuardTests(IsolatedAsyncioTestCase):
         reads = {
             "ordinary_recall": lambda: self.memory.recall("Orion project"),
             "registered_fact": lambda: self.memory.recall_fact(OWNER),
+            "registered_write": lambda: self.memory.remember_fact(
+                OWNER, "Bob", valid_from=now, idempotency_key="pending",
+            ),
             "bounded_state": self.memory.state,
             "kernel_state": lambda: self.kernel.get_state(self.scope),
             "historical_state": lambda: self.kernel.get_state_at(

@@ -21,7 +21,7 @@ from agent_memory.retrieval.census import (
 )
 from agent_memory.retrieval.census_handoff import CensusHandoff, summary_for, transition
 from agent_memory.retrieval.evidence_research_contracts import digest
-from agent_memory.retrieval.fact_lookup import visible_partitions
+from agent_memory.retrieval.fact_lookup import is_fact_event, visible_partitions
 from agent_memory.retrieval.packing import token_estimate
 
 from . import admission
@@ -44,8 +44,10 @@ class PostgresCensusDelivery:
         self._repo = getattr(self._kernel, "_repository", None)
         if type(self._repo) is not PostgresMemoryRepository:
             raise ValueError("postgres_agent_memory_required")
-        if type(policy) is not CensusPolicy or not policy.current_revisions:
-            raise ValueError("revision_census_required")
+        if type(policy) is not CensusPolicy or not (
+            policy.current_revisions or is_fact_event(policy.event_type)
+        ):
+            raise ValueError("revision_or_correction_census_required")
         self._scope, self._limits, self._policy = memory.scope, memory.limits, policy
         self._spec = digest(asdict(policy))
         self._keys = sorted(visible_partitions(self._scope))
@@ -145,11 +147,15 @@ class PostgresCensusDelivery:
             (*params, self._keys, policy.event_type, policy.max_scan + 1),
         )
         headers = await cursor.fetchall()
-        if len(headers) > policy.max_scan or any(h["is_current"] is None for h in headers):
+        if len(headers) > policy.max_scan:
             return None
+        if policy.current_revisions:
+            if any(h["is_current"] is None for h in headers):
+                return None
+            headers = [h for h in headers if h["is_current"]]
         window = policy.window
-        selected = [h for h in headers if h["is_current"]
-                    and (window is None or window.start <= h["occurred_at"] < window.end)]
+        selected = [h for h in headers
+                    if window is None or window.start <= h["occurred_at"] < window.end]
         budget = contract.query.token_budget
         if (len(selected) > min(policy.max_rows, contract.limits.max_evidence_items)
                 or sum(h["size"] for h in selected) > budget * 4):

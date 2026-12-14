@@ -201,12 +201,16 @@ class SQLiteClaimHistory:
                 """
                 UPDATE claim_observations SET retracted = 1
                 WHERE claim_id = ? AND partition_key = ? AND claim_key = ? AND retracted = 0
+                AND EXISTS (
+                    SELECT 1 FROM claims c
+                    WHERE c.id = claim_observations.claim_id AND c.archived_at IS NULL
+                )
             """,
                 (claim.corrects_id, partition, claim.key),
             )
             if cursor.rowcount != 1:
                 raise ValueError(
-                    "correction target is missing, already corrected, or outside the key/scope"
+                    "correction target is missing, archived, already corrected, or outside the key/scope"
                 )
         now = self.next_time(connection, partition, claim.key)
         connection.execute(

@@ -235,6 +235,25 @@ class AgentMemory:
             )
         )
 
+    async def remember_fact(
+        self, question: str, value: str, *, valid_from: datetime, idempotency_key: str,
+        corrects_id: str | None = None, actor: str = "agent",
+    ) -> IngestResult:
+        """Record a host-supplied text value. Correct a previous claim by its claim ID."""
+        self._require_initialized()
+        write = getattr(self._provider, "ingest_fact", None)
+        if not callable(write):
+            raise NotImplementedError("provider does not support registered fact writes")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("registered fact value must be nonempty text")
+        if len(value) > self.limits.max_event_characters:
+            raise ValueError("event exceeds max_event_characters")
+        return await write(
+            self.scope, question, value, valid_from=valid_from, corrects_id=corrects_id,
+            idempotency_key=idempotency_key, actor=actor,
+            max_metadata_bytes=self.limits.max_metadata_bytes,
+        )
+
     async def recall(
         self,
         text: str,
