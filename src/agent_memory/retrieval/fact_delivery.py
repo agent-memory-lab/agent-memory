@@ -105,6 +105,27 @@ async def retrieve_fact(
             valid_at = known_at = clock()
         snapshot = await read(valid_at, known_at)
         validation_ms = (perf_counter() - start) * 1000
+    bundle = validate_fact_snapshot(query, group, snapshot, bundle,
+                                    valid_at=valid_at, known_at=known_at)
+    metadata = dict(bundle.retrieval_metadata)
+    metadata["fact_lookup"] = {
+        **metadata["fact_lookup"],
+        "initial_records": before.records_read,
+        "initial_versions": before.history_rows_read,
+        "final_records": snapshot.records_read,
+        "final_versions": snapshot.history_rows_read,
+        "read_snapshots": 1 + int(recheck),
+        "initial_read_ms": read_ms,
+        "final_read_ms": validation_ms,
+    }
+    bundle = replace(bundle, retrieval_metadata=metadata)
+    if budget is not None:
+        return budget.finalize_bundle(bundle, query.token_budget)
+    return bundle
+
+
+def validate_fact_snapshot(query, group, snapshot, bundle, *, valid_at, known_at):
+    """Reuse the native delivery checks for a captured authorized fact snapshot."""
     # Only the adapter can construct this snapshot. It already checked source
     # liveness, exact visible partition and (for legacy claims) protected lineage.
     sources = {s for c in snapshot.claims for s in c.provenance.source_event_ids}
@@ -143,7 +164,7 @@ async def retrieve_fact(
         status = "supported"
         reason = "verbatim_observation" if group.claim_key else "source_assertion"
     metadata = dict(bundle.retrieval_metadata)
-    if historical:
+    if query.valid_at is not None or query.known_at is not None:
         metadata.update(
             valid_at=valid_at.isoformat(), known_at=known_at.isoformat(), temporal_kind="claim"
         )
@@ -156,15 +177,20 @@ async def retrieve_fact(
             if snapshot.source_quote and bundle.citations
             else {}
         ),
-        "initial_records": before.records_read,
-        "initial_versions": before.history_rows_read,
-        "final_records": snapshot.records_read,
-        "final_versions": snapshot.history_rows_read,
-        "read_snapshots": 1 + int(recheck),
-        "initial_read_ms": read_ms,
-        "final_read_ms": validation_ms,
     }
-    bundle = replace(bundle, retrieval_metadata=metadata)
-    if budget is not None:
-        return budget.finalize_bundle(bundle, query.token_budget)
-    return bundle
+    return replace(bundle, retrieval_metadata=metadata)
+
+
+def historical_fact_snapshot_bundle(query, group, snapshot, capabilities):
+    """Pack one already-authorized native snapshot without another I/O boundary.
+
+    Only the caller's native snapshot is authoritative; never pass a model or
+    a cached assertion here. This internal helper does not persist a trace.
+    """
+    if query.valid_at is None or query.known_at is None:
+        raise ValueError("explicit_historical_coordinates_required")
+    claims = tuple(claim_as_known(c, query.known_at) for c in snapshot.claims)
+    bundle = _pack(query, claims, capabilities, None, query.request_id)
+    return validate_fact_snapshot(
+        query, group, snapshot, bundle, valid_at=query.valid_at, known_at=query.known_at,
+    )
