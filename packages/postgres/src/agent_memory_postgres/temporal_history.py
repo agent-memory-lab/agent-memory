@@ -13,7 +13,8 @@ from agent_memory.retrieval.temporal_history import (
     aware,
     dump_claim,
     load_claim,
-    materialize,
+    republish,
+    scrub_payload,
 )
 
 
@@ -32,7 +33,7 @@ class PostgresClaimHistory:
             AND status IN ('active', 'superseded') AND id NOT IN
             (SELECT claim_id FROM agent_memory_claim_observations)
         """)
-        floor, keys = utc_now(), set()
+        floor, keys = utc_now(), {}
         for row in await cursor.fetchall():
             claim = self.repository._claim_from_row(row)
             if claim.valid_to is not None and claim.valid_to <= claim.valid_from:
@@ -42,10 +43,11 @@ class PostgresClaimHistory:
                 VALUES (%s, %s, %s, %s, %s::jsonb, false, true)""",
                 (claim.id, row["partition_key"], claim.key, floor, dump_claim(claim)),
             )
-            keys.add((row["partition_key"], claim.key))
+            keys.setdefault((row["partition_key"], claim.key), set()).add(claim.id)
         for partition, key in sorted(keys):
             await self.publish(
-                connection, partition, key, await self.next_time(connection, partition, key)
+                connection, partition, key, await self.next_time(connection, partition, key),
+                new_ids=keys[partition, key],
             )
 
     async def record(self, connection, claim):
@@ -80,7 +82,7 @@ class PostgresClaimHistory:
             VALUES (%s, %s, %s, %s, %s::jsonb, false, false)""",
             (claim.id, partition, claim.key, now, dump_claim(claim)),
         )
-        await self.publish(connection, partition, claim.key, now)
+        await self.publish(connection, partition, claim.key, now, new_ids=(claim.id,))
 
     async def next_time(self, connection, partition, key):
         cursor = await connection.execute(
@@ -103,7 +105,7 @@ class PostgresClaimHistory:
             now = await self.next_time(connection, row["partition_key"], row["claim_key"])
             await self.publish(connection, row["partition_key"], row["claim_key"], now)
 
-    async def publish(self, connection, partition, key, now):
+    async def publish(self, connection, partition, key, now, *, new_ids=()):
         cursor = await connection.execute(
             """
             SELECT o.*, c.provenance_json FROM agent_memory_claim_observations o
@@ -113,17 +115,25 @@ class PostgresClaimHistory:
         """,
             (partition, key, MAX_OBSERVATIONS_PER_KEY + 1),
         )
-        claims = []
-        for row in await cursor.fetchall():
-            original = load_claim(row["payload_json"])
-            data = dict(row["payload_json"])
-            data["provenance"] = row["provenance_json"]
-            claims.append(
-                replace(
-                    original, provenance=load_claim(data).provenance, system_from=row["observed_at"]
-                )
+        rows = await cursor.fetchall()
+        previous = ()
+        if len(rows) > len(new_ids):
+            cursor = await connection.execute(
+                """SELECT v.valid_from, v.valid_to FROM agent_memory_claim_versions v
+                   JOIN agent_memory_claims c ON c.id = v.claim_id
+                   WHERE v.partition_key = %s AND v.claim_key = %s
+                   AND v.system_to IS NULL AND c.archived_at IS NULL
+                   ORDER BY v.valid_from LIMIT %s""",
+                (partition, key, 2 * MAX_OBSERVATIONS_PER_KEY + 1),
             )
-        segments = materialize(claims)
+            previous = await cursor.fetchall()
+        segments, updates = republish(rows, previous, new_ids)
+        if updates:
+            async with connection.cursor() as writer:
+                await writer.executemany(
+                    "UPDATE agent_memory_claim_observations SET payload_json = %s::jsonb "
+                    "WHERE claim_id = %s", updates,
+                )
         await connection.execute(
             """UPDATE agent_memory_claim_versions SET system_to = %s
             WHERE partition_key = %s AND claim_key = %s AND system_to IS NULL""",
@@ -229,13 +239,7 @@ class PostgresClaimHistory:
                 f"SELECT {identity}, payload_json FROM {table} WHERE claim_id = %s", (claim_id,)
             )
             for row in await cursor.fetchall():
-                claim = load_claim(row["payload_json"])
-                sources = tuple(
-                    source for source in claim.provenance.source_event_ids if source not in removed
-                )
-                payload = dump_claim(
-                    replace(claim, provenance=replace(claim.provenance, source_event_ids=sources))
-                )
+                payload = scrub_payload(row["payload_json"], removed)
                 await connection.execute(
                     f"UPDATE {table} SET payload_json = %s::jsonb WHERE {identity} = %s",
                     (payload, row[identity]),
