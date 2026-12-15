@@ -99,8 +99,8 @@ async def backup_copy(repository, tmp_path):
 
 
 async def erase(kernel, scope, identity, *, mode=ForgetMode.ERASE, all_in_scope=False):
-    await kernel.forget(ForgetRequest(scope, memory_ids=(identity,), mode=mode,
-                                     all_in_scope=all_in_scope))
+    ids = () if all_in_scope else (identity,)
+    await kernel.forget(ForgetRequest(scope, memory_ids=ids, mode=mode, all_in_scope=all_in_scope))
 
 
 @pytest.mark.parametrize("mode", [ForgetMode.ERASE, ForgetMode.ARCHIVE])
