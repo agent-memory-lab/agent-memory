@@ -26,6 +26,7 @@ from .domain import (
     RewardSignal,
     ScopeLevel,
 )
+from .event_identity import EventIdempotencyConflict
 from .extensions.registry import PluginError, PluginErrorCode
 from .operations.deletion_audit import DeletionAuditError, DeletionAuditService
 from .operations.doctor import MemoryDoctorProvider, build_memory_repair_plan
@@ -554,6 +555,10 @@ class MCPMemoryTools:
             return await self._call_tool(name, arguments, context)
         except MCPToolError:
             raise
+        except EventIdempotencyConflict as error:
+            raise MCPToolError(
+                "event idempotency conflict", code="idempotency_conflict", field="idempotency_key",
+            ) from error
         except TemporalHistoryUnavailable as error:
             raise MCPToolError(str(error), code="temporal_history_unavailable") from error
         except PluginError as error:

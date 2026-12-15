@@ -56,6 +56,7 @@ from .domain import (
     canonical_json,
     utc_now,
 )
+from .event_identity import check_event_payload
 from .extraction_result import (
     ExtractionDiagnostic,
     ExtractionError,
@@ -478,7 +479,8 @@ class MemoryKernel:
 
     @staticmethod
     def _check_event_duplicate(stored: MemoryEvent, incoming: MemoryEvent) -> None:
-        if is_fact_event(stored.event_type) or is_fact_event(incoming.event_type):
+        registered = is_fact_event(stored.event_type) or is_fact_event(incoming.event_type)
+        if registered:
             if (stored.event_type != incoming.event_type or stored.actor != incoming.actor
                     or stored.content != incoming.content or stored.metadata != incoming.metadata):
                 raise ValueError("registered fact idempotency conflict")
@@ -494,6 +496,8 @@ class MemoryKernel:
         )
         if (stored_hash is not None or incoming_hash is not None) and stored_hash != incoming_hash:
             raise ValueError("lifecycle event ID reused with different content")
+        if not registered:
+            check_event_payload(stored, incoming)
 
     async def _apply_claim(
         self,

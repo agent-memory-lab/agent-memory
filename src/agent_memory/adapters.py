@@ -20,6 +20,7 @@ from .domain import (
     Provenance,
     RewardSignal,
 )
+from .event_identity import tool_event_text
 from .ports import MemoryProvider
 
 
@@ -138,10 +139,8 @@ class AgentMemoryAdapter:
         suppresses it for this call. Neither results nor arguments are projected
         automatically. Evidence remains tool output, not an accepted user fact.
         """
-        content = f"Tool {tool_name} {'succeeded' if success else 'failed'}."
         evidence = self._tool_evidence(tool_name, result, evidence_text)
-        if evidence:
-            content += f"\nResult evidence:\n{evidence}"
+        content = tool_event_text(tool_name, success, evidence)
         return await self._provider.ingest_event(
             MemoryEvent(
                 scope=context.scope,
