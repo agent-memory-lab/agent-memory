@@ -369,6 +369,10 @@ def evaluate(contract, snapshot):
         reason = "change_log_gap"
     elif not snapshot.get("generation_safe", False):
         reason = "original_generation_unsafe"
+    elif snapshot.get("generation_expired"):
+        reason = "time_transition"
+    elif (snapshot.get("previous_content") or {}).get("answer_status") in {"unknown", "empty"}:
+        reason = "coverage_recheck"
     groups = _groups(contract, census, question)
     rules = {"rule:" + r.id: r for r in (*contract.risk_rules, *contract.relation_plans)}
     from .relation_questions import incomplete_frontier

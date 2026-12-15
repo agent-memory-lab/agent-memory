@@ -100,8 +100,10 @@ def test_empty_scope_does_not_carry_a_negative_answer_forward(store):
             assert first["answer_status"] == "empty"
             await grant(svc, 1)
             second = await fresh(svc, clock, "commitments", dedupe="empty")
-            assert second["compute_mode"] != "proof_reuse"
-            assert second["content_revision_id"] != first["content_revision_id"]
+            assert second["compute_mode"] == "full"
+            assert second["compute_trace"]["fallback_reason"] == "coverage_recheck"
+            assert second["content_revision_id"] == first["content_revision_id"]
+            assert second["certificate_revision_id"] != first["certificate_revision_id"]
             await project.stage(
                 svc.admission, scope, identity="new", subject="promise-1",
                 membership="promise-a", predicate="commitment.action", value="ship",
@@ -112,7 +114,7 @@ def test_empty_scope_does_not_carry_a_negative_answer_forward(store):
     asyncio.run(run())
 
 
-def test_expiry_requires_fresh_generation_even_if_value_is_equal(store):
+def test_unrelated_expiry_rechecks_coverage_before_deduplicating_content(store):
     async def run():
         async with store() as (engine, _, scope, clock):
             boundary = clock[0] + timedelta(hours=1)
@@ -122,7 +124,9 @@ def test_expiry_requires_fresh_generation_even_if_value_is_equal(store):
             second = await fresh(svc, clock, dedupe="expired")
             assert second["compute_mode"] == "full"
             assert second["digests"]["value"] == first["digests"]["value"]
-            assert second["content_revision_id"] != first["content_revision_id"]
+            assert second["compute_trace"]["fallback_reason"] == "time_transition"
+            assert second["content_revision_id"] == first["content_revision_id"]
+            assert second["certificate_revision_id"] != first["certificate_revision_id"]
 
     asyncio.run(run())
 

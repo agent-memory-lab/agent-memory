@@ -555,7 +555,14 @@ class QuestionService:
             return empty
         _checked(header, "question-head-proof/1")
         try:
-            check_time(header, instant(self.clock()))
+            now = instant(self.clock())
+            expired = now >= datetime.fromisoformat(header["next_transition_at"])
+            # Only a time-only transition can compare content after the old
+            # certificate expired. The current census is recomputed in full.
+            if expired and header["proof"] != proof:
+                return empty
+            if not expired:
+                check_time(header, now)
             if header["proof"]["authority_sha256"] != proof["authority_sha256"]:
                 return empty
             generation_until = await self._generation_guard(
@@ -567,7 +574,9 @@ class QuestionService:
             return empty
 
         async def guard():
-            return await self._generation_guard(uow, definition, header["generation_proof"])
+            return await self._generation_guard(
+                uow, definition, header["generation_proof"], last_proof=header["proof"]
+            )
 
         content = await self._cached_body(
             uow, "question_content", header["head"]["content_revision_id"], guard=guard
@@ -589,6 +598,7 @@ class QuestionService:
         return dict(
             expected_head=header,
             generation_safe=True,
+            generation_expired=expired,
             generation_until=generation_until,
             delta_state=state,
             previous_content=content,

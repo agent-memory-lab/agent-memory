@@ -49,18 +49,17 @@ def input_manifest(proof, snapshot_id):
     return InputManifest(tuple(inputs), snapshot_id, ALGORITHM)
 
 
-def _proof_only(snapshot, state, content):
-    """Require a positive, complete answer and disjoint effects across the window.
+def _same_dependencies(snapshot, state, scope):
+    """Require complete coverage and disjoint effects across the window.
 
     The latest invalidation alone can hide earlier changes. Compare the two
     fenced censuses after the delta evaluator has established log continuity.
     """
     definition = snapshot["definition"]
-    scope = content.instance.definition.scope
     old, new = snapshot["expected_head"]["proof"], snapshot["proof"]
     baseline = snapshot["delta_state"]
     if (
-        content.answer_status != AnswerStatus.RESOLVED
+        not new["sources"]
         or snapshot["census"].snapshot.coverage.incomplete_reasons
         or not bound_readset(definition, scope)
         or old["query_generations"] != baseline["query_generations"]
@@ -181,20 +180,29 @@ def materialize(contract, snapshot):
     )
     prior = snapshot.get("previous_content")
     reused = False
-    if prior and snapshot.get("generation_safe") and trace["fallback_reason"] is None:
+    # A full recheck may deduplicate identical content without reusing the
+    # expired or negative proof. Preserve the actual computation in the trace.
+    reason = trace["fallback_reason"]
+    if prior and snapshot.get("generation_safe") and reason in {
+        None, "time_transition", "coverage_recheck"
+    }:
         old = QuestionContent.from_payload(prior)
         if (
             old.instance == content.instance
+            and content.answer_status in {
+                AnswerStatus.RESOLVED, AnswerStatus.EMPTY, AnswerStatus.UNKNOWN
+            }
             and old.value_digest == content.value_digest
             and old.structure_digest == content.structure_digest
-            and _proof_only(snapshot, delta_state, content)
+            and _same_dependencies(snapshot, delta_state, instance.definition.scope)
         ):
             content, reused = old, True
             generation_proof = deepcopy(snapshot["expected_head"]["generation_proof"])
-            trace["compute_mode"] = "proof_reuse"
+            if reason is None:
+                trace["compute_mode"] = "proof_reuse"
     next_transition = result_metadata["next_transition_at"]
     boundaries = [instance.context.expires_at]
-    if trace["compute_mode"] != "full" and snapshot.get("generation_until"):
+    if (reused or trace["compute_mode"] != "full") and snapshot.get("generation_until"):
         boundaries.append(datetime.fromisoformat(snapshot["generation_until"]))
     boundaries.extend(
         t
