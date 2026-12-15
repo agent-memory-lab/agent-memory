@@ -1502,13 +1502,10 @@ class MemoryKernel:
     ) -> ForgetResult:
         async with self.serving_access(scope):
             self._require_block_capability()
-            block = await self._repository.read_block(scope, block_id)
-            if block is None:
-                return ForgetResult(0, 0, 0, mode)
-            forget = getattr(self._repository, "guarded_forget", self._repository.forget)
-            return await forget(
-                ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
-            )
+            forget = getattr(self._repository, "guarded_forget_block", None)
+            if forget is None:
+                raise NotImplementedError("repository lacks atomic block deletion")
+            return await forget(ForgetRequest(scope=scope, memory_ids=(block_id,), mode=mode))
 
     def manifest(self) -> ProviderManifest:
         return self._manifest
