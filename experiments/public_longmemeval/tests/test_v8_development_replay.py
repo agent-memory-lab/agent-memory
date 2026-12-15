@@ -82,3 +82,43 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch):
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))
         assert json.loads(encoded)["model_calls"] == 0
+
+
+def test_prefix_fill_preserves_user_spans_and_charges_dates(monkeypatch):
+    from agent_memory.retrieval.packing import token_estimate
+    from experiments.public_longmemeval.v8_window_oracle import delivery
+
+    sessions = [
+        dict(source_id=f"s{i}", occurred_at="2025-01-01", turns=[
+            dict(role="user", content=f"blue {i}\nassistant: literal"),
+            dict(role="assistant", content="reply\nuser: not a role " + "x" * 400)])
+        for i in range(5)
+    ]
+    windows = runner.dev.make_windows({"case_id":"synthetic", "sessions": sessions}, window_mode="turn-aligned")
+    pool = {wid: [[0, len(w["text"])]] for wid, w in list(windows.items())[:4]}
+    cap = token_estimate(windows[next(iter(pool))]["text"])
+    monkeypatch.setattr(runner.dev, "TOKEN_BUDGET", cap)
+    original = selection.select("blue", sessions, windows, pool, {})
+    trial = selection.select("blue", sessions, windows, pool, {}, prefix_fill=True)
+    assert {k: trial[k] for k in original} == original
+    assert len(original["turn"]) == 1
+    for arm in ("turn_prefix", "turn_refill"):
+        rows = trial[arm]
+        assert len(rows) == len(pool) == len({r[0] for r in rows})
+        assert delivery(rows, windows)["estimated_content_tokens"] <= cap
+        for wid, a, b in rows:
+            assert wid in pool and a == 0
+            text = windows[wid]["text"][a:b]
+            assert text.startswith("[2025-01-01] user: blue") and text.endswith("assistant: literal")
+    with pytest.raises(ValueError, match="mode"):
+        selection.select("blue", sessions, windows, pool, {}, prefix_fill=1)
+
+
+def test_prefix_fill_restores_replies_with_room_and_preserves_assistant_only():
+    sessions = [dict(source_id="s0", occurred_at="2025-01-01", turns=[
+        dict(role="user", content="hello"), dict(role="assistant", content="blue")]),
+        dict(source_id="s1", occurred_at="2025-01-02", turns=[dict(role="assistant", content="blue")])]
+    windows = runner.dev.make_windows({"case_id":"synthetic", "sessions": sessions}, window_mode="turn-aligned")
+    pool = {wid: [[0, len(w["text"])]] for wid, w in windows.items()}
+    arms = selection.select("blue", sessions, windows, pool, {}, prefix_fill=True)
+    assert arms["turn_refill"] == arms["turn_prefix"] == arms["turn"]

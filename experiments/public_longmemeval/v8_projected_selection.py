@@ -13,7 +13,7 @@ from . import v8_turn_groups as groups
 
 
 def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=False,
-                     ordered_turns=False, turn_groups=False):
+                     ordered_turns=False, turn_groups=False, prefix_fill=False):
     """Freeze controls and explicitly selected extensions against one blind projection."""
     if type(turn_groups) is not bool:
         raise ValueError("turn_groups must be boolean")
@@ -36,7 +36,7 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
         stages = traced[cid]["stages"]
         rows[cid] = selection.select(queries[cid]["question"], record["sessions"], windows,
                                      stages["reranked_exact"], stages["delivered_exact"],
-                                     han_turns=han_turns, ordered_turns=ordered_turns)
+                                     han_turns=han_turns, ordered_turns=ordered_turns, prefix_fill=prefix_fill)
         if turn_groups:
             extra = groups.select(queries[cid]["question"], record["sessions"], windows,
                                   stages["reranked_exact"])
@@ -57,11 +57,14 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
     if turn_groups:
         frozen.update(schema=schema, turn_groups=True, group_selector_sha256=selection.sha(groups.__file__),
                       bm25_sha256=selection.sha(selection.public_retrieval.__file__))
+    if prefix_fill:
+        frozen.update(prefix_fill=True, bm25_sha256=selection.sha(selection.public_retrieval.__file__))
     return frozen, traced, paired
 
 
 def add_options(parser):
     selection.add_turn_options(parser)
+    parser.add_argument("--prefix-fill", action="store_true", help="Compare role-aware prefix packing")
     parser.add_argument("--turn-groups", action="store_true", help="Add complete turn groups")
 
 
@@ -74,7 +77,8 @@ def main():
     args = parser.parse_args()
     frozen, _, _ = freeze_projected(args.projection, args.candidates, args.matched,
                                     manifest_sha256=args.manifest_sha256, han_turns=args.han_turns,
-                                    ordered_turns=args.ordered_turns, turn_groups=args.turn_groups)
+                                    ordered_turns=args.ordered_turns, turn_groups=args.turn_groups,
+                                    prefix_fill=args.prefix_fill)
     selection.dev.write_new(args.output, frozen)
 
 

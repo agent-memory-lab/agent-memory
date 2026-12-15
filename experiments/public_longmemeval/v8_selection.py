@@ -84,13 +84,13 @@ def han_matches(question, turns, ascii_hits):
     return ascii_hits[:1] + promoted + ascii_hits[1:]
 
 
-def select(question, sessions, windows, pool, native, *, han_turns=False, ordered_turns=False):
+def select(question, sessions, windows, pool, native, *, han_turns=False, ordered_turns=False, prefix_fill=False):
     """Interleave RRF with lexical turn matches. Also test protecting Native spans.
 
     Reconstruct role boundaries from the structured blind transcript, never from
     speaker-like strings in message text. Score only content inside the pool.
     """
-    if type(han_turns) is not bool or type(ordered_turns) is not bool:
+    if any(type(flag) is not bool for flag in (han_turns, ordered_turns, prefix_fill)):
         raise ValueError("invalid selection mode")
     eligible(windows, pool)
     if not native.keys() <= pool.keys() or any(len(spans) != 1 for spans in native.values()):
@@ -104,6 +104,7 @@ def select(question, sessions, windows, pool, native, *, han_turns=False, ordere
             ranges[session["source_id"]].append((start, end, t["role"]))
             offset = end + 1
 
+    user_ends = {}
     turns, users, parent, protected = [], [], {}, {}
     for wid in pool:
         w = windows[wid]
@@ -120,6 +121,9 @@ def select(question, sessions, windows, pool, native, *, han_turns=False, ordere
                 turns.append(BlindSession(key, w["occurred_at"], body[lo:hi]))
                 if role == "user":
                     users.append(turns[-1])
+                    # Prefixes retain timestamps, role markers and every user
+                    # fragment. Boundaries come from roles, never in-band text.
+                    user_ends[wid] = prefix + hi
                 # Preserve the exact Native excerpt if it already contains this
                 # entire piece. A turn crossing windows needs every such piece.
                 if wid in native:
@@ -127,7 +131,7 @@ def select(question, sessions, windows, pool, native, *, han_turns=False, ordere
                     if a <= prefix + lo and prefix + hi <= b:
                         protected[wid] = [a, b]
 
-    def pack(hits, keep=None, *, upgrade=False):
+    def pack(hits, keep=None, *, upgrade=False, prefixes=False):
         extra = iter(dict.fromkeys(parent[t] for t in hits))
         primary = iter(pool)
         chosen = dict(keep or {})
@@ -142,21 +146,35 @@ def select(question, sessions, windows, pool, native, *, han_turns=False, ordere
             wid = next(k for lane in (first, second) for k in lane if k not in seen)
             seen.add(wid)
             text = windows[wid]["text"]
-            cost = token_estimate(text)
+            end = user_ends.get(wid, len(text)) if prefixes else len(text)
+            cost = token_estimate(text[:end])
             if wid in chosen:
                 a, b = chosen[wid]
                 cost -= token_estimate(text[a:b])
             elif len(chosen) == dev.ITEM_LIMIT:
                 continue
             if used + cost <= dev.TOKEN_BUDGET:
-                chosen[wid] = [0, len(text)]
+                chosen[wid] = [0, end]
                 used += cost
+        if prefixes:
+            # Restore trailing replies in original priority order whenever
+            # they fit. Never synthesize or reorder text within a window.
+            for wid, (_, end) in chosen.items():
+                text = windows[wid]["text"]
+                delta = token_estimate(text) - token_estimate(text[:end])
+                if used + delta <= dev.TOKEN_BUDGET:
+                    chosen[wid] = [0, len(text)]
+                    used += delta
         return [[wid, a, b] for wid, (a, b) in chosen.items()]
 
     hits = bm25(question, turns, len(turns))
     excerpts = {k: span for k, span in protected.items() if span != [0, len(windows[k]["text"])]}
     arms = {"rank": pack([]), "turn": pack(hits), "user_turn": pack(bm25(question, users, len(users))),
             "guarded": pack(hits, protected), "excerpts": pack(hits, excerpts, upgrade=True)}
+    if prefix_fill:
+        anchors = {wid: [0, user_ends.get(wid, end)] for wid, _, end in arms["turn"]}
+        arms["turn_refill"] = pack(hits, anchors, prefixes=True)
+        arms["turn_prefix"] = pack(hits, prefixes=True)
     if han_turns:
         arms["turn_han"] = pack(han_matches(question, turns, hits))
     if ordered_turns:

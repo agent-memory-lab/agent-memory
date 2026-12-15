@@ -21,8 +21,8 @@ from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
 
 SOURCE = "source.tmp"
 IDS = "development.case-ids.json"
-OPTIONS = dict(turn_groups=True, han_turns=True, ordered_turns=True)
-ARMS = {"rank", "turn", "user_turn", "guarded", "excerpts", "turn_han", "turn_ordered",
+OPTIONS = dict(prefix_fill=True, turn_groups=True, han_turns=True, ordered_turns=True)
+ARMS = {"turn_refill", "turn_prefix", "rank", "turn", "user_turn", "guarded", "excerpts", "turn_han", "turn_ordered",
         "turn_han_ordered", "complete_turn", "complete_turn_first"}
 
 
@@ -168,6 +168,12 @@ def score(root):
     metrics = {k: report[k] for k in ("schema", "split", "retrieval_sha", "control_sha256",
                "selections_sha256", "dataset_sha256", "cases", "excluded", "labelled_turns",
                "outcomes", "metrics", "model_calls", "answer_accuracy", "quality_acceptance")}
+    # Only anonymized, paired full-turn deltas, with no source identifiers.
+    metrics["vs_turn_deltas"] = {
+        arm: {row["case_id"]: row["scores"][arm]["full"] - row["scores"]["turn"]["full"]
+              for row in report["per_case"]}
+        for arm in ("turn_refill", "turn_prefix")
+    }
     dev.write_new(out / "metrics.json", metrics)
     dev.write_new(out / "loss.json", loss)
     print(json.dumps({"cases": loss["cases"], "first_failure": loss["first_failure"]}))

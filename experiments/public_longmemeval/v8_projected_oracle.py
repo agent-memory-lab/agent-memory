@@ -90,13 +90,13 @@ def load_scoring_projection(path, *, scoring_sha256, blind_sha256, manifest, rec
 
 
 def audit_projected(root, candidates, matched, selections, scoring, *, manifest_sha256, scoring_sha256,
-                    han_turns=False, ordered_turns=False, turn_groups=False):
+                    han_turns=False, ordered_turns=False, turn_groups=False, prefix_fill=False):
     """Reproduce the freeze before opening evaluator data; share the legacy metric core."""
     raw = selections.read_bytes()
     frozen = projection._json(raw)
     replay, traced, paired = projected.freeze_projected(
         root, candidates, matched, manifest_sha256=manifest_sha256, han_turns=han_turns,
-        ordered_turns=ordered_turns, turn_groups=turn_groups)
+        ordered_turns=ordered_turns, turn_groups=turn_groups, prefix_fill=prefix_fill)
     oracle.verify_frozen(frozen, replay)
     manifest, _, records = projection.load_blind_projection(root, manifest_sha256=manifest_sha256)
     gold, labels, clusters = load_scoring_projection(
@@ -122,7 +122,8 @@ def main():
     report = audit_projected(args.projection, args.candidates, args.matched, args.selections,
                              args.scoring, manifest_sha256=args.manifest_sha256,
                              scoring_sha256=args.scoring_sha256, han_turns=args.han_turns,
-                             ordered_turns=args.ordered_turns, turn_groups=args.turn_groups)
+                             ordered_turns=args.ordered_turns, turn_groups=args.turn_groups,
+                             prefix_fill=args.prefix_fill)
     oracle.dev.write_new(args.output, report)
 
 
