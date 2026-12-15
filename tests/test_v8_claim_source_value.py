@@ -202,3 +202,54 @@ def test_unified_capture_uses_the_configured_template_snapshot(tmp_path):
             await memory.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("number, rounded", [
+    ("9007199254740993.0", 9007199254740992.0),
+    ("1e-400", 0.0),
+    ("0.10000000000000001", 0.1),
+])
+def test_numeric_source_rounding_cannot_replace_verified_state(store, number, rounded):
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            generator = Generator([])
+            kernel = MemoryKernel(
+                engine.repository,
+                GeneratedTrajectoryClaimExtractor(generator, require_source_quote=True, fail_open=False),
+                TrustedMemoryPolicy(), ReciprocalRankFusionReranker(), require_delivery_guard=True,
+            )
+
+            async def write(day, literal, proposed):
+                clock[0] = at(day)
+                content = '{"count":' + literal + '}'
+                generator.output = [row(proposed, content, key="count")]
+                event = MemoryEvent(scope, "user.message", content, occurred_at=at(day),
+                                    idempotency_key=f"qty-{day}")
+                return event, await kernel.ingest_event(event)
+
+            _, first = await write(1, "2.50", 2.5)
+            event, rejected = await write(2, number, rounded)
+            assert rejected.extraction.status == "rejected"
+            assert rejected.extraction.rejections[0].reason == "source_value_unverified"
+            assert not (rejected.claim_ids or rejected.superseded_claim_ids or rejected.state_delta_ids)
+            assert (await kernel.ingest_event(event)).duplicate
+            async with engine.repository.unit_of_work() as uow:
+                assert (await uow.get_source_event(scope, event.id)).content == event.content
+            current, = await kernel.get_state(scope)
+            assert (current.id, current.value, current.version) == (first.claim_ids[0], 2.5, 1)
+            _, next_write = await write(3, "1e-1", 0.1)
+            assert next_write.superseded_claim_ids == first.claim_ids
+            assert (await kernel.get_state(scope))[0].version == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("number, value, expected", [
+    ("9007199254740993", 9007199254740993, True),
+    ("1.000", 1.0, True), ("-0.0", -0.0, True), ("-0.0", 0.0, False),
+    ("0.1", 0.1, True), ("1e0", 1, False), ("1", True, False),
+    ("1e-9999999999999999999999", 0.0, False),
+])
+def test_json_numeric_binding_preserves_decimal_value_and_type(number, value, expected):
+    from agent_memory.claim_binding import matches_field
+    assert matches_field('{"count":' + number + '}', "count", value) is expected

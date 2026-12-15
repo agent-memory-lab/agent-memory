@@ -293,3 +293,12 @@ def test_transport_cannot_turn_cancellation_into_success(external):
         assert receipt.error == ("model_cancelled" if external else "model_timeout")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("raw", ["0.79999999999999999", "1.00000000000000001", "1e-400"])
+def test_chat_must_not_round_confidence_before_admission(raw):
+    wire = Wire()
+    wire.output = wire.output.replace("0.95", raw)
+    with pytest.raises(ExtractionFormatError):
+        asyncio.run(wire.generator().extractor().extract(EVENT))
+    assert wire.receipts[0].error == "invalid_structured_output"

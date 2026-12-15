@@ -7,6 +7,7 @@ of polarity, units or time belongs in a reviewed admission policy.
 
 import json
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 
 
@@ -25,6 +26,15 @@ def _finite_float(text):
     number = float(text)
     if not isfinite(number):
         raise ValueError("non-finite JSON number")
+    # JSON persistence uses the shortest round-tripping decimal. Require
+    # the same decimal value on either side of that conversion. Ordinary
+    # values like 0.1 and 1e-1 survive, unlike underflow or rounded digits.
+    try:
+        original = Decimal(text)
+    except InvalidOperation:
+        raise ValueError("invalid JSON decimal") from None
+    if not original.is_finite() or original != Decimal(str(number)):
+        raise ValueError("lossy JSON decimal")
     return number
 
 

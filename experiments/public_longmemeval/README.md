@@ -9,7 +9,7 @@ answers, saved live results or private account history are included.
 
 ## Offline checks (Python 3.13+)
 
-The HTTPS CLI defaults to source-bound extraction (`quoted-claim-literal/2`).
+The HTTPS CLI defaults to source-bound extraction (`quoted-claim-literal/3`).
 The extractor requires an asserted quotation and a value copied from that quotation.
 Literal presence alone cannot establish who asserted a fact, its polarity, or its validity period.
 The protocol records `extraction_version`. Results separate proposed, above-threshold,

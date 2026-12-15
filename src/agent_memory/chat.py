@@ -6,7 +6,6 @@ or a way to attest local weights. The host authorizes transport and expenditure.
 
 import asyncio
 import inspect
-import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from time import monotonic_ns
 from typing import Protocol, TypeVar
 from urllib.parse import urlsplit
 
+from .claim_binding import parse_object
 from .retrieval.model_contracts import ModelError, ModelResponse, canonical, count, text
 from .retrieval.packing import token_estimate
 
@@ -133,15 +133,8 @@ def _request(profile, system, user, schema):
     return profile.base_url.rstrip("/") + route, canonical(packet)
 
 
-def _unique(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ModelError("duplicate_json_field")
-    return result
-
-
 def _object(raw):
-    obj = json.loads(raw, object_pairs_hook=_unique)
+    obj = parse_object(raw)
     if not isinstance(obj, dict):
         raise ModelError("invalid_model_json")
     canonical(obj).encode()  # Reject non-finite numbers and unpaired surrogates.

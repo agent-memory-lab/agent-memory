@@ -8,7 +8,7 @@
 
 | ID | 批次 | 状态 | 验收范围与证据 |
 | --- | --- | --- | --- |
-| V8-23 | 01 写入 | 双库回归通过，真实误拒率待测 | [同引文值和模板](../../../tests/test_v8_claim_source_value.py)覆盖伪值、冲突、重试、重开和更正。离线评测记录版本、接纳数与拒绝原因。见[本批复现](phase-01-input-validation.md) |
+| V8-23 | 01 写入 | 双库回归通过，真实误拒率待测 | [同引文值和模板](../../../tests/test_v8_claim_source_value.py)覆盖伪值、十进制精度丢失、置信度舍入、冲突、重试、重开和更正。离线评测记录版本、接纳数与拒绝原因。见[本批复现](phase-01-input-validation.md) |
 | V8-24 | 01 查询 | 双库回归通过，多语言召回待测 | [无可用词项](../../../tests/test_v8_empty_lexical_query.py)覆盖 SQLite 词法索引及双库当前与历史路径。保留空查询浏览、注册点读和显式状态。未更换分析器 |
 | V8-25 | 01 范围与回执 | [幂等已合入](https://github.com/agent-memory-lab/agent-memory/pull/60)，[互斥选择器](https://github.com/agent-memory-lab/agent-memory/pull/61)与[块授权](https://github.com/agent-memory-lab/agent-memory/pull/62)待验收 | 写入较宽范围的块后，从原会话发起删除。按宿主授权校验目标范围、共享写入、整域归档和输入上限。复读核对影响数、版本和恢复结果。检查同键异载荷冲突、失败回滚和无权时的信息隔离，区分逻辑擦除与介质清除 |
 | V8-22 | MVP 回放 | 双库功能回归通过 | [历史重启与 PR 回放](../../../tests/test_v8_mvp.py)和[双时态测试](../../../tests/test_bitemporal_claims.py)覆盖擦除、归档、重开、再次更正、部分来源清理和超限回滚。[本批记录](phase-01-replay-validation.json)包含分模块结果。真实业务对话效果待验。 |

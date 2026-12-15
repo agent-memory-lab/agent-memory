@@ -20,7 +20,7 @@ memory = UnifiedMemory.local(
 
 **适用范围**　字面匹配不能判定主体、否定、时态或条件。“I prefer tea, not coffee.” 同时出现两个词，若只提议 coffee，普通匹配仍可能放过。整句模板只适用于格式可控的输入。中文局部字符串可能被接受，译名、单位换算或重复引文首次落在单词内部可能被拒。需要语义核验时走受审查的准入路径。现有历史声明不会被自动重写。未启用引文要求的普通抽取和受信 metadata 的默认配置保持不变。
 
-[HTTPS 单题诊断](../../../experiments/public_longmemeval/README.md)的引文协议改为 `quoted-claim-literal/2`。结果分列提议数、达到置信度的数量、接纳数、拒绝原因和落库数。模拟样本两条提议都达到置信度门槛，只有一条通过值核验并落库。总调用数仍为五次，均为模拟。旧版有引文的实验须固定旧提交复现。
+[HTTPS 单题诊断](../../../experiments/public_longmemeval/README.md)的引文协议改为 `quoted-claim-literal/3`。结果分列提议数、达到置信度的数量、接纳数、拒绝原因和落库数。模拟样本两条提议都达到置信度门槛，只有一条通过值核验并落库。总调用数仍为五次，均为模拟。旧版有引文的实验须固定旧提交复现。
 
 ## 查询
 
@@ -54,3 +54,23 @@ python -X warn_default_encoding -W error::EncodingWarning -W error::ResourceWarn
 ```
 
 **回退与后续**　没有表结构或索引迁移。若发生退化，暂停受影响的自动写入、保留原文并回退本批代码，按来源版本核对受影响时段。不得将旧声明自动重新发布。下一批先核对范围、删除回执、幂等和重放，再用获授权的脱敏样本统计误接纳与误拒。
+
+## 12 月 15 日追加复核 · 数值精度
+
+[审查反例](https://github.com/agent-memory-lab/agent-memory/pull/59#issuecomment-7727839693)在提交 77678d11 的真实写入路径复现。下表中的原文十进制数与提议值不同。先转成二进制浮点数再序列化会把两者判成相等。
+
+| 原始 JSON 数字 | 错误提议 |
+| --- | --- |
+| 9007199254740993.0 | 9007199254740992.0 |
+| 1e-400 | 0.0 |
+| 0.10000000000000001 | 0.1 |
+
+引文 JSON、普通聊天模型返回及开启引文约束的离线抽取共用严格解码。在十进制域内比较原数字与写入浮点值的最短往返十进制表示。数值改变即拒绝该 JSON 对象。整数保持原类型，布尔值与数值不可互换。0.1、1e-1 和带冗余零的 2.50 仍可使用。这个约束能保护传入的 JSON 数字，不能恢复上游已经舍入的宿主原生浮点数。一个字段的有损数值会使本次对象无法作为有效绑定来源，可能增加误拒，需要另行统计。
+
+两种聊天协议的 value 都要求字符串。JSON 数值不能冒充字段文本。数值置信度另行验证，避免 0.79999999999999999 在阈值判断前就变成 0.8。缺少精度的输出不会作为合规提议继续写入。实验协议由 quoted-claim-literal/2 变更为 /3，历史结果分列。
+
+隔离 SQLite 和 PostgreSQL 回归中，补丁前以下 18 项为 11 失败、7 通过，修复后 18 项全部通过。三组错误提议均保留原始事件，旧状态和版本未变，重复请求幂等，下一次有效更正只增加一个版本。
+
+```bash
+python -m pytest -q tests/test_v8_claim_source_value.py tests/test_v8_chat_claims.py experiments/public_longmemeval/tests/test_runner.py -k "numeric_source or json_numeric or round_confidence or confidence_rounded"
+```

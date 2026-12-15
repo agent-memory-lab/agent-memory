@@ -12,6 +12,13 @@ HAS_PUBLIC_SAMPLE = all((runner.ROOT / "smoke" / name).exists() for name in
 PUBLIC_SKIP = "Optional full public data absent; run download_full then prepare_smoke explicitly"
 
 class TestRunner(unittest.TestCase):
+    def test_source_bound_model_decode_rejects_confidence_rounded_to_threshold(self):
+        from experiments.public_longmemeval.extraction import validate_claims_output
+        body = ('{"claims":[{"key":"drink","value":"tea","text":"tea",'
+                '"modality":"asserted","confidence":0.79999999999999999}]}')
+        with self.assertRaises(ValueError):
+            validate_claims_output(body, source_bound=True)
+
     @unittest.skipUnless(HAS_PUBLIC_SAMPLE, PUBLIC_SKIP)
     def test_real_data_integrity(self):
         record,query,plan=runner.verify()
@@ -67,7 +74,7 @@ class TestRunner(unittest.TestCase):
             with patch.object(runner, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.verify()[2]["extraction_version"], "trajectory-claims-v1")
                 result = asyncio.run(runner.experiment(client, root / "run", source_bound_claims=True))
-            self.assertEqual(result["protocol"]["extraction_version"], "quoted-claim-literal/2")
+            self.assertEqual(result["protocol"]["extraction_version"], "quoted-claim-literal/3")
             self.assertIn("Copy value verbatim from that same text.", client.prompt)
             self.assertEqual(result["extraction_claims_proposed"], 2)
             self.assertEqual(result["extraction_claims_meeting_confidence_threshold"], 2)
