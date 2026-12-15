@@ -139,3 +139,30 @@ def test_projected_complete_turn_groups_share_controls_and_score(replay, packet,
         audit.audit_projected(root, candidates, matched, selected, scoring,
                               manifest_sha256=digest, scoring_sha256=seal(),
                               complete_turn_groups=True)
+
+
+@pytest.mark.parametrize("offset", [False, 0.0, -0.0])
+def test_numeric_alias_rejected_before_scoring(replay, packet, monkeypatch, offset):
+    root, candidates, matched, digest, _ = replay
+    _, _, _, scoring, seal = packet
+    frozen, _, _ = audit.projected.freeze_projected(root, candidates, matched, manifest_sha256=digest)
+    span = next(span for arms in frozen["rows"].values()
+                for spans in arms.values() for span in spans if span[1] == 0)
+    span[1] = offset
+    selected = candidates.parent / "numeric-alias.json"
+    selected.write_text(json.dumps(frozen), encoding="utf-8")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("scoring accessed after a type-changing frozen artifact")
+
+    monkeypatch.setattr(audit, "load_scoring_projection", forbidden)
+    with pytest.raises(ValueError, match="selection or input changed"):
+        audit.audit_projected(root, candidates, matched, selected, scoring,
+                              manifest_sha256=digest, scoring_sha256=seal())
+
+
+def test_frozen_comparison_ignores_object_key_order_not_value_type():
+    expected = {"rows": {"case": {"turn": [["w", 0, 12]]}}, "schema": "test"}
+    audit.oracle.verify_frozen({"schema": "test", "rows": expected["rows"]}, expected)
+    with pytest.raises(ValueError, match="selection or input changed"):
+        audit.oracle.verify_frozen({"schema": "test", "rows": {"case": {"turn": [["w", False, 12]]}}}, expected)
