@@ -40,3 +40,13 @@ python -m pytest -q tests/test_v8_block_authority.py tests/test_v8_exact_block_s
 ```bash
 python -m pytest -q tests/test_v8_block_authority.py tests/test_v8_exact_block_store.py tests/test_deletion_audit.py tests/test_memory_blocks.py tests/test_proposal_payload_erasure.py packages/python-sdk/tests/test_embedded_contract.py packages/python-sdk/tests/test_forget_argument_validation.py packages/mcp-server/tests/test_tool_contract.py
 ```
+
+## 嵌入式写入兼容性
+
+已有调用方会在 `memory_ingest` 传入旧字段 `tenant_id`。嵌入式 `call_tool` 在参数校验前丢弃该字段，仍只使用认证上下文确定租户和操作者。传输层和公开参数校验继续拒绝未知字段。其他越权参数、超长内容保留拒绝行为。
+
+在云端 SQLite 和 PostgreSQL 上，原有兼容用例与新增双库用例在修复前均失败，修复后 3 项通过。复核实际数据归属、不同提示值的幂等重试和擦除行为。MVP 示例通过。以下扩大回归 193 项通过，包含前述用例。
+
+```bash
+python -m pytest -q tests/test_plugin_integrations.py tests/test_v8_block_authority.py tests/test_v8_exact_block_store.py tests/test_deletion_audit.py tests/test_memory_blocks.py tests/test_proposal_payload_erasure.py packages/python-sdk/tests/test_embedded_contract.py packages/python-sdk/tests/test_forget_argument_validation.py packages/mcp-server/tests/test_tool_contract.py
+```

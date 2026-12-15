@@ -539,6 +539,10 @@ class MCPMemoryTools:
         arguments: Mapping[str, Any],
         context: MCPRequestContext,
     ) -> dict[str, Any]:
+        # Legacy embedded ingestion accepted a redundant tenant hint. Drop it
+        # before dispatch. The wire schema and raw transport validation stay strict.
+        if name == "memory_ingest" and isinstance(arguments, Mapping) and "tenant_id" in arguments:
+            arguments = {key: value for key, value in arguments.items() if key != "tenant_id"}
         native_read = name in {
             "memory_retrieve", "memory_get_state", "memory_block_read",
             "memory_block_search", "memory_feedback_status",

@@ -199,3 +199,33 @@ def test_explicit_block_id_must_allow_later_read_and_deletion(store):
             assert (await tools.call_tool("memory_block_forget", selector, ctx))["outcome"] == "applied"
 
     asyncio.run(run())
+
+
+def test_embedded_ingest_discards_legacy_tenant_hint_before_validation(store):
+    async def run():
+        async with store() as (engine, kernel, scope, _):
+            tools = MCPMemoryTools(kernel)
+            ctx = MCPRequestContext(scope, actor="trusted-host")
+            other = replace(scope, tenant_id="other-tenant")
+            args = dict(event_type="user.message", content="Scoped note.",
+                        tenant_id=other.tenant_id, idempotency_key="legacy-tenant-hint")
+            # The published transport contract still excludes scope hints.
+            with pytest.raises(MCPToolError, match="unknown tool argument"):
+                tools.validate_tool_arguments("memory_ingest", args)
+            result = await tools.call_tool("memory_ingest", args, ctx)
+            assert args["tenant_id"] == other.tenant_id
+            again = await tools.call_tool("memory_ingest", dict(args, tenant_id="third"), ctx)
+            assert again["duplicate"] and again["event_id"] == result["event_id"]
+            async with engine.repository.unit_of_work() as uow:
+                event = await uow.get_source_event(scope, result["event_id"])
+                assert event.scope == scope and event.actor == ctx.actor
+                assert "tenant_id" not in event.metadata
+                assert await uow.get_source_event(other, result["event_id"]) is None
+            for extra in (dict(scope={}), dict(can_erase=True), dict(actor="other"),
+                          dict(content="x" * 32_001), dict(metadata={"k": "x" * 64_000})):
+                with pytest.raises(MCPToolError):
+                    await tools.call_tool("memory_ingest", {**args, **extra}, ctx)
+            with pytest.raises(MCPToolError):
+                await tools.call_tool("memory_forget", dict(tenant_id="other", all_in_scope=True), ctx)
+
+    asyncio.run(run())
