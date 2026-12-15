@@ -93,7 +93,7 @@ from .ports import (
 from .retrieval.config import NativeRetrievalOptions
 from .retrieval.fact_lookup import FACT_EVENT, FactGroup, is_fact_event, registered_questions
 from .retrieval.lossless_packing import LosslessBudget
-from .retrieval.packing import contiguous_excerpt, pack_native_evidence
+from .retrieval.packing import pack_native_evidence, token_estimate as _token_estimate
 from .retrieval.packing_policy import PACKING_VERSIONS
 from .retrieval.temporal_history import claim_as_known, temporal_candidates
 from .retrieval.trace import persist_trace, request_bundle_id
@@ -104,17 +104,6 @@ if TYPE_CHECKING:
 
 def _canonical_value(value: Any) -> str:
     return dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _token_estimate(text: str) -> int:
-    latin = sum(1 for character in text if ord(character) < 128)
-    non_latin = len(text) - latin
-    return max(1, non_latin + (latin + 3) // 4)
-
-
-def _event_excerpt(text: str, query: str, max_characters: int) -> str:
-    """Compatibility helper returning a single exact source substring."""
-    return contiguous_excerpt(text, query, max_characters)[0]
 
 
 class MemoryKernel:
@@ -859,7 +848,9 @@ class MemoryKernel:
         elif options.lossless_packing_budget is None:
             from .retrieval.packing import protect_first_match
 
-            version = "v5" if requirements and options.packing_version == "v2" else options.packing_version
+            # An inferred gap can justify another search, never a policy change.
+            version = options.packing_version
+
             def select_raw(*, preserve_matches=False):
                 return pack_native_evidence(query, current, packing_input, version=version,
                     requirements=requirements, preserve_matches=preserve_matches, **passage_options)
