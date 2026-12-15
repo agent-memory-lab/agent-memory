@@ -18,6 +18,7 @@ from .bundle import BundleBudget
 from .diversity import DiversityBudget
 from .entity import EntityIndex, EntityReference, EntityRetrieverPlugin
 from .governed import CandidateGovernanceResolver, GovernedRecallPipeline, RecallPipeline
+from .joint_packing import JointFocus
 from .parallel import ParallelRetrieverOrchestrator
 from .question_router import QuestionRouter
 from .scoped_lexical import ScopeIsolationError
@@ -31,14 +32,18 @@ class RetrievalNeeds:
     only that exactly bound path, excluding unbound lexical/dense candidates.
     available preserves the original best-effort configuration. lexical and
     hybrid require dedicated primary plugins and never infer intent from text.
+    joint_focus prioritizes intact event matches only on the governed path.
     """
 
     entities: tuple[EntityReference, ...] = ()
     temporal: bool = False
     hard_entity_filter: bool = False
     primary: Literal["available", "lexical", "hybrid"] = "available"
+    joint_focus: JointFocus | None = None
 
     def __post_init__(self) -> None:
+        if self.joint_focus is not None and type(self.joint_focus) is not JointFocus:
+            raise TypeError("joint_focus must be a JointFocus")
         if (
             type(self.entities) is not tuple
             or len(self.entities) > 16
@@ -286,6 +291,7 @@ class AdaptiveRetriever:
                 ),
                 bundle_budget=BundleBudget(max_items=query.limit, max_tokens=query.token_budget),
                 diversity_budget=DiversityBudget(max_items=query.limit),
+                joint_focus=needs.joint_focus,
             )
             # Host state has no authoritative entity-match label. Do not add
             # unbound state alongside a hard-constrained candidate path.

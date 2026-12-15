@@ -1,7 +1,8 @@
 # Agent Memory Python SDK
 
 One async client surface for embedded, stdio, and Streamable HTTP deployments.
-Every operation maps exactly to the public MCP tool contract.
+The standard clients use the public MCP tool contract. Trusted embedded hosts can
+also bind their existing V8 runtime for native reads and atomic consolidation.
 
 ## Installation
 
@@ -43,6 +44,32 @@ client = EmbeddedMemoryClient(
 )
 await client.initialize()
 ```
+
+### V8 runtime
+
+Both transports support ordinary `observe(content, idempotency_key=...)` and
+`recall(text, valid_at=..., known_at=...)`. Supply timezone-aware datetimes.
+They use the existing ingest and retrieve tools with the authenticated scope.
+
+To reuse a host's configured recall pipeline and limits, bind that runtime
+explicitly. The host owns its lifetime and supplies the trusted request context.
+
+```python
+from agent_memory import AgentMemory, MCPRequestContext
+from agent_memory_sdk import EmbeddedMemoryClient
+
+async with AgentMemory.local("./memory.db") as runtime:
+    client = EmbeddedMemoryClient.from_runtime(runtime, MCPRequestContext(runtime.scope))
+    receipt = await client.observe("First observation", idempotency_key="entry-1")
+    evidence = await client.recall("observation")
+    await client.forget(memory_ids=[receipt["event_id"]])
+```
+
+Only this explicit binding enables `await client.consolidate(batch)`. Use a
+trusted `ConsolidationResult` with matching scope and claim actor. The method
+returns a JSON-compatible list of claim decisions. Keep typed observation
+pipelines and source authority on the host. Forgetting still requires the MCP
+deletion permissions and runs any configured audit hook.
 
 With a host-configured `ObservationService` passed as `derived=service`, the same
 embedded and MCP clients expose `page_capabilities()`, `page_read(page_id)`,

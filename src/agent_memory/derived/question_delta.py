@@ -56,11 +56,11 @@ async def record_change(uow, scope, key, generation, *, before=None, after=None,
 
 def continuous(old, new, logs):
     """Canonicalize duplicates/order, rejecting conflicts and every missing step."""
-    if set(old) != set(new):
+    if not old or set(old) != set(new):
         return False
     for key, finish in new.items():
         start = old[key]
-        if type(start) is not int or type(finish) is not int or finish < start:
+        if type(start) is not int or type(finish) is not int or not 0 <= start <= finish:
             return False
         if start == finish:
             continue
@@ -68,18 +68,24 @@ def continuous(old, new, logs):
             return False
         row = logs.get(key)
         if (
-            not row
+            not isinstance(row, dict)
             or row.get("schema") != LOG_SCHEMA
             or row.get("sha256") != digest({k: v for k, v in row.items() if k != "sha256"})
+            or type(row.get("through")) is not int
             or row.get("through") != finish
+            or not isinstance(row.get("entries"), list)
         ):
             return False
         entries = {}
-        if len(row.get("entries", [])) > LOG_LIMIT * 2:
+        if len(row["entries"]) > LOG_LIMIT * 2:
             return False
-        for entry in row.get("entries", []):
+        for entry in row["entries"]:
+            if not isinstance(entry, dict) or any(
+                type(entry.get(k)) is not str or not entry[k] for k in ("before", "after", "reason")
+            ):
+                return False
             sequence = entry.get("sequence")
-            if type(sequence) is not int or sequence < 1:
+            if type(sequence) is not int or not 1 <= sequence <= finish:
                 return False
             if sequence in entries and entries[sequence] != entry:
                 return False

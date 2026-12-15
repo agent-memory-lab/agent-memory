@@ -53,6 +53,8 @@ class ExtractionPolicy(AdmissionPolicy):
         self, generator: AtomGenerator, reviewer: AtomReviewer, **options
     ) -> AtomExtractionPipeline:
         bind = getattr(generator, "with_schema", None)
+        if self.mode == "schema-free" and getattr(generator, "schema_bound", False) is True:
+            raise ValueError("schema-free mode requires an unbound generator")
         if self.mode != "schema-free" and callable(bind):
             specs = tuple(self._predicates[key] for key in sorted(self._predicates))
             guards = ("processing_sources", "processing_snapshot", "validate_processing")

@@ -9,6 +9,7 @@ from .model import DerivedError, digest
 from .project_index import project_key
 from .question_contracts import ALGORITHM
 from .question_delta import OPERATOR, evaluate
+from .question_dependencies import bound_readset, classify
 from .question_model import (
     AnswerStatus,
     CoverageFrontier,
@@ -46,6 +47,54 @@ def input_manifest(proof, snapshot_id):
     for key, generation in proof["query_generations"].items():
         inputs.append(InputReference("query", key, str(generation), digest([key, generation])))
     return InputManifest(tuple(inputs), snapshot_id, ALGORITHM)
+
+
+def _proof_only(snapshot, state, content):
+    """Require a positive, complete answer and disjoint effects across the window.
+
+    The latest invalidation alone can hide earlier changes. Compare the two
+    fenced censuses after the delta evaluator has established log continuity.
+    """
+    definition = snapshot["definition"]
+    scope = content.instance.definition.scope
+    old, new = snapshot["expected_head"]["proof"], snapshot["proof"]
+    baseline = snapshot["delta_state"]
+    if (
+        content.answer_status != AnswerStatus.RESOLVED
+        or snapshot["census"].snapshot.coverage.incomplete_reasons
+        or not bound_readset(definition, scope)
+        or old["query_generations"] != baseline["query_generations"]
+        or old["subscription_sha256"] != new["subscription_sha256"]
+        or old["publication_manifests"] != new["publication_manifests"]
+        or baseline["signatures"] != state["signatures"]
+    ):
+        return False
+    before = {row["id"]: row for row in old["candidates"]}
+    after = {row["id"]: row for row in new["candidates"]}
+    if before.keys() != after.keys():
+        return False
+    # Match the opaque change log emitted by project_index. A continuous
+    # sequence alone does not explain a fallback barrier or a changed source.
+    expected = set()
+    for key, row in after.items():
+        if before[key] != row:
+            effect = classify(definition, scope, candidate_change=(before[key], row))
+            if effect["classification"] != "predicate_disjoint":
+                return False
+            expected.add(("candidate", digest(before[key]), digest(row)))
+    grants = {s["source_event_id"]: s["grant_version"] for s in old["sources"]}
+    for source in new["sources"]:
+        key = source["source_event_id"]
+        if grants.get(key) != source["grant_version"]:
+            expected.add(("grant", digest(key), digest("grant")))
+    observed = set()
+    for key, through in new["query_generations"].items():
+        start = old["query_generations"][key]
+        if start != through:
+            for item in snapshot["change_logs"][key]["entries"]:
+                if start < item["sequence"] <= through:
+                    observed.add((item["reason"], item["before"], item["after"]))
+    return expected == observed
 
 
 def materialize(contract, snapshot):
@@ -138,6 +187,7 @@ def materialize(contract, snapshot):
             old.instance == content.instance
             and old.value_digest == content.value_digest
             and old.structure_digest == content.structure_digest
+            and _proof_only(snapshot, delta_state, content)
         ):
             content, reused = old, True
             generation_proof = deepcopy(snapshot["expected_head"]["generation_proof"])
