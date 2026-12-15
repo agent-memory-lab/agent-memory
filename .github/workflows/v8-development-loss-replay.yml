@@ -65,6 +65,34 @@ jobs:
           path: ${{ runner.temp }}/v8/control-drift.json
           if-no-files-found: ignore
           retention-days: 7
+      - name: Freeze explicit historical routing diagnostic on the known rejected v2 control
+        id: packing
+        if: failure() && steps.freeze.outcome == 'failure'
+        run: |
+          set -eu
+          umask 077
+          test -f "$RUNNER_TEMP/v8/control-drift.json"
+          python -m experiments.public_longmemeval.v8_packing_diagnostic freeze "$RUNNER_TEMP/v8"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/v8/packing-diagnostic.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Score only the independently frozen diagnostic, not the rejected historical selection
+        if: failure() && steps.packing.outcome == 'success'
+        env:
+          FROZEN_PACKING: ${{ steps.packing.outputs.digest }}
+        run: |
+          set -eu
+          umask 077
+          python -m experiments.public_longmemeval.download_full
+          mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8/source.tmp"
+          python -m experiments.public_longmemeval.v8_packing_diagnostic score "$RUNNER_TEMP/v8" --frozen-sha256 "$FROZEN_PACKING"
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.freeze.outcome == 'failure'
+        with:
+          name: v8-packing-diagnostic-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/v8/packing-report.json
+            ${{ runner.temp }}/v8/packing-upstream-drift.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Discard temporary inputs
         if: always()
         run: |

@@ -151,7 +151,7 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    ".github/workflows/v8-development-loss-replay.yml": "6f4e5597f9e4a727deaf767c976c69954b068d25",
+    ".github/workflows/v8-development-loss-replay.yml": "5b19cdab8f0d3ef050ed6bb46525798cc478eff8",
     ".github/workflows/v8-e5-development.yml": "72f23888982a2c8e60d303fc312c4ae16cce9c2c",
     "experiments/public_longmemeval/public_retrieval.py": "1111fcb19caa61ba0df50a2097540b600c191015",
     "experiments/public_longmemeval/tests/test_v8_blind_projection.py": "77dde1f2788525710304682cd259c29f986077be",
@@ -179,7 +179,11 @@
     "experiments/public_longmemeval/v8_projected_oracle.py": "9fef6af8f71f3b855342a1abb7d765b6bd2b1ebd",
     "experiments/public_longmemeval/v8_projected_selection.py": "11c28cbf88b441c5a4e5bd2ab52da0a5b0093f95",
     "experiments/public_longmemeval/v8_turn_groups.py": "826bfc6eac04f18ec4732e6b9d97c5d905e35fd1",
-    "experiments/public_longmemeval/v8_turn_order.py": "2b91cbaf1d0cffdd8a4121d4f614aa6878624065"
+    "experiments/public_longmemeval/v8_turn_order.py": "2b91cbaf1d0cffdd8a4121d4f614aa6878624065",
+    "experiments/public_longmemeval/candidate_attribution.py": "d37d1d3ee207371e972c1f023f364ddb08cbd6ca",
+    "experiments/public_longmemeval/development_retrieval.py": "a37403ba0e758f33fa120ed25bd2ab1e5c5357b1",
+    "experiments/public_longmemeval/v8_packing_diagnostic.py": "1ecdc6d37fe37e2c9fe4eaa064b6089b377c95f1",
+    "experiments/public_longmemeval/tests/test_v8_packing_diagnostic.py": "588f8e5d0405b6c4d8b1e3c79a9b2765c29d098e"
   },
   "sha256": "759dd00eeac8a00cd73ae6f40637758bc63c794c85f7c83b705268dc6fd83a01",
   "document_hashes": {
@@ -258,5 +262,11 @@
     "base": "b2bf1f64c55cccde8f6425f41c9e7933ba3cc1c6",
     "validation": "sqlite-semantic-n03.md",
     "opt_in": true
+  },
+  "packing_drift_diagnostic": {
+    "base": "ab4884bcdbd72e413a1bfde4ea80bb9fdd6c071a",
+    "current_rejected_control": "a5f587fbfecfc2313e3d1cdc91782e5ff4dd75856a8304c3ce00b64a63f58e80",
+    "scope": "development only; explicit query-derived historical route; no default change",
+    "validation": "pending"
   }
 }

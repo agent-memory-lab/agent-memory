@@ -132,7 +132,7 @@ def classify(c, u, d, size):
     return "available_window_bound_not_exact_candidate_full"
 
 
-async def retrieve_case(question, windows, db):
+async def retrieve_case(question, windows, db, *, packing_version="v2"):
     from agent_memory.composition import build_local_kernel
     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
     from agent_memory.retrieval.packing import token_estimate
@@ -140,7 +140,8 @@ async def retrieve_case(question, windows, db):
 
     scope = MemoryScope("public-development-retrieval", session_id="one-case")
     recorder = RecordingReranker(windows)
-    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True)
+    kernel = build_local_kernel(db, reranker=recorder, require_delivery_guard=True,
+                                packing_version=packing_version)
     started = perf_counter()
     try:
         await kernel.initialize()
