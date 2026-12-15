@@ -1,6 +1,26 @@
-# V8.0.0 实施计划 · 修订 9
+# V8.0.0 实施计划 · 修订 10
 
-2026-12-14　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
+2026-12-15　|　[需求与设计](requirements.md) · [架构正文](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PDF](Agent-Memory-Architecture-20261213.pdf) · [任务与验收](task.md) · [初版计划](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/plan.md)
+
+## 本轮执行顺序
+
+[修订 10](architecture-r10.md) · [代码决策编号](code-actions-r10.md) · [测试与实验](runtime-r10-validation.md)
+
+A 至 G 是开发工作包，沿用原有 01 至 04 验收阶段。01 未退出时允许离线研究与显式试用。默认策略变更须单列行为差异。首次接入以 d07fa8e0 为基线。
+
+| 工作包 | 先后关系与交付物 | 进入下一步的条件 |
+| --- | --- | --- |
+| A　基线 | 冻结接口、原文、双时态、交付与恢复。移除 D01、D02 两个包装 | 相同测试 ID 对照，差异有解释，未出现额外公开导入变化 |
+| B　统一入口 | A 后复用原生写入、事务、读取与遗忘，修正隐式版本覆盖 | 跨入口重试只写一次。跨域、缺来源不提交。恢复期间不发旧值 |
+| C　模型 | 依托现有端口登记任务与能力，衔接兼容传输及整包预算 | 成绩隔离、推理预留、未知费用与未授权路由测试通过，再接真实服务 |
+| D　召回与选证 | 取得 B 的共同范围后，与 C 并行。先对照 BM25 与融合候选、原选择与按轮次选择。再查 15 个可行但未交付轮次 | 先用冻结输入解释增退，再以独立任务、相同预算和相同 Reader 验证。未达标保持显式启用 |
+| E　抽取与实体 | 使用 B 的准入与 C 的接口。三种模式、领域插件、别名消歧分批 | 双库、开放词表、主体与时态核验通过，再迁移硬编码示例 |
+| F　存储 | 与 D、E 并行压测。依赖反向边、新旧索引、线程与锁分别评估 | 比较 1 千、1 万、10 万条及并发 1、8、32 的 SQL 数、忙错误、吞吐、峰值内存与 P95。删除闭包差集为空，回滚演练通过 |
+| G　长期维护 | D 验收后按缺口补查，验证长期问题增量刷新、仅更新证明，最后评估学习 | 同预算比较固定多轮、全量重算与旧策略。旧来源或撤权结果零复用，学习策略可撤回 |
+
+**并行改动协调**　与 [55](https://github.com/agent-memory-lab/agent-memory/pull/55) 对齐历史连接。对 [56](https://github.com/agent-memory-lab/agent-memory/pull/56)、[57](https://github.com/agent-memory-lab/agent-memory/pull/57)、[58](https://github.com/agent-memory-lab/agent-memory/pull/58) 和 [63](https://github.com/agent-memory-lab/agent-memory/pull/63) 比较实验输入和选择器差异，避免重复合入。与 [59](https://github.com/agent-memory-lab/agent-memory/pull/59) 统一计量和适配器，与 [61](https://github.com/agent-memory-lab/agent-memory/pull/61)、[62](https://github.com/agent-memory-lab/agent-memory/pull/62) 复核删除目标与回执。这些独立工作不计入本批实现。
+
+以下保留原四阶段计划，各阶段的可信门槛继续有效。
 
 集成分支为 [dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8)。[PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) 已合入该分支，基线为 [33a1add5](https://github.com/agent-memory-lab/agent-memory/commit/33a1add54526388cc0790a3926ddce840e12fc2a)。阶段 01 继续核对写入、历史查询、授权、恢复及遗忘。每次从已验证的开发分支提交出发，独立核对变更与测试。发布和主分支合并另行验收。
 

@@ -19,6 +19,7 @@ from .domain import (
     AtomExtractionReceipt,
     Claim,
     DecisionRecord,
+    Episode,
     EvaluationRecord,
     FeedbackPage,
     FeedbackReceipt,
@@ -30,16 +31,19 @@ from .domain import (
     MemoryBundle,
     MemoryChannel,
     MemoryEvent,
+    MemoryProposal,
     MemoryQuery,
     MemoryScope,
     MemoryUsage,
     OutcomeEvent,
     OutcomeStatus,
+    Procedure,
+    ProposalResult,
     RewardSignal,
     SourceAuthority,
 )
 from .extensions.loader import LoadedPlugin
-from .extensions.protocol import RetrievalCandidate
+from .extensions.protocol import ConsolidationResult, RetrievalCandidate
 from .extensions.registry import PluginKind, PluginRegistry
 from .operations.restore_readiness import RestoreReadiness
 from .ports import (
@@ -99,6 +103,8 @@ class AgentMemory:
     ) -> None:
         if type(require_delivery_guard) is not bool:
             raise ValueError("require_delivery_guard must be a bool")
+        if getattr(recall_pipeline, "requires_delivery_guard", False) is True:
+            require_delivery_guard = True
         if require_delivery_guard:
             from .extensions.provider_contract import validate_provider
             validate_provider(provider, require_delivery_guard=True)
@@ -200,6 +206,61 @@ class AgentMemory:
             result = close()
             if isawaitable(result):
                 await result
+
+    async def observe(
+        self, content: str, *, idempotency_key: str | None = None,
+        source_uri: str | None = None, actor: str | None = None,
+        pipeline: AtomExtractionPipeline | None = None,
+        authority: SourceAuthority | None = None, policy: AdmissionPolicy | None = None,
+    ) -> IngestResult | AtomExtractionReceipt:
+        """Choose one write path. Typed observation requires a complete trusted binding.
+
+        Ordinary observation has the same defaults and retry identity as remember.
+        A typed observation is one atomic extraction, never a second generic write.
+        """
+        self._require_initialized()
+        if pipeline is None and authority is None and policy is None:
+            return await self.remember(
+                content, idempotency_key=idempotency_key, source_uri=source_uri,
+                actor="agent" if actor is None else actor,
+            )
+        if not (isinstance(pipeline, AtomExtractionPipeline)
+                and isinstance(authority, SourceAuthority) and isinstance(policy, AdmissionPolicy)):
+            raise ValueError("typed observation requires pipeline, authority and policy")
+        return await self.extract_atoms(
+            content, pipeline=pipeline, authority=authority, policy=policy,
+            idempotency_key=idempotency_key, source_uri=source_uri,
+            actor="user" if actor is None else actor,
+        )
+
+    async def consolidate(self, result: ConsolidationResult) -> tuple[ProposalResult, ...]:
+        """Commit a trusted host's bounded, same-scope batch, not raw model output.
+
+        Native commit rechecks live sources in the transaction. The return value
+        contains claim decisions only. Episodes and procedures have no claim IDs.
+        """
+        self._require_initialized()
+        if type(result) is not ConsolidationResult:
+            raise TypeError("a host ConsolidationResult is required")
+        if result.claim_evidence_updates or result.procedure_rejections:
+            raise ValueError("non-publishable consolidation records must be handled by the host")
+        batches = ((result.claims, MemoryProposal), (result.episodes, Episode),
+                   (result.procedures, Procedure))
+        if any(type(items) is not tuple for items, _ in batches):
+            raise TypeError("consolidation batches must be immutable tuples")
+        if not 1 <= sum(len(items) for items, _ in batches) <= self.limits.max_claims_per_event:
+            raise ValueError("empty or oversized consolidation batch")
+        for items, kind in batches:
+            for item in items:
+                if type(item) is not kind or item.scope != self.scope:
+                    raise ValueError("invalid consolidation item or scope")
+                if kind is MemoryProposal and item.scope.project(item.scope_level) != self.scope:
+                    raise ValueError("consolidation cannot widen the active scope")
+        commit = getattr(self._provider, "commit_consolidation", None)
+        if not callable(commit):
+            raise NotImplementedError("provider does not support transactional consolidation")
+        async with self._serving_access():
+            return await commit(result)
 
     async def remember(
         self,

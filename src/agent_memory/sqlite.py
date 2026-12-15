@@ -2812,11 +2812,6 @@ class SQLiteMemoryRepository:
         sqlite_index.invalidate_records(connection, invalidated)
         return claim_ids
 
-    def _forget_sync(self, request: ForgetRequest) -> ForgetResult:
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            return self._forget_on_connection(connection, request)
-
     def _artifact_dependency_rows(
         self, connection, scope, identities=None, *, tombstones=False, lock=False, metadata_only=False
     ):
