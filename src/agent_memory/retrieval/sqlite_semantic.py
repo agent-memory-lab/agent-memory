@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from ..domain import MemoryChannel, MemoryItem, MemoryKind, MemoryScope, canonical_json
 from ..operations.sqlite_restore_state import require_generation
+from . import semantic_scan
 from . import sqlite_lexical_index as spans
 from .semantic import (
     ScopedSemanticMatch, SemanticIndexDescriptor, SemanticIndexState, SemanticVectorSpec,
@@ -66,12 +67,20 @@ class SQLiteSemanticIndex:
     spec: SemanticVectorSpec
     index_version: str
     restore_generation: str | None = None
+    vector_batch_size: int | None = None
+    _queue: semantic_scan.ScanQueue = field(
+        default_factory=semantic_scan.ScanQueue, init=False, repr=False, compare=False
+    )
     _scan: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.scope, MemoryScope):
             raise TypeError("a fixed memory scope is required")
         SemanticIndexDescriptor(self.spec, self.index_version, SemanticIndexState.READY)
+        if self.vector_batch_size is not None:
+            if type(self.vector_batch_size) is not int or not 1 <= self.vector_batch_size <= 32:
+                raise ValueError("expected vector_batch_size in 1..32")
+            semantic_scan.numpy_backend()
 
     @property
     def _key(self):
@@ -220,6 +229,8 @@ class SQLiteSemanticIndex:
         if type(limit) is not int or not 1 <= limit <= 256:
             raise ValueError("expected limit in 1..256")
         query = self._unit(vector)
+        if self.vector_batch_size is not None:
+            return await self._queue.submit(self._search_batch, self.vector_batch_size, query, limit)
         # Concurrent Python row scans compete for the GIL on every SQLite step.
         # Queue before allocating workers. Each caller still gets its own snapshot.
         async with self._scan:
@@ -231,6 +242,9 @@ class SQLiteSemanticIndex:
                 stop.set()
 
     def _search(self, query, limit, stop):
+        return self._search_batch(((query, limit),), stop)[0]
+
+    def _search_batch(self, requests, stop):
         with self._transaction() as db:
             db.set_progress_handler(stop.is_set, 1000)
             protected = set(self.repository._admission_protected_sources(db, self.scope))
@@ -240,6 +254,13 @@ class SQLiteSemanticIndex:
                    WHERE v.partition_key=? AND v.generation=? AND v.embedding IS NOT NULL
                      AND e.archived_at IS NULL""", self._key,
             )
+
+            if self.vector_batch_size is not None:
+                visible = (row for row in rows if row[0] not in protected)
+                ranked = semantic_scan.top_k(visible, requests, self.spec.dimension, stop)
+                return tuple(self._hydrate(db, top, protected) for top in ranked)
+
+            (query, limit), = requests
 
             def scores():
                 for identity, revision, blob in rows:
@@ -252,20 +273,23 @@ class SQLiteSemanticIndex:
                         raise ValueError("invalid stored unit vector")
                     yield -math.sumprod(query, values), identity, revision
 
-            matches = []
-            for negative, identity, revision in heapq.nsmallest(limit, scores()):
-                row = self._source(db, identity, protected)
-                if (row is None or row["source_revision"] != revision
-                        or sha256(row["content"].encode()).hexdigest() != revision):
-                    continue
-                score = min(1.0, max(-1.0, -negative))
-                item = MemoryItem(
-                    identity, MemoryKind.EVENT, row["content"], score,
-                    datetime.fromisoformat(row["occurred_at"]),
-                    {"event_type": row["event_type"], "source_event_ids": (identity,),
-                     **spans.lineage(row)},
-                )
-                matches.append(ScopedSemanticMatch(
-                    self.scope, item, MemoryChannel.EPISODIC, (identity,), score, self.index_version,
-                ))
-            return tuple(matches)
+            return (self._hydrate(db, heapq.nsmallest(limit, scores()), protected),)
+
+    def _hydrate(self, db, ranked, protected):
+        matches = []
+        for negative, identity, revision in ranked:
+            row = self._source(db, identity, protected)
+            if (row is None or row["source_revision"] != revision
+                    or sha256(row["content"].encode()).hexdigest() != revision):
+                continue
+            score = min(1.0, max(-1.0, -negative))
+            item = MemoryItem(
+                identity, MemoryKind.EVENT, row["content"], score,
+                datetime.fromisoformat(row["occurred_at"]),
+                {"event_type": row["event_type"], "source_event_ids": (identity,),
+                 **spans.lineage(row)},
+            )
+            matches.append(ScopedSemanticMatch(
+                self.scope, item, MemoryChannel.EPISODIC, (identity,), score, self.index_version,
+            ))
+        return tuple(matches)
