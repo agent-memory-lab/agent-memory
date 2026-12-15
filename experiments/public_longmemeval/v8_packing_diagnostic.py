@@ -35,13 +35,20 @@ def route(question):
     return "v5" if QueryContract.independent_requirements(query) else "v2"
 
 
-def verify_current(root, digest, cohort):
+def verify_current(root, prepared_sha256, cohort):
+    # controls() binds the prepared protocol, not the blind projection digest.
+    if (prepared_sha256 != runner.MANIFEST_SHA256
+            or runner.public.sha(runner.PROTOCOL_DIR / "manifest.json") != prepared_sha256):
+        raise ValueError("prepared protocol digest mismatch")
     trace = json.loads((root / "candidates.json").read_bytes())
     matched = json.loads((root / "matched.json").read_bytes())
     if trace["core_identity"] != core_identity():
         raise ValueError("retrieval source changed")
+    if (trace["runner_sha256"] != runner.public.sha(ca.__file__)
+            or matched["runner_sha256"] != runner.public.sha(dev.__file__)):
+        raise ValueError("retrieval runner changed")
     try:
-        selection.controls(trace, matched, cohort, digest)
+        selection.controls(trace, matched, cohort, prepared_sha256)
     except selection.ControlDrift as error:
         if error.report["actual"] != REJECTED_V2:
             raise ValueError("unknown current control; diagnostic not authorized") from error
@@ -61,8 +68,9 @@ def load_blind(root):
 async def freeze(root):
     if (root / runner.SOURCE).exists() or (root / "scoring.json").exists():
         raise ValueError("non-blind inputs")
-    digest, _, queries, corpus = load_blind(root)
-    trace, matched = verify_current(root, digest, set(queries))
+    digest, manifest, queries, corpus = load_blind(root)
+    prepared = manifest["prepared_manifest_sha256"]
+    trace, matched = verify_current(root, prepared, set(queries))
     alternate, arms = deepcopy(trace), deepcopy(matched)
     rows = {r["case_id"]: r for r in alternate["rows"]}
     native = {r["case_id"]: r for r in arms["rows"] if r["arm"] == dev.ARMS[1]}
@@ -93,7 +101,7 @@ async def freeze(root):
                            rows=drift, quality_acceptance=False))
         raise ValueError("candidate stages differ; no fixed-pool scoring")
     try:
-        selection.controls(alternate, arms, set(queries), digest)
+        selection.controls(alternate, arms, set(queries), prepared)
         historical_match = True
         historical_actual = selection.CONTROL_SHA256
     except selection.ControlDrift as error:
@@ -117,7 +125,8 @@ def score(root, frozen_sha256):
     raw = runner.blind._read(root / PACKET, frozen_sha256)
     frozen = runner.blind._json(raw)
     digest, manifest, queries, corpus = load_blind(root)
-    trace, matched = verify_current(root, digest, set(queries))
+    prepared = manifest["prepared_manifest_sha256"]
+    trace, matched = verify_current(root, prepared, set(queries))
     if (frozen["schema"] != "v8-packing-diagnostic/1" or frozen["split"] != "development"
             or frozen["retrieval_sha"] != trace["core_identity"]["git_revision"]
             or frozen["blind_sha256"] != digest
@@ -133,7 +142,7 @@ def score(root, frozen_sha256):
     if traced.keys() != alt.keys() or any(changed_stages(traced[c], alt[c]) for c in traced):
         raise ValueError("candidate pool changed after freeze")
     try:
-        selection.controls(frozen["alternate"], frozen["arms"], set(queries), digest)
+        selection.controls(frozen["alternate"], frozen["arms"], set(queries), prepared)
         actual = selection.CONTROL_SHA256
     except selection.ControlDrift as error:
         actual = error.report["actual"]

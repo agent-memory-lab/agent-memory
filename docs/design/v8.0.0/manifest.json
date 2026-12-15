@@ -182,8 +182,8 @@
     "experiments/public_longmemeval/v8_turn_order.py": "2b91cbaf1d0cffdd8a4121d4f614aa6878624065",
     "experiments/public_longmemeval/candidate_attribution.py": "d37d1d3ee207371e972c1f023f364ddb08cbd6ca",
     "experiments/public_longmemeval/development_retrieval.py": "a37403ba0e758f33fa120ed25bd2ab1e5c5357b1",
-    "experiments/public_longmemeval/v8_packing_diagnostic.py": "1ecdc6d37fe37e2c9fe4eaa064b6089b377c95f1",
-    "experiments/public_longmemeval/tests/test_v8_packing_diagnostic.py": "588f8e5d0405b6c4d8b1e3c79a9b2765c29d098e"
+    "experiments/public_longmemeval/v8_packing_diagnostic.py": "4ba3c16938ce2d512e439030db7d131d18f5b8cd",
+    "experiments/public_longmemeval/tests/test_v8_packing_diagnostic.py": "781c36a5fbddc4ebbaec000b077a2bcf528a7d4f"
   },
   "sha256": "759dd00eeac8a00cd73ae6f40637758bc63c794c85f7c83b705268dc6fd83a01",
   "document_hashes": {
@@ -267,6 +267,6 @@
     "base": "ab4884bcdbd72e413a1bfde4ea80bb9fdd6c071a",
     "current_rejected_control": "a5f587fbfecfc2313e3d1cdc91782e5ff4dd75856a8304c3ce00b64a63f58e80",
     "scope": "development only; explicit query-derived historical route; no default change",
-    "validation": "pending"
+    "validation": "Previous run 49658110667 rejected historical control as expected, then diagnostic failed due to prepared/projection digest mix-up; CI 49658126671 failed on implicit test encoding. Fix submitted; new cloud replay and CI pending."
   }
 }
