@@ -74,3 +74,13 @@ python -X warn_default_encoding -W error::EncodingWarning -W error::ResourceWarn
 ```bash
 python -m pytest -q tests/test_v8_claim_source_value.py tests/test_v8_chat_claims.py experiments/public_longmemeval/tests/test_runner.py -k "numeric_source or json_numeric or round_confidence or confidence_rounded"
 ```
+
+## 12 月 15 日追加复核 · 直接历史查询
+
+在提交 `71ef5f8b` 上，查询 `ねこ` 时，内核和 SQLite 仓储均返回空候选，但直接调用 PostgreSQL 仓储的 `search` 查询历史快照会返回无关的 Alice，得分 0.325。历史查询漏用了内核已有的无词项过滤。补上过滤后，显式空白浏览和查询 Alice 仍能返回 Alice。PostgreSQL 当前快照继续使用原生全文检索，注册事实读取、显式状态和交付复核的身份校验保持不变。
+
+在 SQLite 和隔离 PostgreSQL 上，扩展直接读取断言后的 5 项用例从 4 过、1 失败恢复为全部通过。加上 PostgreSQL 原生词法检索的 6 项检查，以下命令共通过 11 项。
+
+```bash
+python -m pytest -q tests/test_v8_empty_lexical_query.py packages/postgres/tests/test_native_lexical_analyzer.py
+```

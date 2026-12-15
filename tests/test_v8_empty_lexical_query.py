@@ -58,6 +58,10 @@ def test_unparsed_query_keeps_requested_state_and_registered_facts_separate(stor
             query = MemoryQuery(
                 scope, "ねこ", include_current_state=False, valid_at=cutoff, known_at=cutoff,
             )
+            for text in ("Alice", "   "):
+                matches = await engine.repository.search(replace(query, text=text), 5)
+                assert any(item.text == "Alice" for item in matches)
+            assert not await engine.repository.search(query, 5)
             result = await kernel.retrieve(query)
             assert not result.citations and not result.relevant_memories
             assert result.retrieval_metadata["candidate_count"] == 0
