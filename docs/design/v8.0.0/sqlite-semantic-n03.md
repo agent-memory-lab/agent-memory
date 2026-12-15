@@ -54,7 +54,7 @@ finally:
 
 ## 机械验证
 
-[实现提交 c6027942](https://github.com/agent-memory-lab/agent-memory/commit/c60279426a982cbbc992a4fcecd14463af4d0d7c)。Python 3.13、SQLite 与隔离 PostgreSQL 16.2 执行以下相关回归，667 项通过，0 失败、0 跳过，耗时 72.46 秒。SQLite 索引专项 11 项包含在内。PostgreSQL 仅用于确认相关既有契约未退化。
+[实现提交 a543d100](https://github.com/agent-memory-lab/agent-memory/commit/a543d100a47d5cead545516788a68141cdc8beda)。Python 3.13、SQLite 与隔离 PostgreSQL 16.2 执行以下相关回归，668 项通过，0 失败、0 跳过，耗时 73.01 秒。SQLite 索引专项 12 项包含在内。PostgreSQL 仅用于确认相关既有契约未退化。
 
 ```bash
 python3.13 -m pytest -o addopts='' -q tests/test_v8_sqlite_semantic.py tests/test_v8_hybrid_routing.py tests/test_v8_model_*.py tests/test_v8_joint*.py tests/test_adaptive_retrieval.py tests/test_governed*.py tests/test_pipeline_delivery_guard.py tests/test_final_delivery_guard.py tests/test_vector_numerical_stability.py tests/test_semantic_reranker.py tests/test_hybrid_candidate*.py tests/test_architecture.py tests/test_sqlite_initialization.py tests/test_restore_readiness.py tests/test_v8_open_vocabulary.py packages/python-sdk/tests --junitxml=n03dual.xml --tb=short -ra
@@ -73,4 +73,23 @@ python3.13 -m pytest -q tests/test_v8_sqlite_semantic.py
 | 1,000 | 20.92 / 24.01 | 22.30 / 30.70 |
 | 10,000 | 194.65 / 209.95 | 194.03 / 268.87 |
 
-两次运行均通过排序核对。样本量有限，不能把两次差异归因于某项检查。精确扫描成本随向量数量增长。后续以相同候选权限、同一向量空间和预算比较加速索引，测量近似召回损失、并发 8/32、内存与端到端 P95。单元测试的同义改写来自确定性编码器，不能外推真实模型准确率或 SOTA 成绩。
+两次运行均通过排序核对。样本量有限，不能把两次差异归因于某项检查。精确扫描成本随向量数量增长。后续以相同候选权限、同一向量空间和预算比较加速索引，测量近似召回损失、并发下的内存与端到端 P95。单元测试的同义改写来自确定性编码器，不能外推真实模型准确率或 SOTA 成绩。
+
+## 并发复查与适用边界
+
+```bash
+PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py --concurrent
+```
+
+每组热身后执行 64 次相同查询，按并发数成批提交，每批等最慢请求返回后再开始下一批。单个索引实例绑定同一事件循环，不共享查询结果。初测使用独立线程并发扫描，复测在申请线程前排队，进入扫描时再开读快照。计时包含等待。复测的每个结果都比对独立排序，64 次请求全部完成后统计超过 2 秒的数量，未启用插件超时取消。
+
+| 事件数 | 并发 | 并行扫描 P95（毫秒） | 排队扫描 P95（毫秒） | 超过 2 秒的次数，前 → 后 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 26.41 | 27.67 | 0 → 0 |
+| 1,000 | 8 | 915.07 | 178.24 | 0 → 0 |
+| 1,000 | 32 | 3,367.36 | 617.25 | 38 → 0 |
+| 10,000 | 1 | 213.35 | 216.67 | 0 → 0 |
+| 10,000 | 8 | 8,567.74 | 1,628.06 | 64 → 1 |
+| 10,000 | 32 | 32,768.09 | 6,052.98 | 64 → 46 |
+
+排队改善了这组并发负载的尾延迟。1 万条、32 并发仍有 46/64 超过两秒，实际插件可能在召回前超时并进入降级。多进程或多个独立索引实例不共享队列。当前保留显式启用，评测加速后端时须同时报告降级率、召回和最终问答。这里的时间没有覆盖模型调用，不能等同于用户请求延迟。
