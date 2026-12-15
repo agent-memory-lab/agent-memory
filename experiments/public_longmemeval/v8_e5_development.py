@@ -13,7 +13,7 @@ from .v8_blind_projection import _json, _read, load_blind_projection
 from .development_retrieval import write_new
 from .public_retrieval import sha
 
-SCHEMA = "v8-e5-small-v2-full-pool/2"
+SCHEMA = "v8-e5-small-v2-full-pool/3"
 
 
 def specification(manifest):
@@ -46,6 +46,7 @@ def identity(blind_sha):
                 dataset_sha256=prep.public.DATASET_SHA256, revision=core_identity()["git_revision"],
                 module_sha256=sha(__file__), encoder_sha256=sha(e5.__file__),
                 ranker_sha256=sha(dense.__file__), selector_sha256=sha(selection.__file__),
+                group_selector_sha256=sha(selection.v8_turn_groups.__file__), include_groups=True,
                 paid_api_calls=0, model_api_cost_usd=0)
 
 
@@ -69,7 +70,8 @@ async def freeze(root):
         traces[cid] = await compare_case(encoder, record, query)
         seconds.append(perf_counter() - started)
         windows = dense.dev.make_windows(record, window_mode="turn-aligned")
-        selections[cid] = selection.select(record, query, windows, traces[cid]["arms"])
+        selections[cid] = selection.select(record, query, windows, traces[cid]["arms"],
+                                           include_groups=True)
         print(f"Completed {i} blind cases", flush=True)
     if len(traces) != 50 or sum(t["vector_count"] for t in traces.values()) != encoder.stats["inputs"]:
         raise ValueError("wrong cohort or vector count")
@@ -104,7 +106,8 @@ def score(root, expected_sha):
         prepared_manifest_sha256=prep.MANIFEST_SHA256, rows=prep.scoring_rows(prep.records(root))))
     gold, turns, clusters = load_scoring_projection(labels, scoring_sha256=sha(labels),
         blind_sha256=blind_sha, manifest=manifest, records=records)
-    result = score_cases(traces, records, gold, turns, clusters, queries=queries, selections=selections)
+    result = score_cases(traces, records, gold, turns, clusters, queries=queries, selections=selections,
+                         include_groups=True)
     if (result["cases"], result["labelled_turns"], len(traces)) != (44, 79, 50):
         raise ValueError("development denominators changed")
     write_new(root / "report.json", dict(**run, frozen_sha256=expected_sha, result=result))

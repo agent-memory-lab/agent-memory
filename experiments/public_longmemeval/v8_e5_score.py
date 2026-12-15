@@ -90,6 +90,10 @@ def _summarize(cases, groups):
         controls = [] if arm == "bm25" else ["bm25"]
         if arm == "fusion_turn":
             controls.extend(("fusion", "bm25_turn"))
+        if arm.startswith("bm25_complete_turn"):
+            controls.append("bm25_turn")
+        if arm.startswith("fusion_complete_turn"):
+            controls.extend(("fusion", "fusion_turn", arm.replace("fusion_", "bm25_", 1)))
         for reference in controls:
             paired = []
             for case, rate, group in zip(cases, rates, groups, strict=True):
@@ -117,11 +121,13 @@ def _coverage(row, windows, turns, n):
     return dict(candidate_full=available, budget_max=maximum, full=full)
 
 
-def score_cases(traces, records, gold, labels, clusters, *, queries, selections=None):
+def score_cases(traces, records, gold, labels, clusters, *, queries, selections=None, include_groups=False):
     """Inputs are the exact blind projection, frozen traces and validated scoring projection."""
     if not traces or any(m.keys() != traces.keys() for m in (records, gold, labels, clusters, queries)):
         raise ValueError("incomplete scoring cohort")
     cases, groups, excluded, spaces = [], [], Counter(), set()
+    if type(include_groups) is not bool or (include_groups and selections is None):
+        raise ValueError("group arms require frozen selections")
     if selections is not None and selections.keys() != traces.keys():
         raise ValueError("incomplete frozen selection cohort")
     differences = scored_differences = unlimited_turns = unlimited_cases = 0
@@ -131,11 +137,12 @@ def score_cases(traces, records, gold, labels, clusters, *, queries, selections=
         control = _verify(trace, cid, records[cid], queries[cid], windows)
         rows = dict(trace["arms"])
         baseline = rows["bm25"]["window_spans"]
-        changed = control != baseline
+        changed = digest(control) != digest(baseline)
         differences += changed
         if selections is not None:
             extra = selections[cid]
-            verify_frozen(extra, select(records[cid], queries[cid], windows, rows))
+            verify_frozen(extra, select(records[cid], queries[cid], windows, rows,
+                                         include_groups=include_groups))
             rows.update(extra)
         spaces.add((trace["space_id"], trace["dense_weight"]))
         if len(spaces) != 1:

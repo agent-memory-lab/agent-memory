@@ -1,0 +1,122 @@
+# N03 · SQLite 持久化语义召回
+
+[实现](../../../src/agent_memory/retrieval/sqlite_semantic.py) · [测试](../../../tests/test_v8_sqlite_semantic.py) · [规模探针](../../../examples/v8_sqlite_semantic.py)
+
+## 适用范围
+
+本批实现精确余弦对照。普通安装无需新扩展，不下载权重，不改变默认召回策略。仅处理宿主明确授权送入编码器的普通 `agent.memory` 完整事件，使用一个原始区间，当前上限 1,024 字符。过长的原文、受管票据、受保护准入来源以及不匹配的原文均不能写入此索引。未提供自动全库扫描或自动外发。跨窗口原文和专用授权来源另行接入。
+
+语义通道按作用域和向量代际搜索全部已索引事件。它只复用原文区间和修订定位，不查看 BM25 排名或词项命中。向量按事件的情节通道返回，与词法的同一事件合并。索引不是完整性证明。最终交付保留原有解析器、来源核验和权限检查。历史查询沿用双时态路径。
+
+## 接入
+
+以下片段放在宿主的异步函数内。宿主提供初始化后的 SQLite 仓库、作用域、真实模型执行器、已授权的 embedding 请求、部署规格、插件加载器和候选权限解析器。编码器应使用普通文本 embed 接口，避免重复添加前缀。向量模型权重及分词器修订应写入 spec.embedding_version。
+
+```python
+from agent_memory import AgentMemory, PluginKind
+from agent_memory.retrieval.adaptive import AdaptiveRetriever, RetrievalNeeds
+from agent_memory.retrieval.retriever_plugin import register_sqlite_lexical_retriever
+from agent_memory.retrieval.semantic import SemanticRetrieverPlugin
+from agent_memory.retrieval.sqlite_semantic import SQLiteSemanticIndex
+
+encoder = runtime.bind_semantic(
+    request, spec, document_prefix="passage: ", query_prefix="query: ",
+)
+index = SQLiteSemanticIndex(repository, scope, encoder.vector_spec(), "g1")
+await index.initialize()
+register_sqlite_lexical_retriever(loader, repository)
+loader.register(
+    name="semantic-vector", kind=PluginKind.RETRIEVER,
+    factory=lambda: SemanticRetrieverPlugin(encoder, index),
+)
+try:
+    for name in ("scoped-lexical", "semantic-vector"):
+        await loader.load(name, PluginKind.RETRIEVER, context)
+    pipeline = AdaptiveRetriever(loader.loaded, resolver).as_recall_pipeline(
+        needs=RetrievalNeeds(primary="hybrid")
+    )
+    async with AgentMemory.local(path, scope=scope, recall_pipeline=pipeline) as memory:
+        receipt = await memory.observe(text)
+        await index.index_events({receipt.event_id: text}, encoder)
+        result = await memory.recall(query)
+finally:
+    await loader.close()
+```
+
+`path` 与 repository 必须指向同一个库，context.scope 必须等于 scope。已恢复的库须传入外部固定并经验证的 restore_generation。恢复未完成时拒绝读写。模型调用仍须通过部署权限与计量，索引写入不能代替原文处理授权。
+
+## 更新、失效和回滚
+
+- 每批 1 至 128 条，另受部署批量上限约束。先验证原文和登记批次，释放数据库写锁后再编码。发布前重验分区、原文修订和每条登记令牌。一条失效将回滚整批新向量。模型失败不会回滚已提交的观察，宿主可以从授权原文重试。
+- 归档、修改和删除事件时，同库触发器在原事务内清除所有代际的关联向量。撤销单个索引任务可调用 `await index.invalidate([event_id])`。此调用只作用于当前代际，彻底擦除原文仍走 `forget`。取消模型请求和迟到写入分别测试。
+- 部署、模型、维度、归一化、版本、前缀和索引代际共同隔离数据。切换时在另一代重新索引已授权事件，验证后由宿主切换插件。回滚可切回旧代或只用词法。旧代退役时调用 `await index.clear()`。本批不自动双写或切换。
+- 混合检索中语义插件不可用时，既有管线报告 degraded 且保持 partial。不能用检索空结果确认事实不存在。表和触发器可用仅说明可以查询，不能推断回填完成。
+
+## 机械验证
+
+[实现提交 a543d100](https://github.com/agent-memory-lab/agent-memory/commit/a543d100a47d5cead545516788a68141cdc8beda)。Python 3.13、SQLite 与隔离 PostgreSQL 16.2 执行以下相关回归，668 项通过，0 失败、0 跳过，耗时 73.01 秒。SQLite 索引专项 12 项包含在内。PostgreSQL 仅用于确认相关既有契约未退化。
+
+```bash
+python3.13 -m pytest -o addopts='' -q tests/test_v8_sqlite_semantic.py tests/test_v8_hybrid_routing.py tests/test_v8_model_*.py tests/test_v8_joint*.py tests/test_adaptive_retrieval.py tests/test_governed*.py tests/test_pipeline_delivery_guard.py tests/test_final_delivery_guard.py tests/test_vector_numerical_stability.py tests/test_semantic_reranker.py tests/test_hybrid_candidate*.py tests/test_architecture.py tests/test_sqlite_initialization.py tests/test_restore_readiness.py tests/test_v8_open_vocabulary.py packages/python-sdk/tests --junitxml=n03dual.xml --tb=short -ra
+```
+
+
+```bash
+PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py
+python3.13 -m pytest -q tests/test_v8_sqlite_semantic.py
+```
+
+使用临时文件库、单并发、384 维确定性合成向量。重新打开后执行一次预热和 32 次相同查询，返回前 8 项。每次与独立的原始内积穷举排序比较，包含同分时按 ID 排序。计时覆盖索引查询、连接、范围检查与原文读取，不含文档嵌入、查询编码、模型推理或端到端交付。
+
+| 记录数 | 初测 P50 / P95（毫秒） | 增加索引可用性复查后 P50 / P95（毫秒） |
+| ---: | ---: | ---: |
+| 1,000 | 20.92 / 24.01 | 22.30 / 30.70 |
+| 10,000 | 194.65 / 209.95 | 194.03 / 268.87 |
+
+两次运行均通过排序核对。样本量有限，不能把两次差异归因于某项检查。精确扫描成本随向量数量增长。后续以相同候选权限、同一向量空间和预算比较加速索引，测量近似召回损失、并发下的内存与端到端 P95。单元测试的同义改写来自确定性编码器，不能外推真实模型准确率或 SOTA 成绩。
+
+## 旧版标量队列的并发复查
+
+```bash
+PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py --concurrent
+```
+
+每组热身后执行 64 次相同查询，按并发数成批提交，每批等最慢请求返回后再开始下一批。单个索引实例绑定同一事件循环，不共享查询结果。初测使用独立线程并发扫描，复测在申请线程前排队，进入扫描时再开读快照。计时包含等待。复测的每个结果都比对独立排序，64 次请求全部完成后统计超过 2 秒的数量，未启用插件超时取消。
+
+| 事件数 | 并发 | 并行扫描 P95（毫秒） | 排队扫描 P95（毫秒） | 超过 2 秒的次数，前 → 后 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 26.41 | 27.67 | 0 → 0 |
+| 1,000 | 8 | 915.07 | 178.24 | 0 → 0 |
+| 1,000 | 32 | 3,367.36 | 617.25 | 38 → 0 |
+| 10,000 | 1 | 213.35 | 216.67 | 0 → 0 |
+| 10,000 | 8 | 8,567.74 | 1,628.06 | 64 → 1 |
+| 10,000 | 32 | 32,768.09 | 6,052.98 | 64 → 46 |
+
+排队改善了这组并发负载的尾延迟。1 万条、32 并发仍有 46/64 超过两秒，实际插件可能在召回前超时并进入降级。多进程或多个独立索引实例不共享队列。当前保留显式启用，评测加速后端时须同时报告降级率、召回和最终问答。这里的时间没有覆盖模型调用，不能等同于用户请求延迟。
+
+## 可选批量精确扫描 · 2026-12-16
+
+安装 `pip install -e '.[dense]'`，开发依赖也包含 NumPy。按接入示例复用同一个索引实例，构造时开启批量扫描。
+
+```python
+index = SQLiteSemanticIndex(repository, scope, encoder.vector_spec(), "g1", vector_batch_size=32)
+```
+
+上限可取 1 到 32。设回默认值 `None` 即使用标量队列，索引格式相同，无需重建。批次只合并同一实例、同一事件循环中已就绪的请求，不额外等待凑满。读取前冻结批次，后来的请求另取快照。单个请求取消不影响其他请求，整批取消时请求中止扫描。没有跨请求答案缓存。交付仍须复核来源与擦除状态。
+
+[扫描实现](../../../src/agent_memory/retrieval/semantic_scan.py)分块计算双精度点积，对块内前 K 及误差范围内的并列项用标量重新计算，按分数和事件 ID 确定顺序。向量矩阵块目标上限 1 MiB，另需 SQLite 行、分数和各请求的前 K 内存。重复向量可能让整块都进入复算。仍为精确线性扫描。
+
+### 同机对照
+
+运行 `PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py --compare`。Python 3.13、NumPy 2.2.4，384 维等幅随机正负向量，每组 64 个不同查询，预热后先标量后批量。每次前 8 个 ID 的顺序均与独立汉明距离穷举相符。时间为毫秒。
+
+| 事件 | 并发 | 标量 P50 | 批量 P50 | 标量 P95 | 批量 P95 | 超过 2 秒的请求数（标量 → 批量） |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 1 | 15.02 | 7.26 | 16.95 | 9.06 | 0 → 0 |
+| 1,000 | 8 | 72.21 | 11.50 | 123.80 | 15.72 | 0 → 0 |
+| 1,000 | 32 | 249.68 | 26.04 | 468.20 | 30.17 | 0 → 0 |
+| 10,000 | 1 | 136.94 | 44.53 | 158.09 | 50.78 | 0 → 0 |
+| 10,000 | 8 | 649.81 | 70.50 | 1,090.76 | 73.67 | 0 → 0 |
+| 10,000 | 32 | 2,227.64 | 164.30 | 4,158.75 | 168.01 | 36 → 0 |
+
+仅计索引查询。两秒为事后统计阈值，未触发真实插件超时。上一节使用不同负载，不能作本表基线。突发并发有利于合批，分散到达、多实例、真实编码与问答耗时仍需独立测量。此实验不衡量语义召回质量或多模型问答准确率。

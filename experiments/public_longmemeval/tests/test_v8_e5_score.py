@@ -119,3 +119,10 @@ def test_extra_deliveries_frozen_and_rechecked_even_for_excluded_case():
 def test_malformed_label_count_is_bounded_before_joint_enumeration():
     with pytest.raises(ValueError, match="too many development labels"):
         scoring.score_cases(**fixture(targets=tuple(range(6))))
+
+
+def test_equal_legacy_depth_after_json_roundtrip_is_not_difference():
+    report = scoring.score_cases(**fixture())
+    assert report["bm25_unlimited_delivery_differences"] == 0
+    assert report["bm25_unlimited"]["scored_differences"] == 0
+    assert not report["per_case"][0]["bm25_depth_changed"]

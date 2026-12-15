@@ -50,7 +50,12 @@ def controls(trace, matched, selected, manifest):
         reference.append([cid, *[list(stages[s].items()) for s in ca.STAGES[:-1]], *arms])
     digest = sha256(json.dumps(reference, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if digest != CONTROL_SHA256:
-        raise ValueError("historical pool order, spans or controls changed")
+        names = (*ca.STAGES[:-1], *dev.ARMS)
+        parts = {name: sha256(json.dumps([[row[0], row[i]] for row in reference],
+                     sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+                 for i, name in enumerate(names, 1)}
+        raise ValueError("historical pool order, spans or controls changed: "
+                         f"expected={CONTROL_SHA256} actual={digest} components={json.dumps(parts, sort_keys=True)}")
     return traced, paired
 
 

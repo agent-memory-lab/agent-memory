@@ -101,3 +101,21 @@ def test_reject_stale_windows_and_evaluator_metadata_even_outside_pool():
     record["sessions"][-1]["turns"][0]["has_answer"] = True
     with pytest.raises(ValueError, match="blind"):
         selection.select(record, query, windows, arms)
+
+
+def test_complete_turn_arms_keep_pools_frozen_and_restore_split_order():
+    record, query, windows = inputs("绿" * 550 + " car")
+    first, second = windows
+    arms = pools([second], [second, first])
+    old = selection.select(record, query, windows, arms)
+    rows = selection.select(record, query, windows, arms, include_groups=True)
+    assert {name: rows[name] for name in old} == old
+    for mode in ("complete_turn", "complete_turn_first"):
+        assert list(rows["bm25_" + mode]["window_spans"]) == [second]
+        row = rows["fusion_" + mode]
+        assert row["candidate_ids"] == [second, first]
+        assert list(row["window_spans"]) == [first, second]
+        rendered = "".join("- " + windows[k]["text"] + "\n" for k in (first, second))
+        assert row["reader_sha256"] == sha256(rendered.encode()).hexdigest()
+    with pytest.raises(ValueError, match="group ablation"):
+        selection.select(record, query, windows, arms, include_groups=1)
