@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
@@ -19,6 +21,9 @@ from .recovery import RecoveryClientOperations
 
 if TYPE_CHECKING:
     from mcp import Client
+
+    from agent_memory.extensions.protocol import ConsolidationResult
+    from agent_memory.runtime import AgentMemory
 
 
 class MemoryClientError(RuntimeError):
@@ -56,6 +61,11 @@ def _capture_deadline(value: float) -> float:
 
 
 class MemoryClient(Protocol):
+    async def observe(self, content: str, *, idempotency_key: str | None = None,
+                      source_uri: str | None = None) -> dict[str, Any]: ...
+    async def recall(self, text: str, *, limit: int | None = None, token_budget: int | None = None,
+                     valid_at: datetime | None = None,
+                     known_at: datetime | None = None) -> dict[str, Any]: ...
     async def ontology_status(self) -> dict[str, Any]: ...
     async def ontology_search(self, text: str, *, limit: int = 8) -> dict[str, Any]: ...
     async def ontology_assertions(self, ids: list[str]) -> dict[str, Any]: ...
@@ -171,6 +181,30 @@ class _Operations(RecoveryClientOperations):
 
     async def _call(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
+
+    async def observe(
+        self, content: str, *, idempotency_key: str | None = None, source_uri: str | None = None
+    ) -> dict[str, Any]:
+        """Use the ordinary observation identity, including for retries across transports."""
+        return await self.ingest(
+            "agent.memory", content, idempotency_key=idempotency_key, source_uri=source_uri
+        )
+
+    async def recall(
+        self, text: str, *, limit: int | None = None, token_budget: int | None = None,
+        valid_at: datetime | None = None, known_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Carry both time coordinates through the existing retrieval tool."""
+        options = {}
+        if limit is not None:
+            options["limit"] = limit
+        if token_budget is not None:
+            options["token_budget"] = token_budget
+        return await self.retrieve(
+            text, **options,
+            valid_at=valid_at.isoformat() if valid_at is not None else None,
+            known_at=known_at.isoformat() if known_at is not None else None,
+        )
 
     async def ingest(
         self,
@@ -475,7 +509,7 @@ class _Operations(RecoveryClientOperations):
 
 
 class EmbeddedMemoryClient(_Operations):
-    """Run the exact MCP contract in-process without a protocol hop."""
+    """Run MCP in-process, optionally binding a trusted host's V8 runtime."""
 
     def __init__(
         self,
@@ -500,6 +534,7 @@ class EmbeddedMemoryClient(_Operations):
         ):
             raise ValueError("recovery requires its own provider and capture gate")
         self._durable_capture = durable_capture
+        self._runtime: AgentMemory | None = None
         self._recovery_tools = recovery_tools
         self._provider = provider
         self._tools = MCPMemoryTools(
@@ -510,14 +545,152 @@ class EmbeddedMemoryClient(_Operations):
         self._capture_sink = capture_sink
         self._capture_timeout_seconds = _capture_deadline(capture_timeout_seconds)
 
+    @classmethod
+    def from_runtime(
+        cls, runtime: AgentMemory, context: MCPRequestContext, *,
+        deletion_auditor: DeletionAuditService | None = None,
+    ) -> Self:
+        """Bind native V8 calls explicitly. The host retains lifecycle ownership."""
+        if runtime.scope != context.scope:
+            raise ValueError("runtime and request scopes must match")
+        client = cls(runtime.provider, context, deletion_auditor=deletion_auditor)
+        client._runtime = runtime
+        return client
+
+    def _bound_runtime(self) -> AgentMemory:
+        runtime = self._runtime
+        if runtime is None:
+            raise MemoryClientError("trusted runtime required", code="consolidation_disabled")
+        if runtime.provider is not self._provider or runtime.scope != self._context.scope:
+            raise MemoryClientError("runtime binding changed", code="runtime_mismatch")
+        return runtime
+
+    @contextmanager
+    def _native_call(self) -> Iterator[AgentMemory]:
+        """Keep stable SDK errors even when the host uses a custom recall pipeline."""
+        from agent_memory.event_identity import EventIdempotencyConflict
+        from agent_memory.extensions.registry import PluginError
+        from agent_memory.retrieval.temporal_history import TemporalHistoryUnavailable
+
+        try:
+            yield self._bound_runtime()
+            self._bound_runtime()  # Reject scope drift during a suspended operation.
+        except MemoryClientError:
+            raise
+        except EventIdempotencyConflict:
+            raise MemoryClientError(
+                "event idempotency conflict", code="idempotency_conflict", field="idempotency_key"
+            ) from None
+        except PluginError as error:
+            raise MemoryClientError(
+                "memory plugin operation failed", code=error.code.value, field=error.field
+            ) from None
+        except RetentionError as error:
+            raise MemoryClientError(error.code, code=error.code) from None
+        except TemporalHistoryUnavailable:
+            raise MemoryClientError(
+                "temporal history unavailable", code="temporal_history_unavailable"
+            ) from None
+        except NotImplementedError:
+            raise MemoryClientError(
+                "runtime capability unavailable", code="unsupported_capability"
+            ) from None
+        except (TypeError, ValueError):
+            raise MemoryClientError("invalid runtime request", code="invalid_request") from None
+        except Exception:
+            raise MemoryClientError("memory runtime operation failed", code="runtime_error") from None
+
+    async def observe(
+        self, content: str, *, idempotency_key: str | None = None, source_uri: str | None = None
+    ) -> dict[str, Any]:
+        if self._runtime is None:
+            return await super().observe(
+                content, idempotency_key=idempotency_key, source_uri=source_uri
+            )
+        with self._native_call() as runtime:
+            result = await runtime.observe(
+                content, actor=self._context.actor, idempotency_key=idempotency_key,
+                source_uri=source_uri,
+            )
+        return to_jsonable(result)
+
+    async def consolidate(self, result: ConsolidationResult) -> list[dict[str, Any]]:
+        """Publish an in-process host batch atomically, never as individual MCP proposals."""
+        from agent_memory.domain import MemoryProposal
+        from agent_memory.extensions.protocol import ConsolidationResult
+
+        with self._native_call() as runtime:
+            if type(result) is ConsolidationResult and type(result.claims) is tuple and any(
+                type(item) is MemoryProposal and item.actor != self._context.actor
+                for item in result.claims
+            ):
+                raise MemoryClientError("proposal actor mismatch", code="invalid_request")
+            return to_jsonable(await runtime.consolidate(result))
+
+    async def recall(
+        self, text: str, *, limit: int | None = None, token_budget: int | None = None,
+        valid_at: datetime | None = None, known_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        if self._runtime is None:
+            return await super().recall(
+                text, limit=limit, token_budget=token_budget, valid_at=valid_at, known_at=known_at
+            )
+        for field, value, minimum in (("limit", limit, 1), ("token_budget", token_budget, 64)):
+            if value is not None and (type(value) is not int or value < minimum):
+                raise MemoryClientError("invalid recall budget", code="invalid_request", field=field)
+        with self._native_call() as runtime:
+            return to_jsonable(await runtime.recall(
+                text, limit=limit, token_budget=token_budget, valid_at=valid_at, known_at=known_at
+            ))
+
     async def initialize(self) -> None:
         if self._recovery_tools is not None:
             await self._recovery_tools.memory.initialize()
+        elif self._runtime is not None:
+            with self._native_call() as runtime:
+                await runtime.initialize()
         else:
             await self._provider.initialize()
 
+    async def _runtime_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Legacy names must not bypass host limits or choose an unguarded reader."""
+        if name == "memory_retrieve":
+            if "channels" in arguments:
+                raise MemoryClientError(
+                    "runtime recall cannot restrict channels",
+                    code="unsupported_capability", field="channels",
+                )
+            return await self.recall(
+                self._tools._string(arguments, "text"),
+                limit=arguments["limit"], token_budget=arguments["token_budget"],
+                valid_at=self._tools._query_time(arguments, "valid_at"),
+                known_at=self._tools._query_time(arguments, "known_at"),
+            )
+        if name == "memory_get_state":
+            with self._native_call() as runtime:
+                return {"current_state": to_jsonable(await runtime.state())}
+        if name != "memory_ingest":
+            raise MemoryClientError("unsupported runtime tool", code="unsupported_capability")
+        metadata = arguments["metadata"]
+        claims = metadata.get("claims", ())
+        if not isinstance(claims, (list, tuple)):
+            raise MemoryClientError("claims must be an array", code="invalid_request", field="claims")
+        content = self._tools._string(arguments, "content")
+        event_type = self._tools._string(arguments, "event_type")
+        key = self._tools._optional_string(arguments, "idempotency_key")
+        uri = self._tools._optional_string(arguments, "source_uri")
+        with self._native_call() as runtime:
+            return to_jsonable(await runtime.remember(
+                content, event_type=event_type, metadata=metadata, claims=claims,
+                actor=self._context.actor, idempotency_key=key, source_uri=uri,
+            ))
+
     async def _call(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         try:
+            if self._runtime is not None:
+                self._bound_runtime()
+                if name in {"memory_ingest", "memory_retrieve", "memory_get_state"}:
+                    return await self._runtime_tool(name, arguments)
             if self._recovery_tools is None and name not in {"memory_durable", "memory_recovery"}:
                 return await self._tools.call_tool(name, arguments, self._context)
             async with self._tools.serving_access(self._context):

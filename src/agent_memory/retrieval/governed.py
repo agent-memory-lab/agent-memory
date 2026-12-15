@@ -17,6 +17,7 @@ from .guard import (
     GovernedCandidate,
     guard_candidates,
 )
+from .joint_packing import JointFocus
 from .pair_reranker import CompactPairReranker, PairRerankTrace
 from .parallel import (
     ParallelRetrieverOrchestrator,
@@ -67,6 +68,7 @@ class GovernedRecallPipeline:
         capabilities: MemoryCapabilities | None = None,
         policy_version: str = "governed-recall-v1",
         pair_reranker: CompactPairReranker | None = None,
+        joint_focus: JointFocus | None = None,
     ) -> None:
         if not isinstance(plugins, Sequence) or isinstance(plugins, (str, bytes)) or not plugins:
             raise ValueError("plugins must contain at least one loaded retriever")
@@ -83,6 +85,7 @@ class GovernedRecallPipeline:
         if pair_reranker is not None and type(pair_reranker) is not CompactPairReranker:
             raise TypeError("pair_reranker must be a CompactPairReranker")
         self._pair_reranker = pair_reranker
+        self._joint_focus = joint_focus
         self._last_trace: GovernedRecallTrace | None = None
 
     @property
@@ -149,6 +152,7 @@ class GovernedRecallPipeline:
             packing_candidates,
             current_state=current_state if query.include_current_state else (),
             bound_current_state=True,
+            joint_focus=self._joint_focus,
             budget=bundle_budget,
             diversity_budget=diversity_budget,
             capabilities=self._capabilities,
