@@ -13,10 +13,13 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from inspect import iscoroutinefunction
 from threading import Lock
 from time import monotonic
 
+from .domain import canonical_json
+from .retrieval.semantic import SemanticVectorSpec
 from .model_routing import ModelBinding, ModelRouter, RouteRequest, RouteUnavailable
 from .retrieval.evidence_research_contracts import CallAllowance, ReaderAssessment
 
@@ -74,6 +77,31 @@ class ModelRuntime:
             "reranker": _Reranker, "embedding": _Embedding, "reader": _Reader,
         }[key]
         return port(self, binding, request)
+
+    def bind_semantic(
+        self, request: RouteRequest, spec: SemanticVectorSpec, *,
+        document_prefix: str = "", query_prefix: str = "",
+    ):
+        """Reserve one deployment for both sides of a persistent vector space.
+
+        Use a plain text embedding adapter. Prefixes are applied before counting
+        and authorizing input. Pin the weights/tokenizer in embedding_version.
+        """
+        if request.task != "embedding" or not isinstance(spec, SemanticVectorSpec):
+            raise ValueError("semantic encoding requires an embedding deployment and spec")
+        if any(type(p) is not str or len(p) > 1024 for p in (document_prefix, query_prefix)):
+            raise ValueError("invalid semantic prefix")
+        port = self.bind(request)
+        if port.dimensions != spec.dimension:
+            raise ValueError("semantic dimension differs from deployment")
+        identity = canonical_json([
+            port._binding.endpoint, port._binding.adapter_id, request.workload,
+            spec.embedding_version, document_prefix, query_prefix,
+        ])
+        version = "routed/" + sha256(identity.encode()).hexdigest()
+        return _SemanticEncoder(
+            port, replace(spec, embedding_version=version), document_prefix, query_prefix
+        )
 
     async def _invoke(self, port, method, args, batch_size=1):
         binding, request = port._binding, port._request
@@ -175,6 +203,24 @@ class _Embedding(_Port):
         return await self._runtime._invoke(
             self, "embed_for_retrieval", (query, documents), 1 + len(documents)
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _SemanticEncoder:
+    port: _Embedding
+    spec: SemanticVectorSpec
+    document_prefix: str
+    query_prefix: str
+
+    def vector_spec(self):
+        return self.spec
+
+    async def embed(self, texts):
+        return await self.port.embed(tuple(self.document_prefix + text for text in texts))
+
+    async def embed_query(self, text):
+        vector, = await self.port.embed((self.query_prefix + text,))
+        return vector
 
 
 class _Claims(_Port):

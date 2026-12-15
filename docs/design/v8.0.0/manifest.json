@@ -18,6 +18,7 @@
     "examples/v8_joint_recall.py": "9172bc767b8f9782ee18ffb80c3e556a402cb8d7",
     "examples/v8_mvp.py": "5218fa37408b15f8edc05e5e39c13d4ad9d7826c",
     "examples/v8_runtime.py": "c32869776daaae1952d40c837f01fc8b4df7da1b",
+    "examples/v8_sqlite_semantic.py": "3aafa44020afe733400c7a39c8a5c548c6e4917a",
     "experiments/public_longmemeval/question_packing_replay.py": "7caeaba26d422a95dee7b9027af23f288ffc59f7",
     "experiments/public_longmemeval/tests/test_v8_day_selection.py": "6049ae0775ec3bbe2d774827e2294f7228d032cd",
     "experiments/public_longmemeval/tests/test_v8_policy_replay.py": "2767bc86652f18db704dffcf48d85d6d3bf01482",
@@ -62,7 +63,7 @@
     "src/agent_memory/event_identity.py": "aaf4c3c64ac214b535b546bbba801c3e41c60101",
     "src/agent_memory/kernel.py": "a39eebd2721a3c6b61d112769c7a2626a03c6684",
     "src/agent_memory/mcp.py": "037bc356acc374b6807b29c0dc4bb02434db3df7",
-    "src/agent_memory/model_execution.py": "fc5b19e160ffb6a4919bdb7da85985c64f768498",
+    "src/agent_memory/model_execution.py": "9e07875840a75139d9cb55e71c3f8d97774b5308",
     "src/agent_memory/model_routing.py": "bc8396a2120a4313c2407c4a7365151b9dcd7e34",
     "src/agent_memory/ontology/store.py": "6aaf0b2f0ab72ef8c7a62c1db85d2c36a3f917c5",
     "src/agent_memory/operations/domain_verification.py": "2509820353014d8bf4376dcdcc26c25f3f0a3606",
@@ -97,6 +98,7 @@
     "src/agent_memory/retrieval/sqlite_census_revisions.py": "5357818e0d65b3b38c09062aeb8ac445994c8157",
     "src/agent_memory/retrieval/sqlite_fact_lookup.py": "e107b02ab0a5840869eed27eaa3b19db496f492e",
     "src/agent_memory/retrieval/sqlite_identity_guard.py": "49b70d64e62d194a9017637989223e9f0cadaffb",
+    "src/agent_memory/retrieval/sqlite_semantic.py": "f1293c1dcb5e91a44bc857d502e137d18e2c8aaf",
     "src/agent_memory/retrieval/temporal_history.py": "646e33b8844a2fb75b587d9a91dda09a1d82e574",
     "src/agent_memory/retrieval/temporal_join.py": "cc15cfbd9db9d4b9266746237acd1bb1b888583f",
     "src/agent_memory/runtime.py": "55c200fab149d073b36ee599bcaa7fd18714049f",
@@ -143,6 +145,7 @@
     "tests/test_v8_restore_worker_guard.py": "19eb966e1bf2e2ccf3f8c7c9f39082daa03f5689",
     "tests/test_v8_runtime_spine.py": "4ed348882bdfe6d6eaf39bc8fbb5ca6dfacf2acd",
     "tests/test_v8_sqlite_dependency_queries.py": "8b6d31d4b2114755366f5f22241aaaad4dbf80df",
+    "tests/test_v8_sqlite_semantic.py": "c168522d5ff684e53a39b0bd65b970a124987181",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723"
   },
@@ -179,7 +182,8 @@
     "docs/design/v8.0.0/requirements.md": "0a6a9cb2954268041d5fc53564ac5f3efa5537a0635073086f31d6388bc11b0a",
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
-    "docs/design/v8.0.0/task.md": "c1182e261a0215fe4989edb28a35b111752536b56046fbe0910f4f04158f1e3e",
+    "docs/design/v8.0.0/sqlite-semantic-n03.md": "287d5c50b79183ce0fadd7b4a4f00da482b164202f37d2a561a7ed002b3b2b59",
+    "docs/design/v8.0.0/task.md": "178707961ecfc26d2a63d597dec5e66b16fa9d1ea1d6f351627e58ebe83ca95b",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
@@ -203,5 +207,11 @@
   "default_policy_change": "The default v2 recall policy is unchanged. Joint focus and routed execution are opt-in. Proof reuse now requires uninterrupted authority and a valid change history.",
   "architecture_revision": "architecture-r11.md",
   "code_actions": "code-actions-r11.md",
-  "runtime_implementation_commit": "a3b4dbfeedea9dbab4427376021c0c2b67a3576a"
+  "runtime_implementation_commit": "a3b4dbfeedea9dbab4427376021c0c2b67a3576a",
+  "sqlite_semantic_baseline": {
+    "implementation_commit": "a543d100a47d5cead545516788a68141cdc8beda",
+    "base": "5b371560603cecd296fd5cd72b91344d276257da",
+    "validation": "sqlite-semantic-n03.md",
+    "opt_in": true
+  }
 }
