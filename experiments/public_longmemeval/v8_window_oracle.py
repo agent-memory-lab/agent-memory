@@ -67,11 +67,18 @@ def delivery(spans, windows):
     return dev.evidence_result(items, windows, token_estimate)
 
 
+def verify_frozen(frozen, replay):
+    """Require type-preserving JSON equivalence, not Python numeric equality."""
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if canonical(frozen) != canonical(replay):
+        raise ValueError("selection or input changed")
+
+
 def audit(prepared, candidates, matched, data, selections, *, freeze_selections=None):
     frozen, selected_hash = read_artifact(selections)
     replay, traced, paired = (freeze_selections or freeze)(prepared, candidates, matched)
-    if frozen != replay:
-        raise ValueError("selection or input changed")
+    verify_frozen(frozen, replay)
     selected, manifest = set(frozen["rows"]), frozen["prepared_manifest_sha256"]
     if dev.pinned_inputs(prepared, score=True) != (selected, manifest) or sha(data) != DATASET_SHA256:
         raise ValueError("evaluator identity mismatch")
