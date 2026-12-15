@@ -2,6 +2,7 @@
 
 PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py
 """
+import argparse
 import asyncio
 import math
 import random
@@ -26,7 +27,7 @@ class SyntheticEncoder:
         return [random.Random(text).choices((-1.0, 1.0), k=384) for text in texts]
 
 
-async def run(db):
+async def run(db, *, concurrent=False):
     repo = SQLiteMemoryRepository(db)
     scope = MemoryScope("private", session_id="test")
     encoder = SyntheticEncoder()
@@ -49,19 +50,29 @@ async def run(db):
             key,
         ))[:8]
         reopened = SQLiteSemanticIndex(SQLiteMemoryRepository(db), scope, index.spec, "g1")
-        timings = []
-        for trial in range(33):
+        async def search():
             start = time.perf_counter()
             result = await reopened.search(query, scope, limit=8)
             elapsed = 1000 * (time.perf_counter() - start)
             assert [r.item.id for r in result] == expected
-            if trial:
-                timings.append(elapsed)
-        p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
-        print(f"{count} events / 384 dimensions / top 8 exact / "
-              f"P50 {statistics.median(timings):.2f} ms / P95 {p95:.2f} ms", flush=True)
+            return elapsed
+
+        await search()
+        for parallel in ((1, 8, 32) if concurrent else (1,)):
+            timings = []
+            trials = 64 if concurrent else 32
+            for _ in range(trials // parallel):
+                timings.extend(await asyncio.gather(*(search() for _ in range(parallel))))
+            p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
+            slow = sum(t > 2000 for t in timings)
+            print(f"{count} events / 384 dimensions / top 8 exact / concurrency {parallel} / "
+                  f"P50 {statistics.median(timings):.2f} ms / P95 {p95:.2f} ms / "
+                  f"above 2s {slow}/{trials}", flush=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--concurrent", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
-        asyncio.run(run(Path(root) / "memory.db"))
+        asyncio.run(run(Path(root) / "memory.db", concurrent=args.concurrent))

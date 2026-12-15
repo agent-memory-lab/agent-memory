@@ -284,3 +284,41 @@ def test_reject_protected_event_and_unready_index(tmp_path):
         assert [m.item.text for m in await index.search((1, 0), SCOPE, limit=2)] == [OTHER]
 
     asyncio.run(run())
+
+
+def test_queued_scans_cancel_cleanly_and_recheck_current_sources(tmp_path, monkeypatch):
+    import threading
+
+    async def run():
+        index, docs = await setup(tmp_path / "queue.db")
+        await index.index_events(docs, Encoder())
+        entered, resume = threading.Event(), threading.Event()
+        original = SQLiteSemanticIndex._search
+        calls = []
+
+        def delayed(self, query, limit, stop):
+            calls.append(query)
+            if len(calls) == 1:
+                entered.set()
+                assert resume.wait(10)
+            return original(self, query, limit, stop)
+
+        monkeypatch.setattr(SQLiteSemanticIndex, "_search", delayed)
+        first = asyncio.create_task(index.search((1, 0), SCOPE, limit=1))
+        assert await asyncio.to_thread(entered.wait, 5)
+        try:
+            cancelled = asyncio.create_task(index.search((1, 0), SCOPE, limit=1))
+            queued = asyncio.create_task(index.search((1, 0), SCOPE, limit=1))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            await index.invalidate([next(iter(docs))])
+            assert len(calls) == 1
+        finally:
+            resume.set()
+        assert (await first)[0].item.text == OTHER
+        assert (await queued)[0].item.text == OTHER
+        assert len(calls) == 2
+
+    asyncio.run(run())

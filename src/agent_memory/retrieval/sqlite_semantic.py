@@ -11,7 +11,7 @@ import math
 import struct
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from threading import Event
@@ -66,6 +66,7 @@ class SQLiteSemanticIndex:
     spec: SemanticVectorSpec
     index_version: str
     restore_generation: str | None = None
+    _scan: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.scope, MemoryScope):
@@ -218,12 +219,16 @@ class SQLiteSemanticIndex:
             raise ValueError("semantic search outside bound scope")
         if type(limit) is not int or not 1 <= limit <= 256:
             raise ValueError("expected limit in 1..256")
-        stop = Event()
-        try:
-            return await asyncio.to_thread(self._search, self._unit(vector), limit, stop)
-        finally:
-            # A cancelled plugin must not keep scanning and pinning a WAL snapshot.
-            stop.set()
+        query = self._unit(vector)
+        # Concurrent Python row scans compete for the GIL on every SQLite step.
+        # Queue before allocating workers. Each caller still gets its own snapshot.
+        async with self._scan:
+            stop = Event()
+            try:
+                return await asyncio.to_thread(self._search, query, limit, stop)
+            finally:
+                # Cancelled plugins must not pin a WAL snapshot for the full scan.
+                stop.set()
 
     def _search(self, query, limit, stop):
         with self._transaction() as db:
