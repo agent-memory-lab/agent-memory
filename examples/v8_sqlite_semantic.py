@@ -1,0 +1,67 @@
+"""Offline exact-search check. No model, paid traffic or benchmark labels.
+
+PYTHONPATH=src python3.13 examples/v8_sqlite_semantic.py
+"""
+import asyncio
+import math
+import random
+import statistics
+import tempfile
+import time
+from pathlib import Path
+
+from agent_memory.domain import MemoryEvent, MemoryScope
+from agent_memory.retrieval.semantic import SemanticVectorSpec, VectorNormalization
+from agent_memory.retrieval.sqlite_semantic import SQLiteSemanticIndex
+from agent_memory.sqlite import SQLiteMemoryRepository
+
+
+class SyntheticEncoder:
+    """Repeatable mechanical test only. These vectors have no semantic meaning."""
+
+    def vector_spec(self):
+        return SemanticVectorSpec("local", "random", 384, VectorNormalization.L2, "v1")
+
+    async def embed(self, texts):
+        return [random.Random(text).choices((-1.0, 1.0), k=384) for text in texts]
+
+
+async def run(db):
+    repo = SQLiteMemoryRepository(db)
+    scope = MemoryScope("private", session_id="test")
+    encoder = SyntheticEncoder()
+    index = SQLiteSemanticIndex(repo, scope, encoder.vector_spec(), "g1")
+    await repo.initialize()
+    await index.initialize()
+    rows = {}
+    for count in (1000, 10000):
+        for start in range(len(rows), count, 128):
+            batch = {str(i): f"document {i}" for i in range(start, min(start + 128, count))}
+            async with repo.unit_of_work() as uow:
+                for identity, text in batch.items():
+                    await uow.append_event(MemoryEvent(scope, "agent.memory", text, id=identity))
+            await index.index_events(batch, encoder)
+            rows.update(batch)
+        query, = await encoder.embed(("unseen query",))
+        # Independent ordering oracle over raw, equal-norm vectors.
+        expected = sorted(rows, key=lambda key: (
+            -sum(a*b for a, b in zip(query, random.Random(rows[key]).choices((-1, 1), k=384))),
+            key,
+        ))[:8]
+        reopened = SQLiteSemanticIndex(SQLiteMemoryRepository(db), scope, index.spec, "g1")
+        timings = []
+        for trial in range(33):
+            start = time.perf_counter()
+            result = await reopened.search(query, scope, limit=8)
+            elapsed = 1000 * (time.perf_counter() - start)
+            assert [r.item.id for r in result] == expected
+            if trial:
+                timings.append(elapsed)
+        p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
+        print(f"{count} events / 384 dimensions / top 8 exact / "
+              f"P50 {statistics.median(timings):.2f} ms / P95 {p95:.2f} ms", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        asyncio.run(run(Path(root) / "memory.db"))
