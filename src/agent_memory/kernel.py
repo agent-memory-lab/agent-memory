@@ -947,11 +947,13 @@ class MemoryKernel:
             discovered = await self._repository.search(query, query.limit * 6)
             candidates = await self._guard_atom_candidates(query.scope, discovered)
             if MemoryChannel.SEMANTIC in query.channels:
-                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6))
+                atom_candidates = temporal_candidates(
+                    atoms, query.text, query.limit * 6, skip_unparsed=True,
+                )
                 candidates += atom_candidates
         else:
             candidates = (
-                temporal_candidates(historical_state, query.text, query.limit * 6)
+                temporal_candidates(historical_state, query.text, query.limit * 6, skip_unparsed=True)
                 if MemoryChannel.SEMANTIC in query.channels else ()
             )
         packed, stages = await self._rank_and_pack(

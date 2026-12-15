@@ -55,6 +55,7 @@ from .ports import (
     Reranker,
     supports_pipeline_guard,
 )
+from .reader import ReaderProfile
 from .retrieval.fact_lookup import FactAnswer, FactGroup
 from .retrieval.governed import RecallPipeline
 from .retrieval.lossless_packing import LosslessBudget
@@ -90,7 +91,7 @@ class AgentMemory:
     """Zero-config bounded facade over a lazily selected MemoryProvider."""
 
     __slots__ = ("_provider", "_recall_pipeline", "scope", "limits", "_initialized",
-                 "_require_delivery_guard")
+                 "_require_delivery_guard", "_reader_profile", "_default_limits")
 
     def __init__(
         self,
@@ -100,6 +101,7 @@ class AgentMemory:
         limits: MemoryLimits | None = None,
         recall_pipeline: RecallPipeline | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
     ) -> None:
         if type(require_delivery_guard) is not bool:
             raise ValueError("require_delivery_guard must be a bool")
@@ -113,6 +115,10 @@ class AgentMemory:
         self._recall_pipeline = recall_pipeline
         self.scope = scope
         self.limits = limits or MemoryLimits()
+        self._default_limits = self.limits if limits is None else None
+        if reader_profile is not None and type(reader_profile) is not ReaderProfile:
+            raise TypeError("reader_profile must be a ReaderProfile")
+        self._reader_profile = reader_profile
         self._initialized = False
 
     @classmethod
@@ -137,6 +143,7 @@ class AgentMemory:
         fact_questions: Mapping[str, FactGroup] | None = None,
         restore_readiness: RestoreReadiness | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
     ) -> AgentMemory:
         return cls(
             PluginRegistry().create_provider(
@@ -160,6 +167,7 @@ class AgentMemory:
             scope or MemoryScope(tenant_id="local", session_id="default"),
             limits=limits,
             recall_pipeline=recall_pipeline,
+            reader_profile=reader_profile,
             require_delivery_guard=require_delivery_guard,
         )
 
@@ -172,6 +180,7 @@ class AgentMemory:
         limits: MemoryLimits | None = None,
         recall_pipeline: RecallPipeline | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
         **config: Any,
     ) -> AgentMemory:
         return cls(
@@ -179,6 +188,7 @@ class AgentMemory:
             scope,
             limits=limits,
             recall_pipeline=recall_pipeline,
+            reader_profile=reader_profile,
             require_delivery_guard=require_delivery_guard,
         )
 
@@ -210,20 +220,27 @@ class AgentMemory:
     async def observe(
         self, content: str, *, idempotency_key: str | None = None,
         source_uri: str | None = None, actor: str | None = None,
+        event_type: str | None = None,
         pipeline: AtomExtractionPipeline | None = None,
         authority: SourceAuthority | None = None, policy: AdmissionPolicy | None = None,
     ) -> IngestResult | AtomExtractionReceipt:
         """Choose one write path. Typed observation requires a complete trusted binding.
 
         Ordinary observation has the same defaults and retry identity as remember.
+        An explicit event_type selects the ordinary extractor's event contract.
         A typed observation is one atomic extraction, never a second generic write.
         """
         self._require_initialized()
         if pipeline is None and authority is None and policy is None:
+            if event_type is not None and (type(event_type) is not str or not event_type.strip()):
+                raise ValueError("ordinary observation requires a nonempty event_type")
             return await self.remember(
-                content, idempotency_key=idempotency_key, source_uri=source_uri,
+                content, event_type="agent.memory" if event_type is None else event_type,
+                idempotency_key=idempotency_key, source_uri=source_uri,
                 actor="agent" if actor is None else actor,
             )
+        if event_type is not None:
+            raise ValueError("typed observation cannot override event_type")
         if not (isinstance(pipeline, AtomExtractionPipeline)
                 and isinstance(authority, SourceAuthority) and isinstance(policy, AdmissionPolicy)):
             raise ValueError("typed observation requires pipeline, authority and policy")
@@ -323,6 +340,7 @@ class AgentMemory:
         token_budget: int | None = None,
         valid_at: datetime | None = None,
         known_at: datetime | None = None,
+        reader_profile: ReaderProfile | None = None,
     ) -> MemoryBundle:
         self._require_initialized()
         if (
@@ -331,10 +349,16 @@ class AgentMemory:
         ):
             raise NotImplementedError("provider does not support bitemporal claims")
         bounded_limit = min(limit or self.limits.max_recall_items, self.limits.max_recall_items)
-        bounded_tokens = min(
-            token_budget or self.limits.max_context_tokens,
-            self.limits.max_context_tokens,
-        )
+        reader = self._reader_profile if reader_profile is None else reader_profile
+        if reader is None:
+            bounded_tokens = min(token_budget or self.limits.max_context_tokens, self.limits.max_context_tokens)
+        else:
+            if type(reader) is not ReaderProfile:
+                raise TypeError("reader_profile must be a ReaderProfile")
+            from .extensions.provider_contract import validate_provider
+            validate_provider(self._provider, require_delivery_guard=True)
+            host_limit = None if self.limits is self._default_limits else self.limits.max_context_tokens
+            base, bounded_tokens = reader.budget(text, host_limit, token_budget)
         query = MemoryQuery(
             scope=self.scope,
             text=text,
@@ -353,15 +377,19 @@ class AgentMemory:
                 bundle = await self._recall_pipeline.retrieve(query, current_state)
                 if supports_pipeline_guard(self._provider):
                     bundle = await self._provider.guard_pipeline_delivery(query, bundle)
-                elif self._require_delivery_guard:
+                elif self._require_delivery_guard or reader is not None:
                     raise RuntimeError("required final delivery guard is unavailable")
                 else:
                     guard = getattr(self._provider, "guard_admission_bundle", None)
                     if callable(guard):
                         bundle = await guard(self.scope, bundle)
-        if self._require_delivery_guard:
+        if self._require_delivery_guard or reader is not None:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
+        if reader is not None:
+            options = getattr(self._provider, "retrieval_options", None)
+            return reader.finalize(text, bundle, base, bounded_tokens,
+                                   lossless=getattr(options, "lossless_packing_budget", None))
         return bundle
 
     async def recall_fact(

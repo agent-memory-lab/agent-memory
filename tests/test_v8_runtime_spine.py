@@ -82,6 +82,9 @@ def test_typed_observe_uses_routed_adapters_and_the_same_admission(tmp_path):
         async with AgentMemory.local(tmp_path / "memory.db") as memory:
             with pytest.raises(ValueError, match="typed observation"):
                 await memory.observe("我住在杭州", pipeline=pipeline, idempotency_key="address")
+            with pytest.raises(ValueError, match="cannot override event_type"):
+                await memory.observe("我住在杭州", pipeline=pipeline, authority=authority,
+                                     policy=policy, event_type="user.message")
             receipt = await memory.observe("我住在杭州", pipeline=pipeline, authority=authority,
                                            policy=policy, idempotency_key="address")
             assert [d.action for d in receipt.decisions] == ["ACCEPT"]

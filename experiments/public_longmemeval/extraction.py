@@ -3,6 +3,8 @@ from copy import deepcopy
 
 from experiments.public_longmemeval.provider_contract import strict_json_loads
 
+SOURCE_BOUND_VERSION = "quoted-claim-literal/3"
+
 CLAIM_SCHEMA = {"type": "object", "properties": {"claims": {"type": "array", "maxItems": 8,
     "items": {"type": "object", "properties": {**{name: {"type": "string", "minLength": 1} for name in ("key", "value", "text")},
                                                "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
@@ -22,7 +24,11 @@ def validate_claims_output(raw: str, *, source_bound=False) -> list[dict]:
     before ingestion and cannot silently become an empty successful extraction.
     """
     try:
-        result = strict_json_loads(raw)
+        if source_bound:
+            from agent_memory.claim_binding import parse_object
+            result = parse_object(raw)
+        else:
+            result = strict_json_loads(raw)
     except (ValueError, TypeError, UnicodeError):
         raise ValueError("Malformed extraction JSON") from None
     if not isinstance(result, dict) or set(result) != {"claims"}:
@@ -62,6 +68,7 @@ class ClaimGenerator:
         if self.source_bound:
             prompt += (
                 " Copy each text verbatim from one supporting utterance, retaining its qualifiers. "
+                "Copy value verbatim from that same text. Do not translate, normalize or infer it. "
                 "Mark its modality as asserted, planned, hypothetical, or inferred. A plan to change "
                 "a value does not assert the change happened. Keep subjects and historical statements separate."
             )
