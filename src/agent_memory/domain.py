@@ -798,6 +798,8 @@ class ForgetRequest:
     def __post_init__(self) -> None:
         if not self.memory_ids and not self.all_in_scope:
             raise ValueError("memory_ids or all_in_scope is required")
+        if self.memory_ids and self.all_in_scope:
+            raise ValueError("provide either memory_ids or all_in_scope=true, not both")
 
 
 @dataclass(frozen=True, slots=True)
