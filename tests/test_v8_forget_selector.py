@@ -38,15 +38,23 @@ def test_delete_selector_cannot_silently_expand_to_full_partition(store, mode):
             for event in records:
                 assert await live(event)
 
-            targeted = await kernel.forget(ForgetRequest(
-                scope, (records[0].id,), all_in_scope=False, mode=mode,
-            ))
+            # A caller-owned list must not change the authorized target after
+            # request construction, including across the kernel's async boundary.
+            mutable_ids = [records[0].id]
+            request = ForgetRequest(scope, mutable_ids, all_in_scope=False, mode=mode)
+            mutable_ids[:] = [records[1].id]
+            assert request.memory_ids == (records[0].id,)
+            targeted = await kernel.forget(request)
             assert targeted.affected_events == 1
             assert not await live(records[0])
             for event in records[1:]:
                 assert await live(event)
 
-            await kernel.forget(ForgetRequest(scope, all_in_scope=True, mode=mode))
+            mutable_empty = []
+            whole_scope = ForgetRequest(scope, mutable_empty, all_in_scope=True, mode=mode)
+            mutable_empty.append(records[2].id)
+            assert whole_scope.memory_ids == ()
+            await kernel.forget(whole_scope)
             assert not await live(records[1])
             assert await live(records[2])
             assert await live(records[3])
@@ -60,6 +68,13 @@ def test_scope_selector_requires_an_explicit_boolean(flag):
     for ids in ((), ("one",)):
         with pytest.raises(ValueError, match="all_in_scope must be a boolean"):
             ForgetRequest(scope, ids, all_in_scope=flag)
+
+
+@pytest.mark.parametrize("ids", ["source", {"source"}, {"source": 1}, None, (1,), (["source"],)])
+def test_delete_selector_rejects_non_string_or_ambiguous_id_containers(ids):
+    scope = MemoryScope("selector")
+    with pytest.raises(ValueError, match="memory_ids"):
+        ForgetRequest(scope, ids)
 
 
 def test_ambiguous_request_never_starts_or_expands_a_pending_deletion(tmp_path):

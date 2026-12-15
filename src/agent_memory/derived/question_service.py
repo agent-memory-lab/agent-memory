@@ -465,7 +465,7 @@ class QuestionService:
             publication_manifests=[digest(m) for m in manifests],
         )
 
-    async def _generation_guard(self, uow, definition, generation_proof):
+    async def _generation_guard(self, uow, definition, generation_proof, *, last_proof=None):
         """Check original inputs even when current evidence contains equal public values.
 
         This method reads source/grant metadata only. A missing legacy proof may
@@ -480,11 +480,29 @@ class QuestionService:
         ):
             _fail("question_original_generation_unavailable")
         originals = {s["source_event_id"]: s for s in generation_proof["sources"]}
+        validated = {s["source_event_id"]: s for s in last_proof["sources"]} if last_proof else {}
         self.input_work.authorization_checks += 1
         grants = await self.admission._grants(uow, originals, instant(self.clock()))
         for source_id, original in originals.items():
             if not set(definition["spec"]["readers"]) <= set(grants[source_id]["readers"]):
                 _fail("project_processing_denied")
+            if last_proof:
+                # A revoke followed by re-grant is indistinguishable from two
+                # renewals. Compare to the last certificate, never advance over
+                # an unobserved version, and allow only an unchanged policy.
+                previous = validated.get(source_id, original)
+                grant = grants[source_id]
+                version = previous["grant_version"]
+                prior = {**grant, "version": version}
+                if grant["version"] - version not in (0, 1):
+                    _fail("question_grant_discontinuity")
+                if digest(prior) != previous["grant_sha256"]:
+                    # Legacy grants omitted unbound authority fields.
+                    if prior.get("authority_id") is None and prior.get("authority_version") is None:
+                        prior.pop("authority_id", None)
+                        prior.pop("authority_version", None)
+                    if digest(prior) != previous["grant_sha256"]:
+                        _fail("question_grant_changed")
             self.input_work.source_proof_reads += 1
             current = await uow.derived_project_source_proof(self.scope, source_id)
             if current is None or any(current[k] != original.get(k) for k in current):
@@ -537,8 +555,18 @@ class QuestionService:
             return empty
         _checked(header, "question-head-proof/1")
         try:
+            now = instant(self.clock())
+            expired = now >= datetime.fromisoformat(header["next_transition_at"])
+            # Only a time-only transition can compare content after the old
+            # certificate expired. The current census is recomputed in full.
+            if expired and header["proof"] != proof:
+                return empty
+            if not expired:
+                check_time(header, now)
+            if header["proof"]["authority_sha256"] != proof["authority_sha256"]:
+                return empty
             generation_until = await self._generation_guard(
-                uow, definition, header.get("generation_proof")
+                uow, definition, header.get("generation_proof"), last_proof=header["proof"]
             )
         except DerivedError:
             # Independent full generation may still use the current authorized
@@ -546,7 +574,9 @@ class QuestionService:
             return empty
 
         async def guard():
-            return await self._generation_guard(uow, definition, header["generation_proof"])
+            return await self._generation_guard(
+                uow, definition, header["generation_proof"], last_proof=header["proof"]
+            )
 
         content = await self._cached_body(
             uow, "question_content", header["head"]["content_revision_id"], guard=guard
@@ -568,6 +598,7 @@ class QuestionService:
         return dict(
             expected_head=header,
             generation_safe=True,
+            generation_expired=expired,
             generation_until=generation_until,
             delta_state=state,
             previous_content=content,
@@ -1028,7 +1059,8 @@ class QuestionService:
             ("question_content", content.id, content.payload()),
             ("question_certificate", certificate.id, certificate.payload()),
         ):
-            await uow.derived_put(self.scope, kind, key, value)
+            if kind != "question_content" or not prepared["reused"]:
+                await uow.derived_put(self.scope, kind, key, value)
             await uow.derived_edges(self.scope, key, sorted(edges))
         header = _seal(
             dict(
