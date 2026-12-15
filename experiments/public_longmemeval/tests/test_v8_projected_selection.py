@@ -93,3 +93,37 @@ def test_projected_freeze_rejects_mismatch_before_select(replay, monkeypatch, ch
     monkeypatch.setattr(selection, "select", forbidden)
     with pytest.raises(ValueError):
         projected.freeze_projected(root, candidates, matched, manifest_sha256=digest)
+
+
+
+def test_drift_hashes_localize_native_delivery_without_accepting_it(replay, monkeypatch):
+    root, candidates, matched, digest, _ = replay
+    trace = json.loads(candidates.read_text(encoding="utf-8"))
+    run = json.loads(matched.read_text(encoding="utf-8"))
+    cid = trace["rows"][0]["case_id"]
+    trace["rows"][0]["delivery"]["estimated_content_tokens"] += 1
+    native = next(row for row in run["rows"]
+                  if row["case_id"] == cid and row["arm"] == selection.dev.ARMS[1])
+    native["estimated_content_tokens"] += 1
+
+    monkeypatch.setattr(selection, "CONTROL_SHA256", "0" * 64)
+    def forbidden(*args, **kwargs):
+        pytest.fail("selection ran after rejected control")
+    monkeypatch.setattr(selection, "select", forbidden)
+    with pytest.raises(selection.ControlDrift) as before:
+        projected.freeze_projected(root, candidates, matched, manifest_sha256=digest)
+    candidates.write_text(json.dumps(trace), encoding="utf-8")
+    matched.write_text(json.dumps(run), encoding="utf-8")
+    with pytest.raises(selection.ControlDrift) as after:
+        projected.freeze_projected(root, candidates, matched, manifest_sha256=digest)
+
+    old, new = before.value.report, after.value.report
+    arm = selection.dev.ARMS[1]
+    assert new["schema"] == "v8-rejected-control-drift/1"
+    assert new["quality_acceptance"] is False
+    assert len(new["rows"]) == 50
+    assert {k for k in old["components"] if old["components"][k] != new["components"][k]} == {arm}
+    assert {k for k in old["rows"] if old["rows"][k] != new["rows"][k]} == {cid}
+    assert {k for k in old["rows"][cid] if old["rows"][cid][k] != new["rows"][cid][k]} == {arm}
+    assert all(len(value) == 64 for row in new["rows"].values() for value in row.values())
+    assert "Other noise." not in json.dumps(new)

@@ -18,6 +18,7 @@ from . import public_retrieval as public, v8_blind_projection as blind
 from . import v8_projected_selection as projected
 from .core import core_identity
 from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
+from .v8_selection import ControlDrift
 
 SOURCE = "source.tmp"
 IDS = "development.case-ids.json"
@@ -116,8 +117,12 @@ async def freeze(root):
     candidates, matched = root / "candidates.json", root / "matched.json"
     dev.write_new(candidates, dict(common, protocol=ca.PROTOCOL, runner_sha256=public.sha(ca.__file__), rows=traces))
     dev.write_new(matched, dict(common, protocol=dev.ALIGNED_PROTOCOL, runner_sha256=public.sha(dev.__file__), rows=controls))
-    frozen, _, _ = projected.freeze_projected(root / "blind", candidates, matched,
-                                               manifest_sha256=digest, **OPTIONS)
+    try:
+        frozen, _, _ = projected.freeze_projected(root / "blind", candidates, matched,
+                                                   manifest_sha256=digest, **OPTIONS)
+    except ControlDrift as error:
+        dev.write_new(root / "control-drift.json", error.report)
+        raise
     if any(set(row) != ARMS for row in frozen["rows"].values()):
         raise ValueError("missing or unexpected ablation arms")
     dev.write_new(root / "selected.json", frozen)

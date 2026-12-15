@@ -21,6 +21,16 @@ DELIVERY = ("ranking", "estimated_content_tokens", "delivered_items",
             "session_window_chars", "delivered_window_chars", "window_spans")
 
 
+class ControlDrift(ValueError):
+    """A rejected historical control; report contains hashes, never evidence text."""
+
+    def __init__(self, report):
+        self.report = report
+        super().__init__("historical pool order, spans or controls changed: "
+                         f"expected={report['expected']} actual={report['actual']} "
+                         f"components={json.dumps(report['components'], sort_keys=True)}")
+
+
 def controls(trace, matched, selected, manifest):
     """Check the complete comparison before opening raw records or gold."""
     expected = dict(split="development", window_mode="turn-aligned", cases=50,
@@ -54,8 +64,15 @@ def controls(trace, matched, selected, manifest):
         parts = {name: sha256(json.dumps([[row[0], row[i]] for row in reference],
                      sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
                  for i, name in enumerate(names, 1)}
-        raise ValueError("historical pool order, spans or controls changed: "
-                         f"expected={CONTROL_SHA256} actual={digest} components={json.dumps(parts, sort_keys=True)}")
+        # Only neutral development IDs and hashes; never accept a new control here.
+        rows = {row[0]: {name: sha256(json.dumps([row[0], row[i]],
+                sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+                for i, name in enumerate(names, 1)} for row in reference}
+        raise ControlDrift(dict(schema="v8-rejected-control-drift/1",
+                                split="development", retrieval_sha=trace["core_identity"]["git_revision"],
+                                dataset_sha256=DATASET_SHA256, prepared_manifest_sha256=manifest,
+                                expected=CONTROL_SHA256, actual=digest, components=parts,
+                                rows=rows, quality_acceptance=False))
     return traced, paired
 
 

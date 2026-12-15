@@ -36,6 +36,7 @@ jobs:
           mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8/source.tmp"
           python -m experiments.public_longmemeval.v8_development_replay project "$RUNNER_TEMP/v8"
       - name: Verify historical candidates and both deliveries, then freeze selection variants
+        id: freeze
         run: |
           set -eu
           umask 077
@@ -56,6 +57,13 @@ jobs:
             ${{ runner.temp }}/v8/export/metrics.json
             ${{ runner.temp }}/v8/export/loss.json
           if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.freeze.outcome == 'failure'
+        with:
+          name: v8-rejected-control-drift-${{ github.sha }}
+          path: ${{ runner.temp }}/v8/control-drift.json
+          if-no-files-found: ignore
           retention-days: 7
       - name: Discard temporary inputs
         if: always()
