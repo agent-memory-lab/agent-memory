@@ -106,7 +106,7 @@
     "tests/test_v8_census_revision_inputs.py": "42b084fb1c2c79d2dafcdeca0147d69c68e52cec",
     "tests/test_v8_census_roles.py": "e47cdc97e096b7216558d7f633db13f0eebe22cc",
     "tests/test_v8_census_windows.py": "49f07ea13d4408ad2ccea3b589d6d042262ad15f",
-    "tests/test_v8_chat_claims.py": "74894250927a03ac34881ed219be23e1455291ec",
+    "tests/test_v8_chat_claims.py": "20d554516754565567a3402f5d3b8b7daf726cd3",
     "tests/test_v8_claim_source_value.py": "a16ced50454aac0a611c55ab146676ac5ee46f11",
     "tests/test_v8_delivery_inputs.py": "7dc2fcc6af07b9d60bb82dcce529db32464457e5",
     "tests/test_v8_deterministic_reader.py": "d5591728ae22b4d6317cd5c343dde543b5775373",

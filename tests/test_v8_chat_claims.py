@@ -309,7 +309,7 @@ def test_observe_routes_explicit_user_messages_and_preserves_retry_identity(stor
 
     async def run():
         wire = Wire()
-        async with store() as (engine, _, scope, _):
+        async with store() as (engine, _, scope, clock):
             kernel = MemoryKernel(engine.repository, wire.generator().extractor(),
                                   TrustedMemoryPolicy(), ReciprocalRankFusionReranker())
             memory = await AgentMemory(kernel, scope).initialize()
@@ -321,6 +321,17 @@ def test_observe_routes_explicit_user_messages_and_preserves_retry_identity(stor
             result = await memory.observe(EVENT.content, event_type="user.message",
                                           actor="user", idempotency_key="chat")
             assert result.extraction.accepted_count == 1
+            # MemoryEvent captures its wall-clock default factories at class
+            # definition. The store fixture freezes the kernel's read clock.
+            # Keep the historical visibility check, then advance the test clock
+            # to the actual persisted source rather than weakening that check.
+            async with engine.repository.unit_of_work() as uow:
+                source = await uow.get_source_event(scope, result.event_id)
+            assert source is not None
+            visible_at = max(source.occurred_at, source.ingested_at)
+            if clock[0] < visible_at:
+                assert not await memory.state()
+            clock[0] = max(clock[0], visible_at)
             claim, = await memory.state()
             assert claim.value == "tea"
             assert claim.provenance.source_event_ids == (result.event_id,)
