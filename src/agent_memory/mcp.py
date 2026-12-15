@@ -476,6 +476,8 @@ class MCPMemoryTools:
             if value is None and field not in required and field in nullable_optional:
                 continue
             self._validate_json_value(value, properties[field], field)
+            if field == "block_id" and not value.strip():
+                raise MCPToolError("block_id must be a non-empty string", field=field)
             if field == "metadata" and name in {"memory_ingest", "memory_block_write"}:
                 try:
                     size = len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))

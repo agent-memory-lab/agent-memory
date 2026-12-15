@@ -6,8 +6,8 @@ from dataclasses import replace
 import pytest
 
 from agent_memory import (
-    DeletionAuditService, MCPMemoryTools, MCPRequestContext, MCPToolError,
-    MemoryEvent, SQLiteDeletionAuditSink,
+    DeletionAuditService, ForgetRequest, MCPMemoryTools, MCPRequestContext, MCPToolError,
+    MemoryEvent, MemoryScope, SQLiteDeletionAuditSink,
 )
 from agent_memory.domain import MemoryCapabilities, ScopeLevel
 from test_atom_admission import store  # noqa: F401
@@ -140,3 +140,62 @@ def test_over_limit_requests_rejected_before_provider(name, args, field):
     with pytest.raises(MCPToolError) as rejection:
         MCPMemoryTools(Provider()).validate_tool_arguments(name, args)
     assert rejection.value.field == field
+
+
+@pytest.mark.parametrize("block", [False, True])
+def test_audit_executes_the_target_signed_before_the_first_await(store, tmp_path, block):
+    async def run():
+        async with store() as (engine, kernel, scope, _):
+            provider = configured(engine.repository, {}, capabilities=MemoryCapabilities(memory_blocks=True))
+            tools = MCPMemoryTools(provider)
+            ctx = MCPRequestContext(scope)
+            args = await write_args(kernel, scope, ScopeLevel.SESSION)
+            ids = [(await tools.call_tool("memory_block_write", args, ctx))["block"]["id"]
+                   for _ in range(2)]
+            caller_ids = [ids[0]]
+
+            class Sink(SQLiteDeletionAuditSink):
+                async def record(self, receipt):
+                    await super().record(receipt)
+                    if receipt.status == "pending":
+                        caller_ids[0] = ids[1]
+
+            service = DeletionAuditService(Sink(tmp_path / "audit.db"), secret=b"test" * 10)
+            receipt = await service.forget(
+                provider, ForgetRequest(scope, caller_ids), actor="host", block=block,
+            )
+            assert caller_ids == [ids[1]]
+            assert service.verify(receipt) and receipt.affected_artifacts == 1
+            assert await provider.read_block(scope, ids[0]) is None
+            assert await provider.read_block(scope, ids[1]) is not None
+
+    asyncio.run(run())
+
+
+def test_invalid_audit_selectors_are_rejected_before_admission():
+    class NoWrites:
+        async def record(self, receipt):
+            pytest.fail("invalid selector reached the audit log")
+
+    service = DeletionAuditService(NoWrites(), secret=b"test" * 10)
+    scope = MemoryScope("synthetic")
+    for targets, block in (([" "], True), ("A", True), (["A"], "false"), (["A", "B"], True)):
+        with pytest.raises(ValueError):
+            asyncio.run(service.forget(None, ForgetRequest(scope, targets), actor="host", block=block))
+
+
+def test_explicit_block_id_must_allow_later_read_and_deletion(store):
+    async def run():
+        async with store() as (engine, kernel, scope, _):
+            tools = tools_for(engine)
+            ctx = MCPRequestContext(scope)
+            args = await write_args(kernel, scope, ScopeLevel.SESSION)
+            for invalid in ("", "  "):
+                with pytest.raises(MCPToolError) as error:
+                    await tools.call_tool("memory_block_write", dict(args, block_id=invalid), ctx)
+                assert error.value.field == "block_id"
+            saved = await tools.call_tool("memory_block_write", dict(args, block_id=None), ctx)
+            selector = {"block_id": saved["block"]["id"]}
+            assert (await tools.call_tool("memory_block_forget", selector, ctx))["outcome"] == "applied"
+
+    asyncio.run(run())

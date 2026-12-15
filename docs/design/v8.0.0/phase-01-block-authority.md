@@ -32,3 +32,11 @@ python -m pytest -q tests/test_v8_block_authority.py tests/test_v8_exact_block_s
 ```
 
 本批覆盖块写入和删除、整域归档权限及上述 MCP 边界。现有 metadata 声明、提案的范围约定未改。未承诺介质物理清除、外部副本删除或覆盖所有历史备份的跨类型 ID 复用。自定义仓储如需通过 MemoryKernel 删除块，应实现 `guarded_forget_block` 并保持同一事务内的精确判定。未实现时停止执行，不退回通用删除。审计读端先支持新枚举，回退前保留验签能力，暂停共享写入和块删除，不能重试成更宽范围的通用删除。
+
+## 追加复核
+
+可变列表在等待审计回执写入时可能改变。签名前校验并复制目标 ID，确保执行与签名绑定同一批记录。显式的空白块 ID 在写入时拒绝，省略 ID 仍可自动分配。跨类型 ID 碰撞仍按不执行处理，不将其表述为擦除成功。本次追加的 7 项双库回归包括定向审计、修改调用方输入和空白 ID。以下 188 项全部通过，含与首轮重叠的用例，不与 290 项相加。
+
+```bash
+python -m pytest -q tests/test_v8_block_authority.py tests/test_v8_exact_block_store.py tests/test_deletion_audit.py tests/test_memory_blocks.py tests/test_proposal_payload_erasure.py packages/python-sdk/tests/test_embedded_contract.py packages/python-sdk/tests/test_forget_argument_validation.py packages/mcp-server/tests/test_tool_contract.py
+```

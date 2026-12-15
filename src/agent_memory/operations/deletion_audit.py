@@ -256,9 +256,19 @@ class DeletionAuditService:
         actor: str,
         block: bool = False,
     ) -> DeletionAuditReceipt:
-        if block and (request.all_in_scope or len(request.memory_ids) != 1):
+        if type(block) is not bool or type(request.all_in_scope) is not bool:
+            raise ValueError("deletion selectors must be booleans")
+        if not isinstance(request.memory_ids, (list, tuple)):
+            raise ValueError("memory_ids must be a list or tuple")
+        # The caller may reuse its list during audit admission. Sign and execute
+        # the same immutable snapshot, including on the ordinary deletion path.
+        ids = tuple(request.memory_ids)
+        if bool(ids) == request.all_in_scope or any(type(i) is not str or not i.strip() for i in ids):
+            raise ValueError("provide nonempty target IDs or an entire scope")
+        if block and len(ids) != 1:
             raise ValueError("block deletion requires one target")
-        if not actor.strip():
+        request = replace(request, memory_ids=ids, mode=ForgetMode(request.mode))
+        if not isinstance(actor, str) or not actor.strip():
             raise ValueError("actor must not be empty")
         receipt = self._sign(
             DeletionAuditReceipt(
