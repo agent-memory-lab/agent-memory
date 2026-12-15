@@ -26,3 +26,15 @@ python -m pytest --tb=short -q -p no:cacheprovider -rs tests/test_v8_forget_sele
 ```bash
 python -m pytest -q tests/test_v8_forget_selector.py tests/test_v8_mvp.py tests/test_unified_memory.py tests/test_architecture.py packages/python-sdk/tests/test_forget_argument_validation.py
 ```
+
+## PostgreSQL 任务取消兼容性
+
+[全量 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/49490879515) 的双库 XML 共 8,702 项，有一项失败、一项 SQLite 不适用。这一轮的 PostgreSQL 提交前和提交后崩溃重放都通过。唯一失败来自任务取消的 SQL 绑定测试，其全分区分支仍同时提供非空 ID。独立运行原测试、不配置实时库时，复现 1 项失败、7 项通过、3 项跳过。
+
+保留原查询参数、作用域、状态过滤、载荷清除和身份不变的全部检查，定向分支继续使用含特殊字符的目标。全域分支只传空元组，另断言混用时请求构造直接失败。修复后在云端真实 PostgreSQL 和 SQLite 环境执行 MVP 与下列专项，22 项全部通过，无跳过。此结果仅覆盖专项，全量以新提交的 CI 为准。
+
+```bash
+python -m pytest -q packages/postgres/tests/test_job_forget_cancellation.py tests/test_v8_forget_selector.py
+```
+
+另一云端环境在未修改的集成基线上也复现了 4,097 条日志重放的 300 秒超时，单独按 V8-25c 跟踪。删除范围和互斥规则不因性能问题放宽。
