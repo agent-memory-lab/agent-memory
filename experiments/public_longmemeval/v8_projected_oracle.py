@@ -97,8 +97,7 @@ def audit_projected(root, candidates, matched, selections, scoring, *, manifest_
     replay, traced, paired = projected.freeze_projected(
         root, candidates, matched, manifest_sha256=manifest_sha256,
         complete_turn_groups=complete_turn_groups)
-    if frozen != replay:
-        raise ValueError("selection or input changed")
+    oracle.verify_frozen(frozen, replay)
     manifest, _, records = projection.load_blind_projection(root, manifest_sha256=manifest_sha256)
     gold, labels, clusters = load_scoring_projection(
         scoring, scoring_sha256=scoring_sha256, blind_sha256=manifest_sha256,
