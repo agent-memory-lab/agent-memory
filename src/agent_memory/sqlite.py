@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from itertools import product
+from itertools import batched, product
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -2718,70 +2718,68 @@ class SQLiteMemoryRepository:
             first = scrub_support(payload, event_ids)
             return scrub_transitions(payload, event_ids) or first
 
-        cleaned_rows = []
-        scrubbed_at = None
-        for original in rows:
-            row = dict(original)
-            payload = json.loads(row["payload_json"])
+        # Records above already enforce the tenant, namespace and live-state
+        # boundary. Read each history once, accumulating dependencies only
+        # *after* auxiliary support has been scrubbed from that snapshot.
+        # Retain serialized payloads only. Expanding every current record into
+        # Python objects at once would negate the bounded history read.
+        payloads = {r["record_id"]: r["payload_json"] for r in rows}
+        dependencies = {r["record_id"]: ({r["event_id"]}, set()) for r in rows}
+        contributions, needs_scrub, changed_ids = set(), set(), set()
+
+        def collect(record_id, snapshot):
+            sources, published = dependencies[record_id]
+            sources.update(self._admission_source_ids(snapshot))
+            if isinstance(snapshot.get("claim_id"), str):
+                published.add(snapshot["claim_id"])
+
+        for row in rows:
+            record_id = row["record_id"]
+            payload = json.loads(payloads[record_id])
+            if payload.get("contribution"):
+                contributions.add(record_id)
             if (payload.get("qualification") or payload.get("transitions")) and (
                 row["event_id"] not in event_ids
             ):
-                versions = connection.execute(
-                    "SELECT version,payload_json FROM admission_versions WHERE record_id=?",
-                    (row["record_id"],),
-                ).fetchall()
-                changed = scrub(payload)
-                for version in versions:
-                    past = json.loads(version["payload_json"])
-                    if scrub(past):
-                        changed = True
-                        connection.execute(
-                            "UPDATE admission_versions SET payload_json=? "
-                            "WHERE record_id=? AND version=?",
-                            (canonical_json(past), row["record_id"], version["version"]),
-                        )
-                if changed:
-                    scrubbed_at = scrubbed_at or self._admission_publication_time(
-                        connection, request.scope
-                    )
-                    row.update(
-                        payload_json=canonical_json(payload),
-                        version=row["version"] + 1,
-                        recorded_at=scrubbed_at,
-                    )
-                    connection.execute(
-                        "UPDATE admission_records SET payload_json=?,version=?,recorded_at=? "
-                        "WHERE record_id=?",
-                        (row["payload_json"], row["version"], scrubbed_at, row["record_id"]),
-                    )
-                    connection.execute(
-                        "INSERT INTO admission_versions "
-                        "(record_id,version,partition_key,payload_json,recorded_at) "
-                        "VALUES (?,?,?,?,?)",
-                        (
-                            row["record_id"],
-                            row["version"],
-                            row["partition_key"],
-                            row["payload_json"],
-                            scrubbed_at,
-                        ),
-                    )
-            cleaned_rows.append(row)
-        rows = cleaned_rows
-        dependencies = {}
-        for row in rows:
-            snapshots = [json.loads(row["payload_json"])]
-            snapshots.extend(json.loads(version["payload_json"]) for version in connection.execute(
-                "SELECT payload_json FROM admission_versions WHERE record_id = ?",
-                (row["record_id"],),
-            ).fetchall())
-            sources = {row["event_id"]}
-            published = set()
-            for snapshot in snapshots:
-                sources.update(self._admission_source_ids(snapshot))
-                if isinstance(snapshot.get("claim_id"), str):
-                    published.add(snapshot["claim_id"])
-            dependencies[row["record_id"]] = (sources, published)
+                needs_scrub.add(record_id)
+                if scrub(payload):
+                    changed_ids.add(record_id)
+                    payloads[record_id] = canonical_json(payload)
+            collect(record_id, payload)
+
+        for version in self._admission_dependency_versions(connection, payloads):
+            record_id = version["record_id"]
+            past = json.loads(version["payload_json"])
+            if record_id in needs_scrub and scrub(past):
+                changed_ids.add(record_id)
+                connection.execute(
+                    "UPDATE admission_versions SET payload_json=? "
+                    "WHERE record_id=? AND version=?",
+                    (canonical_json(past), record_id, version["version"]),
+                )
+            collect(record_id, past)
+
+        # New versions repeat the scrubbed current payload, already counted.
+        # Publish them only after paging through all pre-existing versions.
+        if changed_ids:
+            scrubbed_at = self._admission_publication_time(connection, request.scope)
+            for row in rows:
+                record_id = row["record_id"]
+                if record_id not in changed_ids:
+                    continue
+                payload_json = canonical_json(json.loads(payloads[record_id]))
+                version = row["version"] + 1
+                connection.execute(
+                    "UPDATE admission_records SET payload_json=?,version=?,recorded_at=? "
+                    "WHERE record_id=?",
+                    (payload_json, version, scrubbed_at, record_id),
+                )
+                connection.execute(
+                    "INSERT INTO admission_versions "
+                    "(record_id,version,partition_key,payload_json,recorded_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (record_id, version, row["partition_key"], payload_json, scrubbed_at),
+                )
         invalidated: set[str] = set()
         invalidated_slots: set[tuple[str, str]] = set()
         changed = True
@@ -2802,14 +2800,13 @@ class SQLiteMemoryRepository:
                     invalidated.add(row["record_id"])
                     # Without rebuilding from independent evidence, removing a later
                     # update must not silently resurrect an older value in this slot.
-                    if not json.loads(row["payload_json"]).get("contribution"):
+                    if row["record_id"] not in contributions:
                         invalidated_slots.add(slot)
                     claim_ids.update(published)
                     changed = True
         deleted_at = (
             self._admission_publication_time(connection, request.scope) if invalidated else None
         )
-        payload_by_id = {r["record_id"]: json.loads(r["payload_json"]) for r in rows}
         for record_id in invalidated:
             # Keep only terminal identity metadata so a stale worker cannot recreate this ID.
             connection.execute(
@@ -2819,17 +2816,33 @@ class SQLiteMemoryRepository:
                 """UPDATE admission_records
                    SET payload_json = ?, version = version + 1, recorded_at = ?
                    WHERE record_id = ?""",
-                (canonical_json(erased_payload(payload_by_id[record_id])), deleted_at, record_id),
+                (canonical_json(erased_payload(json.loads(payloads[record_id]))), deleted_at, record_id),
             )
         from .operations import sqlite_index
 
         sqlite_index.invalidate_records(connection, invalidated)
         return claim_ids
 
-    def _forget_sync(self, request: ForgetRequest) -> ForgetResult:
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            return self._forget_on_connection(connection, request)
+    @staticmethod
+    def _admission_dependency_versions(connection, record_ids):
+        """Bound both the SQL parameter count and history rows held during scrubbing."""
+        for ids in batched(record_ids, 128):
+            placeholders = ",".join("?" for _ in ids)
+            cursor = ()
+            while True:
+                after = " AND (record_id, version) > (?, ?)" if cursor else ""
+                # Finish the SELECT before the caller mutates payloads. The
+                # primary key is stable across updates in this write transaction.
+                page = connection.execute(
+                    "SELECT record_id, version, payload_json FROM admission_versions "
+                    f"WHERE record_id IN ({placeholders}){after} "
+                    "ORDER BY record_id, version LIMIT 257",
+                    (*ids, *cursor),
+                ).fetchall()
+                yield from page[:256]
+                if len(page) <= 256:
+                    break
+                cursor = (page[255]["record_id"], page[255]["version"])
 
     def _artifact_dependency_rows(
         self, connection, scope, identities=None, *, tombstones=False, lock=False, metadata_only=False

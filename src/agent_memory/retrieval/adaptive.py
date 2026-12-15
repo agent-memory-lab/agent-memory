@@ -6,9 +6,10 @@ QuestionViews, certify retrieved top-k, or turn an empty bundle into absence.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from inspect import iscoroutinefunction
+from typing import Any, Literal, Protocol
 
 from ..domain import Claim, MemoryBundle, MemoryQuery, MemoryScope
 from ..extensions.loader import LoadedPlugin
@@ -16,7 +17,8 @@ from ..extensions.registry import PluginKind
 from .bundle import BundleBudget
 from .diversity import DiversityBudget
 from .entity import EntityIndex, EntityReference, EntityRetrieverPlugin
-from .governed import CandidateGovernanceResolver, GovernedRecallPipeline
+from .governed import CandidateGovernanceResolver, GovernedRecallPipeline, RecallPipeline
+from .joint_packing import JointFocus
 from .parallel import ParallelRetrieverOrchestrator
 from .question_router import QuestionRouter
 from .scoped_lexical import ScopeIsolationError
@@ -28,13 +30,20 @@ class RetrievalNeeds:
 
     Entities normally add a candidate path. hard_entity_filter instead selects
     only that exactly bound path, excluding unbound lexical/dense candidates.
+    available preserves the original best-effort configuration. lexical and
+    hybrid require dedicated primary plugins and never infer intent from text.
+    joint_focus prioritizes intact event matches only on the governed path.
     """
 
     entities: tuple[EntityReference, ...] = ()
     temporal: bool = False
     hard_entity_filter: bool = False
+    primary: Literal["available", "lexical", "hybrid"] = "available"
+    joint_focus: JointFocus | None = None
 
     def __post_init__(self) -> None:
+        if self.joint_focus is not None and type(self.joint_focus) is not JointFocus:
+            raise TypeError("joint_focus must be a JointFocus")
         if (
             type(self.entities) is not tuple
             or len(self.entities) > 16
@@ -47,6 +56,10 @@ class RetrievalNeeds:
             raise ValueError("hard_entity_filter requires explicit entities")
         if self.hard_entity_filter and self.temporal:
             raise ValueError("hard entity and temporal intersection is unsupported")
+        if type(self.primary) is not str or self.primary not in ("available", "lexical", "hybrid"):
+            raise ValueError("primary must be available, lexical or hybrid")
+        if self.hard_entity_filter and self.primary != "available":
+            raise ValueError("hard entity filtering cannot be combined with a primary search")
 
 
 _DEFAULT_NEEDS = RetrievalNeeds()
@@ -155,6 +168,29 @@ class AdaptiveRetriever:
         self._snapshot_provider = snapshot_provider
         self._max_candidates = max_candidates
 
+    def as_recall_pipeline(
+        self,
+        *,
+        needs: RetrievalNeeds | None = None,
+        select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None = None,
+    ) -> RecallPipeline:
+        """Bind current-evidence retrieval for AgentMemory.recall and its final guard.
+
+        Use fixed needs or a trusted, pure synchronous host selector without I/O.
+        Registered facts and historical queries stay on the provider path.
+        Hard constraints cannot be represented on those bypass routes.
+        """
+        if self._router is not None:
+            raise ValueError("a registered question router requires answer()")
+        if select_needs is not None:
+            if needs is not None:
+                raise ValueError("provide either needs or select_needs")
+            if (not callable(select_needs) or iscoroutinefunction(select_needs)
+                    or iscoroutinefunction(select_needs.__call__)):
+                raise TypeError("select_needs must be synchronous")
+        fixed = _pipeline_needs(_DEFAULT_NEEDS if needs is None else needs)
+        return _AdaptiveRecallPipeline(self, fixed, select_needs)
+
     def plan(self, query: MemoryQuery, needs: RetrievalNeeds = _DEFAULT_NEEDS) -> RetrievalPlan:
         if not isinstance(query, MemoryQuery) or not isinstance(needs, RetrievalNeeds):
             raise TypeError("query and needs must be validated retrieval values")
@@ -169,15 +205,22 @@ class AdaptiveRetriever:
         reasons: list[str] = []
         # Native lexical + dense are the primary paths. Unrelated advertised
         # capabilities (including graph traversal) do not enable execution.
-        primary = () if needs.hard_entity_filter else ("lexical.search", "semantic.search")
+        primary = ("lexical.search", "semantic.search")
+        if needs.hard_entity_filter:
+            primary = ()
+        elif needs.primary == "lexical":
+            primary = ("lexical.search",)
         for capability in primary:
             matches = [
                 plugin for plugin in self._plugins if capability in plugin.manifest.capabilities
+                and (needs.primary == "available" or _dedicated(plugin, capability))
             ]
             if matches:
                 plugin = matches[0]
                 if plugin not in selected:
                     selected.append(plugin)
+            elif needs.primary != "available":
+                raise ValueError(f"{needs.primary} requires a dedicated {capability} plugin")
             else:
                 reasons.append(capability + "_unavailable")
         if needs.entities:
@@ -187,6 +230,7 @@ class AdaptiveRetriever:
                 if isinstance(plugin.instance, ExplicitEntityRetrieverPlugin)
                 and plugin.instance.scope == query.scope
                 and plugin.instance.entities == needs.entities
+                and (needs.primary == "available" or _dedicated(plugin, "entity.search"))
             ]
             if not matches:
                 raise ValueError(
@@ -202,6 +246,7 @@ class AdaptiveRetriever:
                 plugin
                 for plugin in self._plugins
                 if "temporal.bitemporal" in plugin.manifest.capabilities
+                and (needs.primary == "available" or _dedicated(plugin, "temporal.bitemporal"))
             ]
             if not matches:
                 raise ValueError("no temporal plugin supports the explicit temporal need")
@@ -246,6 +291,7 @@ class AdaptiveRetriever:
                 ),
                 bundle_budget=BundleBudget(max_items=query.limit, max_tokens=query.token_budget),
                 diversity_budget=DiversityBudget(max_items=query.limit),
+                joint_focus=needs.joint_focus,
             )
             # Host state has no authoritative entity-match label. Do not add
             # unbound state alongside a hard-constrained candidate path.
@@ -258,6 +304,7 @@ class AdaptiveRetriever:
                 "coverage": "partial",
                 "world_negative": False,
                 "adaptive_path": plan.path,
+                "adaptive_primary": needs.primary,
                 "adaptive_plugins": plan.plugin_names,
                 "adaptive_reasons": plan.reasons,
                 "adaptive_candidate_capacity": plan.candidate_capacity,
@@ -303,3 +350,37 @@ class AdaptiveRetriever:
             max_steps=max_steps,
         )
         return RegisteredQuestionResult(response)
+
+
+def _dedicated(plugin: LoadedPlugin, capability: str) -> bool:
+    # Plugin.retrieve has no mode selector. A mixed plugin cannot promise that
+    # e.g. lexical-only execution will avoid sending a query to its embedder.
+    family = capability.partition(".")[0]
+    return all(name.startswith(family + ".") for name in plugin.manifest.capabilities)
+
+
+def _pipeline_needs(needs: RetrievalNeeds) -> RetrievalNeeds:
+    if not isinstance(needs, RetrievalNeeds):
+        raise TypeError("recall pipeline requires RetrievalNeeds")
+    if needs.hard_entity_filter:
+        raise ValueError("hard entity filtering requires retrieve_partial()")
+    return needs
+
+
+@dataclass(frozen=True, slots=True)
+class _AdaptiveRecallPipeline:
+    """Internal candidate handoff. Only AgentMemory performs final delivery."""
+
+    retriever: AdaptiveRetriever
+    needs: RetrievalNeeds
+    select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None
+    requires_delivery_guard = True
+
+    async def retrieve(self, query: MemoryQuery, current_state: Sequence[Claim]) -> MemoryBundle:
+        if query.valid_at is not None or query.known_at is not None:
+            raise NotImplementedError("historical recall requires the native provider path")
+        needs = self.needs
+        if self.select_needs is not None:
+            needs = _pipeline_needs(self.select_needs(query))
+        result = await self.retriever.retrieve_partial(query, current_state, needs=needs)
+        return result.bundle
