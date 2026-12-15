@@ -22,7 +22,7 @@
     "experiments/public_longmemeval/v8_day_selection.py": "c5299ddbb6152625cbabbdd73268f99e35b5967f",
     "experiments/public_longmemeval/v8_preflight.py": "b9bc3ca2494e8f17c44ea7dccd475695d5428b75",
     "experiments/public_longmemeval/v8_selection.py": "b047dcc59d976d885a67f3ea696e010d194a188c",
-    "experiments/public_longmemeval/v8_window_oracle.py": "3e3c087f20cb13c53803101491ecaac00b156155",
+    "experiments/public_longmemeval/v8_window_oracle.py": "6e9987284c300a18e1f28b087f14d1aa0cf44fc2",
     "packages/mcp-server/src/agent_memory_mcp/cli.py": "273660151da652d3102efa5249ed61e155473135",
     "packages/mcp-server/tests/test_restore_cli.py": "f06f3475dfddfa19d590510799592d56e51d9ccc",
     "packages/postgres/migrations/026_restore_barrier.sql": "2c2e73d37b74a65628c72f0760203742789eb608",
@@ -113,7 +113,9 @@
     "tests/test_v8_restore_kernel_guard.py": "061821bea1aa0aa0722f4b2a35f95c196adab8ee",
     "tests/test_v8_restore_worker_guard.py": "19eb966e1bf2e2ccf3f8c7c9f39082daa03f5689",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
-    "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723"
+    "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
+    "experiments/public_longmemeval/v8_turn_groups.py": "826bfc6eac04f18ec4732e6b9d97c5d905e35fd1",
+    "experiments/public_longmemeval/tests/test_v8_turn_groups.py": "1b487adbd4c04ffedc0c5f291859fca12875ecc0"
   },
   "sha256": "3f8610536706de815543edd329a676fc2454f232597cf91df3f18822100485d5",
   "document_hashes": {
