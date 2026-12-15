@@ -1,0 +1,59 @@
+name: V8 development loss replay
+on:
+  push:
+    branches: [codex/v8-development-loss-replay]
+permissions:
+  contents: read
+concurrency:
+  group: v8-development-loss-replay
+  cancel-in-progress: false
+jobs:
+  development:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.ref == 'refs/heads/codex/v8-development-loss-replay'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PYTHONPATH: src
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build the 50-case blind bundle from pinned bytes and remove the source
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/v8"
+          python -m experiments.public_longmemeval.download_full
+          mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8/source.tmp"
+          python -m experiments.public_longmemeval.v8_development_replay project "$RUNNER_TEMP/v8"
+      - name: Verify historical candidates and both deliveries, then freeze ten selections
+        run: |
+          set -eu
+          umask 077
+          git diff --exit-code --quiet HEAD -- src experiments/public_longmemeval
+          python -m experiments.public_longmemeval.v8_development_replay freeze "$RUNNER_TEMP/v8"
+      - name: Reacquire pinned bytes after freezing and score development only
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/v8"
+          python -m experiments.public_longmemeval.download_full
+          mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8/source.tmp"
+          python -m experiments.public_longmemeval.v8_development_replay score "$RUNNER_TEMP/v8"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v8-development-loss-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/v8/export/metrics.json
+            ${{ runner.temp }}/v8/export/loss.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Discard temporary inputs
+        if: always()
+        run: |
+          rm -rf -- "${RUNNER_TEMP:?}/v8"
+          rm -f -- experiments/public_longmemeval/data/longmemeval_s_cleaned.{json,download}
