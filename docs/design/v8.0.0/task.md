@@ -8,6 +8,9 @@
 
 | ID | 批次 | 状态 | 验收范围与证据 |
 | --- | --- | --- | --- |
+| V8-23 | 01 写入 | 双库回归通过，真实误拒率待测 | [同引文值和模板](../../../tests/test_v8_claim_source_value.py)覆盖伪值、冲突、重试、重开和更正。离线评测记录版本、接纳数与拒绝原因。见[本批复现](phase-01-input-validation.md) |
+| V8-24 | 01 查询 | 双库回归通过，多语言召回待测 | [无可用词项](../../../tests/test_v8_empty_lexical_query.py)覆盖 SQLite 词法索引及双库当前与历史路径。保留空查询浏览、注册点读和显式状态。未更换分析器 |
+| V8-25 | 01 范围与回执 | [幂等已合入](https://github.com/agent-memory-lab/agent-memory/pull/60)，[互斥选择器](https://github.com/agent-memory-lab/agent-memory/pull/61)与[块授权](https://github.com/agent-memory-lab/agent-memory/pull/62)待验收 | 写入较宽范围的块后，从原会话发起删除。按宿主授权校验目标范围、共享写入、整域归档和输入上限。复读核对影响数、版本和恢复结果。检查同键异载荷冲突、失败回滚和无权时的信息隔离，区分逻辑擦除与介质清除 |
 | V8-22 | MVP 回放 | 双库功能回归通过 | [历史重启与 PR 回放](../../../tests/test_v8_mvp.py)和[双时态测试](../../../tests/test_bitemporal_claims.py)覆盖擦除、归档、重开、再次更正、部分来源清理和超限回滚。[本批记录](phase-01-replay-validation.json)包含分模块结果。真实业务对话效果待验。 |
 | V8-21 | MVP | 双库功能回归通过 | [可运行示例与双库契约](../../../tests/test_v8_mvp.py)核对更正、引文、跨分区隔离、回滚、重试、归档、擦除、授权与撤权。统计仅覆盖注册入口写入的更正来源。见[本批证据](phase-01-mvp-validation.json)。后续通过 V8-22 复核。 |
 | V8-04 | 01A | SQLite 通过 | 原生 SQLite 多轮预算、读取中擦除。正常交付和擦除阻断 2 例通过。 |
@@ -16,18 +19,21 @@
 | V8-13 | 01A | 显式启用 | 已接入零模型 Reader、宿主声明的依赖图、请求级证明。覆盖限额、循环依赖、缺少前提和证据撤回。证明禁止作为跨请求授权。 |
 | V8-05 | 01B | 部分实现 | [时间连接](../../../src/agent_memory/retrieval/temporal_join.py)和[身份连接](../../../src/agent_memory/retrieval/identity_join.py)仅覆盖受限场景。[Orion 注册事实回放](../../../tests/test_v8_orion.py)覆盖更正、幂等重放、跨会话隔离和擦除。仍需通用四时态编译及全输入隔离。 |
 | V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
-| V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 [#52 基线探针](https://github.com/agent-memory-lab/agent-memory/pull/52) 已合入并验证 5 个真实存储用例；[原生成对读取](../../../tests/test_v8_native_fact_pair.py) [#53](https://github.com/agent-memory-lab/agent-memory/pull/53) 已合入，双库新增 6 项全部通过（V8 386/386），验证同一事务读取两个完整字段及并发后刷新。本批增加同快照[原生来源身份校验](../../../tests/test_v8_registered_source_origin.py)，待 CI 验证；区分普通事实 literal_value 与注册写入的真实字段绑定。尚未接入联合日期作答和最终证明。 |
+| V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 [#52 基线探针](https://github.com/agent-memory-lab/agent-memory/pull/52) 已合入并验证 5 个真实存储用例；[原生成对读取](../../../tests/test_v8_native_fact_pair.py) [#53](https://github.com/agent-memory-lab/agent-memory/pull/53) 已合入，双库新增 6 项全部通过（V8 386/386），验证同一事务读取两个完整字段及并发后刷新。[#54](https://github.com/agent-memory-lab/agent-memory/pull/54) 已合入同快照[原生来源身份校验](../../../tests/test_v8_registered_source_origin.py)，区分普通事实 literal_value 与注册写入的真实字段绑定。联合日期作答和最终证明另见 [#55](https://github.com/agent-memory-lab/agent-memory/pull/55)，仍待集成验收。 |
 | V8-16 | 01C、01G | 双后端清单子集 | [共享规则](../../../src/agent_memory/retrieval/census.py)与[PG 清单测试](../../../tests/test_v8_postgres_census.py)覆盖显式来源、半开窗、空父分区、同值重建与预算。受审[身份索引](../../../tests/test_v8_identity_epoch.py)仍限 SQLite。 |
 | V8-17 | 01C、01D、01G | 双后端受限登记 | [SQLite](../../../src/agent_memory/retrieval/sqlite_census_delivery.py) 与 [PG](../../../packages/postgres/src/agent_memory_postgres/census.py) 对单项计数或空结果执行准备与提交。并发、撤权重授、失效票据、丢确认、重试均已覆盖。外部授权和自由文本交付待验收。 |
 | V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
 | V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
 | V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
-| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，待核对授权与回执 |
+| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。跨范围块删除见上项 |
 
 ## 02—04　质量、成本与迁移
 
 | ID | 阶段 | 状态 | 交付与验收 |
 | --- | --- | --- | --- |
+| V8-26 | 02 准备 | [开发集首轮回放](https://github.com/agent-memory-lab/agent-memory/actions/runs/49488725920)通过，12 题可装下未选齐 | 按[计划](plan.md)生成 L0 存储检查和 L1 至 L5 逐题记录。追踪 50 题的分母、首个失败点、多原因、未知和拒答。先核对 50 组候选、100 组交付，再对照可行上界和实际 Reader 输入 |
+| V8-27 | 02—03 模型适配 | [普通抽取](phase-02-chat-claims.md)与 [Reader 整包计数](phase-02-reader-profile.md)已接通，真实模型待验收 | ModelProfile、能力声明和任务回执先接本地模型与兼容网关。校验真实或估算计数、输出预留、结构化失败、超时及费用。相同输入逐模型报告抽取 F1、格式成功率、回答和拒答、P95 与成本 |
+| V8-28 | 02 召回对照 | [四路离线工具](https://github.com/agent-memory-lab/agent-memory/pull/63)合成用例通过，真实向量待验收 | 复用 V8-08 的索引身份与撤权校验。分离独立召回和重排，比较单通道与融合。核对新增命中、挤出、跨语言与历史正确率、迁移回退。未证明净收益前保持现有默认配置 |
 | V8-01 | 02 准备 | 对照复现，账本待核 | [初次预检](phase-02-preflight.json)后核实原始数据和无标签输入。50/50 组候选与 100/100 组交付匹配。保留[独立校验](../../../experiments/public_longmemeval/v8_selection.py)，不启用付费评测。 |
 | V8-02 | 02 | 开发集回放，效果待验收 | [可行上界与五组消融](phase-02-window-replay.md)表明 12 道题在现有预算内可交齐。交替选证使 35/44 题证据齐全，但知识更新题出现退化，较 BM25 的配对区间跨零。先核验候选再分配预算已通过合成日期冲突反例。真实来源选择与 Reader 待验收，默认策略不变。 |
 | V8-03 | 03 | 部分实现 | 现有按轮预算、准入和无进展恢复。仍需与单轮、固定多轮在同一全局预算比较正确率、调用和 P95。 |
@@ -36,6 +42,8 @@
 | V8-10 | 04 | 待实施 | 先回放，后分开测试技能、写入蒸馏、检索 GRPO 和动态记忆向量。越权动作不可选，版本可停用、删除后可重建。 |
 | V8-20 | 04 | 待实施 | 冻结历史对与无关变化对照。分别测成对记忆、成对行动、误翻转和净收益，按用户、任务族、时间和工具版本留出。 |
 | V8-09 | 02—04 | 待独立验收 | 同协议比较 BM25、Hindsight、Mem0、Graphiti 与强基线。记录 LongMemEval、LoCoMo、BEAM 两档原分、成本、P95。97% 和 60% 是目标。 |
+
+截至本次复核，V8-02 的[完整发言分组 #56](https://github.com/agent-memory-lab/agent-memory/pull/56)、[盲选隔离 #57](https://github.com/agent-memory-lab/agent-memory/pull/57)及[跨窗顺序和汉字选证 #58](https://github.com/agent-memory-lab/agent-memory/pull/58)为独立草案。各自核验后再按最新集成基线重算摘要，不计入当前默认能力。
 
 ## 登记规则
 

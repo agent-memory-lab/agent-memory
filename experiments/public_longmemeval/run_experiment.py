@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from experiments.public_longmemeval.core import core_identity, input_identity
-from experiments.public_longmemeval.extraction import ClaimGenerator, chunks
+from experiments.public_longmemeval.extraction import SOURCE_BOUND_VERSION, ClaimGenerator, chunks
 from experiments.public_longmemeval.reader_context import (
     CORE_TOKEN_BUDGET, CORE_ITEM_LIMIT, LEGACY_CONTEXT_BYTES, ReaderContextError,
     core_reader_context, legacy_reader_context, legacy_pack, reader_contract,
@@ -62,7 +62,8 @@ def verify(reader_version='v2', packing_version='v2', *, source_bound_claims=Fal
     return record,query,{'sessions':len(record['sessions']),'turns':sum(len(s['turns']) for s in record['sessions']),
                         'extraction_calls':parts,'answer_calls':answer_calls,'max_calls_needed':parts+answer_calls,'core_identity':identity,'input_artifacts':inputs,
                         'dataset_revision':manifest['dataset_revision'],'reader_contract':contract, 'evidence_budget_mode':evidence_budget_mode,
-                        'packing_contract':packing,'source_bound_claims':source_bound_claims}
+                        'packing_contract':packing,'source_bound_claims':source_bound_claims,
+                        'extraction_version':SOURCE_BOUND_VERSION if source_bound_claims else 'trajectory-claims-v1'}
 
 def pack(memories):
     """Compatibility alias for the legacy raw baseline; native delivery uses v2."""
@@ -83,13 +84,14 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
     memory=UnifiedMemory(build_local_kernel(database,packing_version=packing_version,extractor=GeneratedTrajectoryClaimExtractor(generator,
         provider='openai-compatible-user-selected',model=client.model,
         event_types=('user.message','agent.model.completed','agent.tool.completed'),fail_open=False,
-        require_source_quote=source_bound_claims)),
+        require_source_quote=source_bound_claims, prompt_version=plan['extraction_version'])),
         MemoryScope('public-longmemeval-real',user_id=record['case_id'],session_id='one-question'),
         journal=SQLiteDeletionJournal(str(database)+'.deletions.db'),sanitizer=CaptureSanitizer(redact_builtin=False))
     result={'status':'running','evidence_class':'real_public_dataset_user_run','official_score_equivalent':False,
       'case_id':query['case_id'],'question':query['question'],'question_date':query['question_date'],
       'input_artifacts':plan['input_artifacts'],'protocol':plan,'runner_sha256':sha(Path(__file__)),'model':client.model,'embedding_mode':'default-no-embedding',
       'core_recall_estimated_token_budget':CORE_TOKEN_BUDGET,'arms':{},'events_completed':0,'extraction_seconds':None,'provider_event_source_map':{},'provider_event_metadata':{},
+      'extraction_rejections':{},'extraction_claims_accepted':0,
       'purpose':'Single selected development case diagnostic; not a representative accuracy estimate'}
     start=time.monotonic(); initialized=False
     def checkpoint():
@@ -158,6 +160,12 @@ async def experiment(client, output, *, reader_version='v2', packing_version='v2
             for i,c in enumerate(chunks('\n'.join(t['role']+': '+t['content'] for t in s['turns']))):
                 capture=await adapter.add(RawInteraction(s['source_id']+f'-part-{i:03d}','user',c,datetime.fromisoformat(s['occurred_at'])))
                 if not capture.provider_event_id: raise RuntimeError('Core returned no provider event identifier')
+                if capture.extraction is None:
+                    raise RuntimeError('Missing extraction diagnostic')
+                result['extraction_claims_accepted'] += capture.extraction.accepted_count
+                reasons = result['extraction_rejections']
+                for rejection in capture.extraction.rejections:
+                    reasons[rejection.reason] = reasons.get(rejection.reason, 0) + rejection.count
                 result['provider_event_source_map'][capture.provider_event_id]=s['source_id']
                 result['provider_event_metadata'][capture.provider_event_id] = {
                     'source_id':s['source_id'], 'occurred_at':s['occurred_at'],
