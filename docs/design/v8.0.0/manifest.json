@@ -18,7 +18,7 @@
     "examples/v8_joint_recall.py": "9172bc767b8f9782ee18ffb80c3e556a402cb8d7",
     "examples/v8_mvp.py": "5218fa37408b15f8edc05e5e39c13d4ad9d7826c",
     "examples/v8_runtime.py": "c32869776daaae1952d40c837f01fc8b4df7da1b",
-    "examples/v8_sqlite_semantic.py": "3aafa44020afe733400c7a39c8a5c548c6e4917a",
+    "examples/v8_sqlite_semantic.py": "88f0b9ba2ae854ab71f5dc86da4cce079102e74a",
     "experiments/public_longmemeval/question_packing_replay.py": "7caeaba26d422a95dee7b9027af23f288ffc59f7",
     "experiments/public_longmemeval/tests/test_v8_day_selection.py": "6049ae0775ec3bbe2d774827e2294f7228d032cd",
     "experiments/public_longmemeval/tests/test_v8_policy_replay.py": "2767bc86652f18db704dffcf48d85d6d3bf01482",
@@ -98,7 +98,7 @@
     "src/agent_memory/retrieval/sqlite_census_revisions.py": "5357818e0d65b3b38c09062aeb8ac445994c8157",
     "src/agent_memory/retrieval/sqlite_fact_lookup.py": "e107b02ab0a5840869eed27eaa3b19db496f492e",
     "src/agent_memory/retrieval/sqlite_identity_guard.py": "49b70d64e62d194a9017637989223e9f0cadaffb",
-    "src/agent_memory/retrieval/sqlite_semantic.py": "f1293c1dcb5e91a44bc857d502e137d18e2c8aaf",
+    "src/agent_memory/retrieval/sqlite_semantic.py": "3db0687c696829860018cc83e7650dbd36a0d06b",
     "src/agent_memory/retrieval/temporal_history.py": "67af52b1e0f225510ccf3f31e25d41d5860ff877",
     "src/agent_memory/retrieval/temporal_join.py": "cc15cfbd9db9d4b9266746237acd1bb1b888583f",
     "src/agent_memory/runtime.py": "5ab10759aa5b75bbf1b710fffe8618cc23fdca4f",
@@ -145,7 +145,7 @@
     "tests/test_v8_restore_worker_guard.py": "19eb966e1bf2e2ccf3f8c7c9f39082daa03f5689",
     "tests/test_v8_runtime_spine.py": "adf03da8c535148f84fbf9553025dcedce441d4e",
     "tests/test_v8_sqlite_dependency_queries.py": "8b6d31d4b2114755366f5f22241aaaad4dbf80df",
-    "tests/test_v8_sqlite_semantic.py": "c168522d5ff684e53a39b0bd65b970a124987181",
+    "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
     "experiments/public_longmemeval/extraction.py": "5ae8f2a782f58c231264911240d72bb7bdc827ec",
@@ -161,7 +161,10 @@
     "tests/test_v8_chat_claims.py": "20d554516754565567a3402f5d3b8b7daf726cd3",
     "tests/test_v8_claim_source_value.py": "a16ced50454aac0a611c55ab146676ac5ee46f11",
     "tests/test_v8_empty_lexical_query.py": "679b3d0ff35eb964cc69755f630654563dd9188d",
-    "tests/test_v8_reader_profile.py": "7bec90eb7566d8aca21b8d828117091dd151057d"
+    "tests/test_v8_reader_profile.py": "7bec90eb7566d8aca21b8d828117091dd151057d",
+    "pyproject.toml": "535c75755432e94303f428d781d90fee38460c9c",
+    "src/agent_memory/retrieval/semantic_scan.py": "924434f922a24de5d1141fca9abd668c2bf2b939",
+    "tests/test_v8_semantic_scan.py": "201aaf1a024ec429fc72a2f7739d86c67a70eb72"
   },
   "sha256": "759dd00eeac8a00cd73ae6f40637758bc63c794c85f7c83b705268dc6fd83a01",
   "document_hashes": {
@@ -196,8 +199,8 @@
     "docs/design/v8.0.0/requirements.md": "0a6a9cb2954268041d5fc53564ac5f3efa5537a0635073086f31d6388bc11b0a",
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
-    "docs/design/v8.0.0/sqlite-semantic-n03.md": "287d5c50b79183ce0fadd7b4a4f00da482b164202f37d2a561a7ed002b3b2b59",
-    "docs/design/v8.0.0/task.md": "eeb36242b6774a40274640cc8a15ad61b391980ceae98ad47b8c78b4d375f194",
+    "docs/design/v8.0.0/sqlite-semantic-n03.md": "596413ed2ecae9cc2067ecebeb9c8bd58533c204aaca9e201768a4e7fae4345c",
+    "docs/design/v8.0.0/task.md": "a8db7b55285e52a5215ff9fc1319db70d5855017306806ced3093b81a7f1187e",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
@@ -228,6 +231,12 @@
   "sqlite_semantic_baseline": {
     "implementation_commit": "a543d100a47d5cead545516788a68141cdc8beda",
     "base": "5b371560603cecd296fd5cd72b91344d276257da",
+    "validation": "sqlite-semantic-n03.md",
+    "opt_in": true
+  },
+  "sqlite_semantic_batch": {
+    "implementation_commit": "206fd8aeb2d0c994aeab4f72f17fbc505b28603d",
+    "base": "b2bf1f64c55cccde8f6425f41c9e7933ba3cc1c6",
     "validation": "sqlite-semantic-n03.md",
     "opt_in": true
   }
