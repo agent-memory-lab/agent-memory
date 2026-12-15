@@ -42,6 +42,40 @@ class TestRunner(unittest.TestCase):
             with patch.object(runner, "ROOT", root), patch.object(evaluate, "ROOT", root):
                 self._exercise_core(5, 1)
 
+    def test_source_bound_run_records_version_and_unverified_values(self):
+        class Client:
+            model = "OFFLINE-MOCK-NOT-BENCHMARK"
+
+            def __init__(self):
+                self.receipts = []
+
+            async def chat(self, prompt, phase, **kw):
+                self.receipts.append({"phase": phase, "mock": True})
+                if phase == "extraction":
+                    self.prompt = prompt
+                    quote = "The fictional test robot stores a blue cube."
+                    return json.dumps({"claims": [
+                        dict(key=key, text=quote, value=value, modality="asserted", confidence=1)
+                        for key, value in (("color", "blue"), ("size", "huge"))
+                    ]})
+                return "Mock answer"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_smoke(root)
+            client = Client()
+            with patch.object(runner, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.verify()[2]["extraction_version"], "trajectory-claims-v1")
+                result = asyncio.run(runner.experiment(client, root / "run", source_bound_claims=True))
+            self.assertEqual(result["protocol"]["extraction_version"], "quoted-claim-literal/2")
+            self.assertIn("Copy value verbatim from that same text.", client.prompt)
+            self.assertEqual(result["extraction_claims_proposed"], 2)
+            self.assertEqual(result["extraction_claims_meeting_confidence_threshold"], 2)
+            self.assertEqual(result["extraction_rejections"], {"source_value_unverified": 1})
+            self.assertEqual(result["extraction_claims_accepted"], 1)
+            self.assertEqual(result["persisted_claims"], 1)
+            self.assertEqual(len(client.receipts), 5)
+
     def _exercise_core(self, expected_calls, expected_events):
         class Client:
             model='OFFLINE-MOCK-NOT-BENCHMARK'

@@ -22,10 +22,11 @@ class PendingMemoryDeletion(RuntimeError):
 
 
 class _ExactExtractor:
-    def __init__(self, generator, *, claim_key_aliases=None, require_source_quote=False):
+    def __init__(self, generator, *, claim_key_aliases=None, require_source_quote=False,
+                 claim_value_templates=None):
         self.extractor = GeneratedTrajectoryClaimExtractor(
             generator, fail_open=False, claim_key_aliases=claim_key_aliases,
-            require_source_quote=require_source_quote,
+            require_source_quote=require_source_quote, claim_value_templates=claim_value_templates,
         )
 
     async def extract(self, event):
@@ -151,13 +152,15 @@ class UnifiedMemory(RecoveryOperations):
               recovery_path=None, retrieval_probe=None, compressor=None,
               compression_validator=None, token_counter=None, recovery_store=None,
               strategy_registry=None, recoverable_compression=False,
-              claim_key_aliases=None, require_source_quote=False):
+              claim_key_aliases=None, require_source_quote=False, claim_value_templates=None):
         if type(recoverable_compression) is not bool:
             raise ValueError("recoverable_compression must be boolean")
-        if generator is None and (claim_key_aliases is not None or require_source_quote):
+        if generator is None and (claim_key_aliases is not None or require_source_quote
+                                  or claim_value_templates is not None):
             raise ValueError("claim extraction settings require a generator")
         extractor = (_ExactExtractor(generator, claim_key_aliases=claim_key_aliases,
-                                     require_source_quote=require_source_quote)
+                                     require_source_quote=require_source_quote,
+                                     claim_value_templates=claim_value_templates)
                      if generator is not None else None)
         kernel = build_local_kernel(path, extractor=extractor)
         recovery = source_recovery = None

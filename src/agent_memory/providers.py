@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 from math import fsum, isfinite
 
+from .claim_binding import source_templates, supports_value
 from .domain import ClaimDraft, MemoryEvent, MemoryItem, MemoryQuery, Provenance, ScopeLevel
 from .extraction_result import (
     ExtractionDiagnostic,
@@ -267,6 +268,7 @@ class GeneratedTrajectoryClaimExtractor:
         fail_open: bool = True,
         claim_key_aliases: Mapping[str, str] | None = None,
         require_source_quote: bool = False,
+        claim_value_templates: Mapping[str, str] | None = None,
     ) -> None:
         if type(minimum_confidence) not in (int, float) or not 0.0 <= minimum_confidence <= 1.0:
             raise ValueError("minimum_confidence must be between 0 and 1")
@@ -281,6 +283,7 @@ class GeneratedTrajectoryClaimExtractor:
             raise ValueError("claim_key_aliases must map aliases directly to ordinary canonical keys")
         if type(require_source_quote) is not bool:
             raise ValueError("require_source_quote must be a boolean")
+        self._value_templates = source_templates(claim_value_templates, require_source_quote)
         self._claim_key_aliases = aliases
         self._require_source_quote = require_source_quote
         self._generator = generator
@@ -326,10 +329,10 @@ class GeneratedTrajectoryClaimExtractor:
             if not self._fail_open:
                 raise ExtractionFormatError(diagnostic)
             return ExtractionReport((), diagnostic)
-        accepted: list[ClaimDraft] = []
+        candidates: list[tuple[int, ClaimDraft]] = []
         rejected = []
         malformed = False
-        alias_slots = defaultdict(list)
+        checked_slots = defaultdict(list)
         for index, raw in enumerate(generated[: self._max_claims]):
             modality = None
             if self._require_source_quote and isinstance(raw, Mapping):
@@ -360,33 +363,34 @@ class GeneratedTrajectoryClaimExtractor:
                 rejected.append(ExtractionRejection(index, "scope_unavailable"))
                 continue
             canonical_key = self._claim_key_aliases.get(draft.key, draft.key)
-            if canonical_key in self._claim_key_aliases.values():
-                alias_slots[draft.scope_level, canonical_key].append((index, draft.value))
-            accepted.append(
-                replace(
-                    draft,
-                    key=canonical_key,
-                    provenance=Provenance(
-                        source_event_ids=(event.id,),
-                        extractor=type(self).__name__,
-                        provider=self._provider,
-                        model=self._model,
-                        prompt_version=self._prompt_version,
-                        source_uri=event.source_uri,
-                    ),
-                )
-            )
+            if self._require_source_quote or canonical_key in self._claim_key_aliases.values():
+                checked_slots[draft.scope_level, canonical_key].append(draft.value)
+            candidates.append((index, replace(draft, key=canonical_key)))
         ambiguous = {
-            slot for slot, values in alias_slots.items()
-            if any(type(value) is not type(values[0][1]) or value != values[0][1]
-                   for _, value in values[1:])
+            slot for slot, values in checked_slots.items()
+            if any(type(value) is not type(values[0]) or value != values[0]
+                   for value in values[1:])
         }
-        if ambiguous:
-            # One source can mention a former and a current value. Do not let
-            # generator order choose the winner for a host-declared single slot.
-            accepted = [draft for draft in accepted if (draft.scope_level, draft.key) not in ambiguous]
-            rejected.extend(ExtractionRejection(index, "ambiguous_claim_key")
-                            for slot in sorted(ambiguous) for index, _ in alias_slots[slot])
+        accepted = []
+        for index, draft in candidates:
+            # Never turn conflicting values into a winner by filtering
+            # the unsupported member first. Preserve the original row index.
+            if (draft.scope_level, draft.key) in ambiguous:
+                rejected.append(ExtractionRejection(index, "ambiguous_claim_key"))
+                continue
+            if self._require_source_quote and not supports_value(
+                event.content, draft, self._value_templates,
+            ):
+                rejected.append(ExtractionRejection(index, "source_value_unverified"))
+                continue
+            accepted.append(replace(draft, provenance=Provenance(
+                source_event_ids=(event.id,),
+                extractor=type(self).__name__,
+                provider=self._provider,
+                model=self._model,
+                prompt_version=self._prompt_version,
+                source_uri=event.source_uri,
+            )))
         if len(generated) > self._max_claims:
             rejected.append(
                 ExtractionRejection(
