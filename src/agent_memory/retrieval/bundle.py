@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Sequence
 
+from .candidate_identity import citation_proof
 from .fusion import FusedCandidate
+from .joint_packing import JointFocus
 from .diversity import DiversityBudget, DiversityTrace
 from ..domain import (
     Citation,
@@ -78,6 +80,7 @@ def pack_memory_bundle(
     policy_version: str = "candidate-policy-v1",
     diversity_budget: DiversityBudget | None = None,
     bound_current_state: bool = False,
+    joint_focus: JointFocus | None = None,
 ) -> PackedMemoryBundle:
     """Pack candidates without truncating individual memory text or provenance.
 
@@ -129,7 +132,19 @@ def pack_memory_bundle(
     kind_counts: dict[MemoryKind, int] = {}
     source_counts: dict[str, int] = {}
     duplicate_drops = kind_drops = source_drops = 0
-    for candidate in sorted(candidates, key=lambda value: (-value.score, value.item.id)):
+    ranked = sorted(candidates, key=lambda value: (-value.score, value.item.id))
+    if joint_focus is not None:
+        if type(joint_focus) is not JointFocus:
+            raise TypeError("joint_focus must be a JointFocus")
+        slots = limits.max_items
+        if diversity_budget is not None:
+            slots = min(slots, diversity_budget.max_items,
+                        diversity_budget.max_per_kind.get(MemoryKind.EVENT, 0))
+        ranked = joint_focus.prioritize(
+            ranked, tokens=limits.max_tokens - state_tokens,
+            characters=limits.max_characters - state_chars, slots=slots, estimate=_token_estimate,
+        )
+    for candidate in ranked:
         if not isinstance(candidate, FusedCandidate):
             raise TypeError("all candidates must be FusedCandidate values")
         if diversity_budget is not None and candidate.item.id in seen_ids:
@@ -191,6 +206,24 @@ def pack_memory_bundle(
         characters += item_chars
         tokens += item_tokens
 
+    joint_metadata = {}
+    if joint_focus is not None:
+        # Restore event chronology without changing cross-kind priority, scores
+        # or the evidence set. The delivery guard filters these exact proofs.
+        pairs = list(zip(included, citations, strict=True))
+        events = iter(sorted(
+            (pair for pair in pairs if pair[0].kind is MemoryKind.EVENT),
+            key=lambda pair: (pair[0].occurred_at, pair[0].id),
+        ))
+        pairs = [next(events) if item.kind is MemoryKind.EVENT else (item, cite)
+                 for item, cite in pairs]
+        included = [item for item, _ in pairs]
+        citations = [cite for _, cite in pairs]
+        joint_metadata = {
+            "joint_packing": "event-focus/1",
+            "citation_spans": tuple(citation_proof(item, cite.source_event_ids)
+                                    for item, cite in pairs),
+        }
     relevant = tuple(
         value
         for value in included
@@ -215,6 +248,7 @@ def pack_memory_bundle(
         citations=tuple(citations),
         token_estimate=tokens,
         retrieval_metadata={
+            **joint_metadata,
             "policy_version": policy_version,
             "considered_count": trace.considered_count,
             "included_count": trace.included_count,
