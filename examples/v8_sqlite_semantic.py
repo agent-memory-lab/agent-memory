@@ -7,6 +7,7 @@ import asyncio
 import math
 import random
 import statistics
+from dataclasses import replace
 import tempfile
 import time
 from pathlib import Path
@@ -27,7 +28,40 @@ class SyntheticEncoder:
         return [random.Random(text).choices((-1.0, 1.0), k=384) for text in texts]
 
 
-async def run(db, *, concurrent=False):
+async def compare(index, rows, encoder):
+    # For equal-magnitude signed coordinates the exact ranking is Hamming distance.
+    def bits(vector):
+        return sum(1 << i for i, x in enumerate(vector) if x > 0)
+
+    corpus = {key: bits(random.Random(t).choices((-1, 1), k=384)) for key, t in rows.items()}
+    queries = await encoder.embed([f"held out {i}" for i in range(64)])
+    expected = []
+    for query in queries:
+        mask = bits(query)
+        expected.append(sorted(rows, key=lambda k: ((mask ^ corpus[k]).bit_count(), k))[:8])
+
+    async def check(engine, i):
+        start = time.perf_counter()
+        result = await engine.search(queries[i], engine.scope, limit=8)
+        elapsed = 1000 * (time.perf_counter() - start)
+        if [r.item.id for r in result] != expected[i]:
+            raise AssertionError(f"top-8 mismatch for query {i}")
+        return elapsed
+
+    for size in (None, 32):
+        engine = replace(index, vector_batch_size=size)
+        await check(engine, 0)
+        for parallel in (1, 8, 32):
+            samples = []
+            for start in range(0, len(queries), parallel):
+                samples.extend(await asyncio.gather(
+                    *(check(engine, j) for j in range(start, start + parallel))
+                ))
+            print(len(rows), size or "scalar", parallel, round(statistics.median(samples), 2),
+                  round(sorted(samples)[60], 2), sum(x > 2000 for x in samples), flush=True)
+
+
+async def run(db, *, concurrent=False, compare_scans=False):
     repo = SQLiteMemoryRepository(db)
     scope = MemoryScope("private", session_id="test")
     encoder = SyntheticEncoder()
@@ -43,6 +77,9 @@ async def run(db, *, concurrent=False):
                     await uow.append_event(MemoryEvent(scope, "agent.memory", text, id=identity))
             await index.index_events(batch, encoder)
             rows.update(batch)
+        if compare_scans:
+            await compare(replace(index, repository=SQLiteMemoryRepository(db)), rows, encoder)
+            continue
         query, = await encoder.embed(("unseen query",))
         # Independent ordering oracle over raw, equal-norm vectors.
         expected = sorted(rows, key=lambda key: (
@@ -72,7 +109,13 @@ async def run(db, *, concurrent=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--concurrent", action="store_true")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--concurrent", action="store_true")
+    options.add_argument("--compare", action="store_true",
+                         help="64 distinct queries, scalar then dense extra, 1/8/32 concurrency")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
-        asyncio.run(run(Path(root) / "memory.db", concurrent=args.concurrent))
+        if args.compare:
+            print("events batch concurrency p50_ms p95_ms above_2s")
+        asyncio.run(run(Path(root) / "memory.db", concurrent=args.concurrent,
+                        compare_scans=args.compare))

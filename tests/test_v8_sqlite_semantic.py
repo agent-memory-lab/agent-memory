@@ -8,6 +8,7 @@ from test_governed_recall_integration import TrustedResolver
 from agent_memory import (
     AgentMemory, MemoryScope, PluginContext, PluginKind, PluginLoader, PluginResourceLimits,
 )
+from agent_memory.domain import MemoryQuery
 from agent_memory.operations import sqlite_restore_state
 from agent_memory.operations.retention import RetentionError
 from agent_memory.retrieval.adaptive import AdaptiveRetriever, RetrievalNeeds
@@ -45,7 +46,8 @@ async def setup(db):
     return index, docs
 
 
-def test_restart_independent_hybrid_recall_deduplication_and_native_erasure(tmp_path):
+@pytest.mark.parametrize("batch_size", [None, 32])
+def test_restart_independent_hybrid_recall_deduplication_and_native_erasure(tmp_path, batch_size):
     async def run():
         db = tmp_path / "memory.db"
         index, docs = await setup(db)
@@ -53,7 +55,7 @@ def test_restart_independent_hybrid_recall_deduplication_and_native_erasure(tmp_
         assert await index.index_events(docs, enc) == 2
         first = next(iter(docs))
         repo = SQLiteMemoryRepository(db)
-        fresh = SQLiteSemanticIndex(repo, SCOPE, SPEC, "g1")
+        fresh = SQLiteSemanticIndex(repo, SCOPE, SPEC, "g1", vector_batch_size=batch_size)
         assert (await fresh.describe()).state is SemanticIndexState.READY
         assert (await fresh.search((2, 0), SCOPE, limit=1))[0].item.id == first
         loader = PluginLoader(core_version="0.1.0")
@@ -86,7 +88,12 @@ def test_restart_independent_hybrid_recall_deduplication_and_native_erasure(tmp_
                     assert fallback.retrieval_metadata["coverage"] == "partial"
                     assert not fallback.retrieval_metadata["world_negative"]
                     await fresh.initialize()
+                    query = MemoryQuery(SCOPE, "car", limit=1)
+                    selected = await pipeline.retrieve(query, ())
+                    assert selected.relevant_memories[0].id == first
                     await memory.forget(memory_ids=[first], erase=True)
+                    guarded = await memory._provider.guard_pipeline_delivery(query, selected)
+                    assert not guarded.relevant_memories and not guarded.citations
                     after = await memory.recall("car")
                     assert first not in [m.id for m in after.relevant_memories]
                     assert all(first not in c.source_event_ids for c in after.citations)
