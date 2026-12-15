@@ -1,8 +1,24 @@
 # 修订 11 · 运行时验证记录
 
-2026-12-15　|　[基线 cf8059a1](https://github.com/agent-memory-lab/agent-memory/commit/cf8059a19c3b14173ae9b3af15eed6faccb0d230) · [实现 a83bdc0b](https://github.com/agent-memory-lab/agent-memory/commit/a83bdc0bdc25a8cfe72953ef6f2839e316817161) · [PR #64](https://github.com/agent-memory-lab/agent-memory/pull/64)
+2026-12-15　|　[基线 cf8059a1](https://github.com/agent-memory-lab/agent-memory/commit/cf8059a19c3b14173ae9b3af15eed6faccb0d230) · [实现 a3b4dbfe](https://github.com/agent-memory-lab/agent-memory/commit/a3b4dbfeedea9dbab4427376021c0c2b67a3576a) · [PR #64](https://github.com/agent-memory-lab/agent-memory/pull/64)
 
-## 双库开发回归
+## 长期页面兼容修正
+
+早期扩展回归没有包含完整的页面补丁套件。全仓 CI 发现 7 项 SQLite 失败。原因是对空结果和时间变化强制分配新内容 ID，连带使不相关的旧页面区块失效。
+
+a3b4dbfe 拆开授权连续性、重算和内容去重。过期或负面结论不能直接沿用，重新核算后，若相关分组签名、来源、结构与值一致，可保持相同内容 ID，签发新证书并记录完整重算。授权出现间隙时，在加载旧内容前阻断复用。原有页面测试均保留。
+
+在禁用 PostgreSQL 测试连接时，下列第一组 38 项通过、38 项跳过，包含原 7 项失败。第二组 113 项通过，61 项按后端过滤。修正后的双库和全仓结果按提交记录在 [PR #64](https://github.com/agent-memory-lab/agent-memory/pull/64)。
+
+```bash
+python3.13 -m pytest -q tests/test_question_page_patches_v7.py tests/test_v8_question_refresh.py
+python3.13 -m pytest -q tests/test_question_delta_v7.py tests/test_question_proof_reuse_v7.py \
+  tests/test_question_page_validation_v7.py tests/test_question_snapshot_security_v7.py \
+  tests/test_question_runtime_v7.py tests/test_question_shared_inputs_v7.py \
+  tests/test_question_dependencies_v7.py -k 'not postgres'
+```
+
+## 修正前的双库开发回归
 
 Python 3.13，SQLite 和隔离的 PostgreSQL 16.2，安装 Python SDK、MCP、PostgreSQL 适配器及 pgvector，提供 pg_dump。下表为同一条命令的不同提交，不累加。PG 夹具只使用可销毁的测试库。
 
