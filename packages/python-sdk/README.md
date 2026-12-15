@@ -71,6 +71,13 @@ returns a JSON-compatible list of claim decisions. Keep typed observation
 pipelines and source authority on the host. Forgetting still requires the MCP
 deletion permissions and runs any configured audit hook.
 
+On a runtime-bound client, the existing `ingest`, `retrieve` and `get_state`
+methods delegate to `remember`, `recall` and `state`. This preserves write
+limits, routing and the state cap. Legacy timestamps remain ISO-8601 strings
+with a timezone. Explicit `channels` filters are rejected with
+`unsupported_capability` because runtime recall cannot enforce them.
+Ordinary embedded and remote clients keep their existing channel support.
+
 With a host-configured `ObservationService` passed as `derived=service`, the same
 embedded and MCP clients expose `page_capabilities()`, `page_read(page_id)`,
 `page_context(page_id)` and `page_status(target_id)`. These operations are read-only.

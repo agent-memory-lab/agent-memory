@@ -382,6 +382,7 @@ class GovernedSourceCalls:
 
 
 class ModelAtomGenerator:
+    schema_bound = True
     _prompt = GENERATOR_PROMPT
 
     def __init__(

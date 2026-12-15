@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 import test_atom_admission as base
@@ -12,9 +13,11 @@ from test_model_extraction import ModelPort
 from agent_memory import AgentMemory, PredicateSpec, SourceAuthority
 from agent_memory.consolidation.extraction_modes import ExtractionPolicy
 from agent_memory.consolidation.model_extraction import (
+    GENERATOR_PROMPT,
     OPEN_GENERATOR_PROMPT,
     OPEN_GENERATOR_SCHEMA,
     GovernedSourceCalls,
+    ModelAtomGenerator,
     OpenVocabularyGenerator,
     _open_response,
 )
@@ -202,3 +205,16 @@ def test_forbidden_offset_cannot_select_one_of_two_identical_quotes(store):
 def test_uncertain_or_malformed_envelopes_fail_closed(text):
     with pytest.raises(ValueError):
         _open_response(text)
+
+
+def test_schema_free_rejects_fixed_predicates_even_through_model_router():
+    from test_v8_model_execution import binding, request, runtime
+
+    calls = Mock(spec=GovernedSourceCalls, template=GENERATOR_PROMPT, version="test/1")
+    fixed = ModelAtomGenerator(calls, subjects=("alice",), predicates=("ink",))
+    routed = runtime(binding("extractor", fixed)).bind(
+        request("extractor", extract_method="generate_atoms")
+    )
+    for generator in (fixed, routed):
+        with pytest.raises(ValueError, match="unbound"):
+            ExtractionPolicy(mode="schema-free").pipeline(generator, Review())

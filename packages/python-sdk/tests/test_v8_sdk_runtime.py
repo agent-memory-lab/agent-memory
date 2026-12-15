@@ -42,7 +42,7 @@ def test_native_and_sdk_retries_consolidation_and_erase(tmp_path):
                     ConsolidationResult(claims=(replace(claim, actor="other"),))
                 )
             foreign = replace(runtime.scope, session_id="another")
-            with pytest.raises(ValueError, match="scope"):
+            with pytest.raises(MemoryClientError, match="invalid runtime request"):
                 await client.consolidate(ConsolidationResult(claims=(
                     claim, replace(claim, scope=foreign),
                 )))
@@ -58,7 +58,7 @@ def test_native_and_sdk_retries_consolidation_and_erase(tmp_path):
             owner = EmbeddedMemoryClient.from_runtime(runtime, replace(ctx, can_erase=True))
             assert (await owner.forget(memory_ids=[source], mode="erase"))["affected_events"] >= 1
             assert not (await client.recall("Cobalt"))["current_state"]
-            with pytest.raises(ValueError, match="source evidence"):
+            with pytest.raises(MemoryClientError, match="invalid runtime request"):
                 await client.consolidate(batch)
 
     asyncio.run(run())
@@ -80,7 +80,7 @@ def test_sdk_runtime_binding_preserves_limits_and_history_routing(tmp_path):
         client = EmbeddedMemoryClient.from_runtime(runtime, ctx)
         await client.initialize()
         async with runtime:
-            with pytest.raises(ValueError, match="max_event_characters"):
+            with pytest.raises(MemoryClientError, match="invalid runtime request"):
                 await client.observe("x" * 21)
             when = datetime(2020, 1, 1, tzinfo=UTC)
             await runtime.remember_fact("color", "blue", valid_from=when, idempotency_key="fact")
@@ -88,6 +88,20 @@ def test_sdk_runtime_binding_preserves_limits_and_history_routing(tmp_path):
             assert direct["current_state"][0]["value"] == "blue"
             past = await client.recall("colors", valid_at=when, known_at=when)
             assert not past["current_state"]
+            assert (await client.retrieve("color"))["current_state"] == direct["current_state"]
+            past = await client.retrieve(
+                "colors", valid_at=when.isoformat(), known_at=when.isoformat()
+            )
+            assert not past["current_state"]
+            with pytest.raises(MemoryClientError, match="timezone"):
+                await client.retrieve("colors", known_at="2026-02-03")
+            with pytest.raises(MemoryClientError, match="budget"):
+                await client.retrieve("colors", token_budget=0)
+            for channels in ([], ["semantic"]):
+                with pytest.raises(MemoryClientError) as unsupported:
+                    await client.retrieve("colors", channels=channels)
+                assert unsupported.value.code == "unsupported_capability"
+                assert unsupported.value.field == "channels"
             pipeline.retrieve.assert_not_called()
 
             async def retrieve(query, state):
@@ -97,7 +111,8 @@ def test_sdk_runtime_binding_preserves_limits_and_history_routing(tmp_path):
 
             pipeline.retrieve.side_effect = retrieve
             await client.recall("ordinary", limit=20, token_budget=4096)
-            pipeline.retrieve.assert_awaited_once()
+            await client.retrieve("ordinary", limit=20, token_budget=4096)
+            assert pipeline.retrieve.await_count == 2
             pipeline.retrieve.side_effect = PluginError(
                 "private model endpoint", code=PluginErrorCode.PLUGIN_LOAD_FAILED
             )
@@ -105,6 +120,14 @@ def test_sdk_runtime_binding_preserves_limits_and_history_routing(tmp_path):
                 await client.recall("ordinary")
             assert failed.value.code == "plugin_load_failed"
             assert "private" not in str(failed.value)
+            pipeline.retrieve.side_effect = RuntimeError("private model endpoint")
+            with pytest.raises(MemoryClientError) as failed:
+                await client.retrieve("ordinary")
+            assert failed.value.code == "runtime_error"
+            assert "private" not in str(failed.value)
+            pipeline.retrieve.side_effect = asyncio.CancelledError()
+            with pytest.raises(asyncio.CancelledError):
+                await client.retrieve("ordinary")
 
             async def change_scope(query, state):
                 runtime.scope = foreign
@@ -115,6 +138,36 @@ def test_sdk_runtime_binding_preserves_limits_and_history_routing(tmp_path):
                 await client.recall("ordinary")
             with pytest.raises(MemoryClientError, match="binding changed"):
                 await client.forget(all_in_scope=True)
+
+    asyncio.run(run())
+
+
+def test_legacy_names_share_runtime_write_limits_actor_and_state_cap(tmp_path):
+    async def run():
+        limits = MemoryLimits(max_event_characters=12, max_metadata_bytes=160,
+                              max_claims_per_event=1, max_state_claims=1)
+        async with AgentMemory.local(tmp_path / "legacy.db", limits=limits) as runtime:
+            ctx = MCPRequestContext(runtime.scope, actor="host")
+            bound = EmbeddedMemoryClient.from_runtime(runtime, ctx)
+            plain = EmbeddedMemoryClient(runtime.provider, ctx)
+            one = {"key": "a", "value": "one", "text": "one"}
+            two = {"key": "b", "value": "two", "text": "two"}
+            for text, metadata in (
+                ("x" * 13, {}), ("one", {"large": "x" * 161}),
+                ("one two", {"claims": [one, two]}),
+            ):
+                with pytest.raises(MemoryClientError) as failure:
+                    await bound.ingest("test", text, metadata=metadata, idempotency_key="key")
+                assert failure.value.code == "invalid_request"
+            for claim in (one, two):
+                options = dict(metadata={"claims": [claim]}, idempotency_key=claim["key"])
+                receipt = await bound.ingest("test", claim["text"], **options)
+                retry = await plain.ingest("test", claim["text"], **options)
+                assert retry["duplicate"] and receipt["event_id"] == retry["event_id"]
+            assert len((await plain.get_state())["current_state"]) == 2
+            state = (await bound.get_state())["current_state"]
+            assert len(state) == 1
+            assert state == to_jsonable(await runtime.state())
 
     asyncio.run(run())
 
