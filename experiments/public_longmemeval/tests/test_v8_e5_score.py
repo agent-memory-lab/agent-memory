@@ -43,6 +43,10 @@ def test_score_requires_whole_turn_even_when_session_is_present():
     metrics = report["metrics"]["dense"]
     assert metrics["candidate_full_turns"] == metrics["session_recall"] == 1
     assert metrics["all_full_cases"] == metrics["case_macro"] == 0
+    assert metrics["budget_max_turns"] == 0
+    assert metrics["lost_turns"] == dict(
+        missing_candidates=0, whole_window_limits=1, feasible_not_selected=0
+    )
     assert report["per_case"][0]["scores"]["dense"]["tokens"] <= 2048
 
 
@@ -50,6 +54,9 @@ def test_bm25_capped_pool_and_legacy_full_depth_can_differ():
     data = fixture(["car " * 450] * 60 + ["car"], targets=(60,))
     report = scoring.score_cases(**data)
     assert report["bm25_unlimited_delivery_differences"] == 1
+    assert report["bm25_unlimited"] == dict(
+        scored_differences=1, excluded_differences=0, turns=1, all_full_cases=1
+    )
     assert report["metrics"]["bm25"]["candidate_full_turns"] == 0
 
 
@@ -81,3 +88,34 @@ def test_incomplete_or_abstention_only_cohort_rejected():
     data["gold"]["synthetic"]["abstention"] = True
     with pytest.raises(ValueError, match="no scoreable"):
         scoring.score_cases(**data)
+
+def test_joint_budget_losses_are_distinct_from_missing_or_unchosen_evidence():
+    missing = scoring.score_cases(**fixture())["metrics"]["bm25"]
+    assert missing["lost_turns"]["missing_candidates"] == 1
+    delivery = scoring.score_cases(**fixture(targets=(10,)))["metrics"]["fusion"]
+    assert delivery["lost_turns"]["feasible_not_selected"] == 1
+    crowded = scoring.score_cases(**fixture(["car " * 450] * 5, targets=(0, 1, 2, 3, 4)))
+    for arm in crowded["metrics"].values():
+        assert arm["turns"] <= arm["budget_max_turns"] < 5
+        assert arm["turns"] + sum(arm["lost_turns"].values()) == 5
+
+
+def test_extra_deliveries_frozen_and_rechecked_even_for_excluded_case():
+    data = fixture()
+    cid = "synthetic"
+    record, query = data["records"][cid], data["queries"][cid]
+    windows = scoring.dev.make_windows(record, window_mode="turn-aligned")
+    choices = scoring.select(record, query, windows, data["traces"][cid]["arms"])
+    data["selections"] = {cid: choices}
+    result = scoring.score_cases(**data)
+    assert set(result["metrics"]) == {*scoring.ARMS, "bm25_turn", "fusion_turn"}
+    assert result["metrics"]["fusion_turn"].keys() >= {"vs_bm25", "vs_bm25_turn", "vs_fusion"}
+    data["gold"][cid]["abstention"] = True
+    choices["fusion_turn"]["estimated_content_tokens"] = False
+    with pytest.raises(ValueError, match="selection or input changed"):
+        scoring.score_cases(**data)
+
+
+def test_malformed_label_count_is_bounded_before_joint_enumeration():
+    with pytest.raises(ValueError, match="too many development labels"):
+        scoring.score_cases(**fixture(targets=tuple(range(6))))

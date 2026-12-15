@@ -80,5 +80,8 @@ def test_full_pipeline_rejects_replaced_trace_and_never_exports_text(tmp_path, m
     assert result["stats"]["inputs"] == 100
     assert result["result"]["excluded"] == {"abstention": 6}
     assert result["result"]["metrics"]["bm25"]["turns"] == 79
+    for arm in ("bm25_turn", "fusion_turn"):
+        assert result["result"]["metrics"][arm]["turns"] == 79
+        assert sum(result["result"]["metrics"][arm]["lost_turns"].values()) == 0
     for private in ("Canary", "private-id", "session-0000", "cluster-", ids[0]):
         assert private not in exported

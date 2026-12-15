@@ -1,4 +1,4 @@
-"""Evaluator-only scoring of a host-frozen four-arm development replay.
+"""Evaluator-only scoring of host-frozen retrieval and selection controls.
 
 The host pins the trace before exposing labels. Rebuild all lexical candidates,
 fusion and deliveries here. Validating a dense model's order itself requires
@@ -16,7 +16,8 @@ from . import candidate_attribution as ca, development_retrieval as dev, v8_dens
 from .public_retrieval import BlindSession, bm25, sha
 from .question_packing_replay import paired_intervals
 from .reader_context import equal_evidence_context
-from .v8_window_oracle import verify_frozen
+from .v8_e5_selection import select
+from .v8_window_oracle import feasibility, verify_frozen
 
 ARMS = ("bm25", "rerank", "dense", "fusion")
 
@@ -61,12 +62,12 @@ def _verify(trace, cid, record, query, windows):
     verify_frozen(rows, expected)
     # The older BM25 control can fill residual budget from beyond the top 60.
     control = dev.bm25_arm(query["question"], windows)
-    return control["window_spans"] != expected["bm25"]["window_spans"]
+    return control["window_spans"]
 
 
 def _summarize(cases, groups):
     metrics = {}
-    for arm in ARMS:
+    for arm in cases[0]["scores"]:
         values = [case["scores"][arm] for case in cases]
         total = len(cases)
         rates = [v["full"] / c["turns"] for c, v in zip(cases, values, strict=True)]
@@ -78,12 +79,23 @@ def _summarize(cases, groups):
                      mean_estimated_tokens=sum(v["tokens"] for v in values) / total,
                      added_windows=sum(v["added_windows"] for v in values),
                      displaced_windows=sum(v["displaced_windows"] for v in values))
-        if arm != "bm25":
+        possible = sum(v["budget_max"] for v in values)
+        available_turns = stats["candidate_full_turns"]
+        stats["budget_max_turns"] = possible
+        stats["lost_turns"] = dict(
+            missing_candidates=sum(c["turns"] for c in cases) - available_turns,
+            whole_window_limits=available_turns - possible,
+            feasible_not_selected=possible - stats["turns"],
+        )
+        controls = [] if arm == "bm25" else ["bm25"]
+        if arm == "fusion_turn":
+            controls.extend(("fusion", "bm25_turn"))
+        for reference in controls:
             paired = []
             for case, rate, group in zip(cases, rates, groups, strict=True):
-                other = case["scores"]["bm25"]["full"] / case["turns"]
+                other = case["scores"][reference]["full"] / case["turns"]
                 paired.append((group, (rate - other, int(rate == 1) - int(other == 1))))
-            stats["vs_bm25"] = dict(
+            stats["vs_" + reference] = dict(
                 improved=sum(d[0] > 0 for _, d in paired), regressed=sum(d[0] < 0 for _, d in paired),
                 fixed_cases=sum(d[1] > 0 for _, d in paired), broken_cases=sum(d[1] < 0 for _, d in paired),
                 **paired_intervals(paired, names=("case_macro", "all_full_cases_rate")))
@@ -91,16 +103,40 @@ def _summarize(cases, groups):
     return metrics
 
 
-def score_cases(traces, records, gold, labels, clusters, *, queries):
+def _coverage(row, windows, turns, n):
+    candidates = {k: [(0, len(windows[k]["text"]))] for k in row["candidate_ids"]}
+    spans = row["window_spans"]
+    if not spans.keys() <= candidates.keys():
+        raise ValueError("delivery outside candidate pool")
+    available, maximum, _, _ = feasibility(windows, candidates, turns)
+    pool = ca.original_turn_hits(candidates, windows, turns)
+    delivered = ca.original_turn_hits(spans, windows, turns)
+    full = sum(h == size for h, size in delivered)
+    if available != sum(h == size for h, size in pool) or not 0 <= full <= maximum <= available <= n:
+        raise ValueError("inconsistent evidence bounds")
+    return dict(candidate_full=available, budget_max=maximum, full=full)
+
+
+def score_cases(traces, records, gold, labels, clusters, *, queries, selections=None):
     """Inputs are the exact blind projection, frozen traces and validated scoring projection."""
     if not traces or any(m.keys() != traces.keys() for m in (records, gold, labels, clusters, queries)):
         raise ValueError("incomplete scoring cohort")
     cases, groups, excluded, spaces = [], [], Counter(), set()
-    differences = 0
+    if selections is not None and selections.keys() != traces.keys():
+        raise ValueError("incomplete frozen selection cohort")
+    differences = scored_differences = unlimited_turns = unlimited_cases = 0
     for index, cid in enumerate(sorted(traces), 1):
         trace = traces[cid]
         windows = dev.make_windows(records[cid], window_mode="turn-aligned")
-        differences += _verify(trace, cid, records[cid], queries[cid], windows)
+        control = _verify(trace, cid, records[cid], queries[cid], windows)
+        rows = dict(trace["arms"])
+        baseline = rows["bm25"]["window_spans"]
+        changed = control != baseline
+        differences += changed
+        if selections is not None:
+            extra = selections[cid]
+            verify_frozen(extra, select(records[cid], queries[cid], windows, rows))
+            rows.update(extra)
         spaces.add((trace["space_id"], trace["dense_weight"]))
         if len(spaces) != 1:
             raise ValueError("mixed vector space or fusion weights")
@@ -112,21 +148,31 @@ def score_cases(traces, records, gold, labels, clusters, *, queries):
         n = sum(map(len, turns.values()))
         if not answer_ids or not clusters[cid] or not n:
             raise ValueError("missing scoring evidence")
+        # The pinned development split has at most five labels per case.
+        # Bound the evaluator's subset enumeration even for malformed inputs.
+        if n > 5:
+            raise ValueError("too many development labels")
+        scored_differences += changed
+        hits = sum(a == b for a, b in ca.original_turn_hits(control, windows, turns))
+        unlimited_turns += hits
+        unlimited_cases += hits == n
         scores = {}
-        for name in ARMS:
-            row = trace["arms"][name]
-            candidates = {k: [(0, len(windows[k]["text"]))] for k in row["candidate_ids"]}
-            pool = ca.original_turn_hits(candidates, windows, turns)
-            delivered = ca.original_turn_hits(row["window_spans"], windows, turns)
-            scores[name] = dict(candidate_full=sum(h == size for h, size in pool),
-                                full=sum(h == size for h, size in delivered),
+        for name, row in rows.items():
+            spans = row["window_spans"]
+            scores[name] = dict(**_coverage(row, windows, turns, n),
                                 recall=len(answer_ids.intersection(row["ranking"])) / len(answer_ids),
-                                tokens=row["estimated_content_tokens"], added_windows=len(row["added_windows"]),
-                                displaced_windows=len(row["displaced_windows"]))
+                                tokens=row["estimated_content_tokens"],
+                                added_windows=len(spans.keys() - baseline.keys()),
+                                displaced_windows=len(baseline.keys() - spans.keys()))
+        cases.append(dict(index=index, turns=n, scores=scores, bm25_unlimited_full=hits,
+                          bm25_depth_changed=changed))
         groups.append(clusters[cid])
-        cases.append(dict(index=index, turns=n, scores=scores))
     if not cases:
         raise ValueError("no scoreable development cases")
     return dict(cases=len(cases), labelled_turns=sum(c["turns"] for c in cases),
                 excluded=dict(excluded), metrics=_summarize(cases, groups), per_case=cases,
-                bm25_unlimited_delivery_differences=differences, answer_accuracy=None, quality_acceptance=False)
+                bm25_unlimited_delivery_differences=differences,
+                bm25_unlimited=dict(scored_differences=scored_differences,
+                                    excluded_differences=differences - scored_differences,
+                                    turns=unlimited_turns, all_full_cases=unlimited_cases),
+                answer_accuracy=None, quality_acceptance=False)

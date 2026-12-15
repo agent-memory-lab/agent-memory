@@ -7,12 +7,13 @@ from pathlib import Path
 from time import perf_counter
 
 from . import v8_dense_replay as dense, v8_development_replay as prep, v8_e5_cpu as e5
+from . import v8_e5_selection as selection
 from .core import core_identity
 from .v8_blind_projection import _json, _read, load_blind_projection
 from .development_retrieval import write_new
 from .public_retrieval import sha
 
-SCHEMA = "v8-e5-small-v2-full-pool/1"
+SCHEMA = "v8-e5-small-v2-full-pool/2"
 
 
 def specification(manifest):
@@ -44,7 +45,8 @@ def identity(blind_sha):
     return dict(schema=SCHEMA, split="development", blind_sha256=blind_sha,
                 dataset_sha256=prep.public.DATASET_SHA256, revision=core_identity()["git_revision"],
                 module_sha256=sha(__file__), encoder_sha256=sha(e5.__file__),
-                ranker_sha256=sha(dense.__file__), paid_api_calls=0, model_api_cost_usd=0)
+                ranker_sha256=sha(dense.__file__), selector_sha256=sha(selection.__file__),
+                paid_api_calls=0, model_api_cost_usd=0)
 
 
 def load_inputs(root):
@@ -60,11 +62,14 @@ async def freeze(root):
     started = perf_counter()
     encoder = e5.E5CPU(root / "model")
     init_seconds = perf_counter() - started
-    traces, seconds = {}, []
+    traces, seconds, selections = {}, [], {}
     for i, cid in enumerate(sorted(queries), 1):
         started = perf_counter()
-        traces[cid] = await compare_case(encoder, records.pop(cid), queries[cid])
+        record, query = records.pop(cid), queries[cid]
+        traces[cid] = await compare_case(encoder, record, query)
         seconds.append(perf_counter() - started)
+        windows = dense.dev.make_windows(record, window_mode="turn-aligned")
+        selections[cid] = selection.select(record, query, windows, traces[cid]["arms"])
         print(f"Completed {i} blind cases", flush=True)
     if len(traces) != 50 or sum(t["vector_count"] for t in traces.values()) != encoder.stats["inputs"]:
         raise ValueError("wrong cohort or vector count")
@@ -72,7 +77,7 @@ async def freeze(root):
     times = {f"p{p}": sorted(seconds)[ceil(len(seconds) * p / 100) - 1] for p in (50, 95)}
     write_new(root / "trace.json", dict(identity=identity(blind_sha), model=encoder.manifest,
         model_init_seconds=init_seconds, encode_and_all_ranks_seconds=times,
-        stats=dict(encoder.stats), traces=traces))
+        stats=dict(encoder.stats), traces=traces, selections=selections))
 
 
 def score(root, expected_sha):
@@ -82,6 +87,9 @@ def score(root, expected_sha):
     blind_sha, manifest, queries, records = load_inputs(root)
     run = _json(_read(root / "trace.json", expected_sha))
     traces = run.pop("traces")
+    selections = run.pop("selections")
+    if type(selections) is not dict or selections.keys() != queries.keys():
+        raise ValueError("incomplete frozen selection cohort")
     model = run["model"]
     space = dense.digest(asdict(specification(model)))
     if (dense.digest(run["identity"]) != dense.digest(identity(blind_sha))
@@ -96,7 +104,7 @@ def score(root, expected_sha):
         prepared_manifest_sha256=prep.MANIFEST_SHA256, rows=prep.scoring_rows(prep.records(root))))
     gold, turns, clusters = load_scoring_projection(labels, scoring_sha256=sha(labels),
         blind_sha256=blind_sha, manifest=manifest, records=records)
-    result = score_cases(traces, records, gold, turns, clusters, queries=queries)
+    result = score_cases(traces, records, gold, turns, clusters, queries=queries, selections=selections)
     if (result["cases"], result["labelled_turns"], len(traces)) != (44, 79, 50):
         raise ValueError("development denominators changed")
     write_new(root / "report.json", dict(**run, frozen_sha256=expected_sha, result=result))
