@@ -166,3 +166,49 @@ def test_frozen_comparison_ignores_object_key_order_not_value_type():
     audit.oracle.verify_frozen({"schema": "test", "rows": expected["rows"]}, expected)
     with pytest.raises(ValueError, match="selection or input changed"):
         audit.oracle.verify_frozen({"schema": "test", "rows": {"case": {"turn": [["w", False, 12]]}}}, expected)
+
+
+def test_historical_summary_gate_accepts_rounded_controls():
+    metrics = {}
+    for arm, (full, all_full, macro, recall, tokens) in audit.HISTORICAL_SUMMARY.items():
+        metrics[arm] = dict(turns=full, all_full_cases=all_full,
+                            case_macro=macro / 100, session_recall=recall / 100,
+                            mean_estimated_tokens=tokens)
+    for key in ("candidate_full", "whole_window_max"):
+        metrics[key] = dict(turns=78, all_full_cases=43)
+    metrics["turn"]["vs_bm25"] = dict(source_clusters=44, improved=7, regressed=2)
+    report = dict(cases=44, labelled_turns=79, excluded={"abstention": 6}, metrics=metrics)
+    audit.verify_historical_summary(report)
+    # The published percentages are rounded, not exact binary floats.
+    metrics["bm25"]["case_macro"] += 0.00004
+    audit.verify_historical_summary(report)
+    metrics["bm25"]["case_macro"] += 0.00002
+    with pytest.raises(ValueError, match="bm25.case_macro"):
+        audit.verify_historical_summary(report)
+
+
+@pytest.mark.parametrize("change", ["cohort", "exclusion", "turns", "cluster", "upper_bound", "nan"])
+def test_historical_summary_gate_rejects_drift(change):
+    metrics = {}
+    for arm, (full, all_full, macro, recall, tokens) in audit.HISTORICAL_SUMMARY.items():
+        metrics[arm] = dict(turns=full, all_full_cases=all_full,
+                            case_macro=macro / 100, session_recall=recall / 100,
+                            mean_estimated_tokens=tokens)
+    for key in ("candidate_full", "whole_window_max"):
+        metrics[key] = dict(turns=78, all_full_cases=43)
+    metrics["turn"]["vs_bm25"] = dict(source_clusters=44, improved=7, regressed=2)
+    report = dict(cases=44, labelled_turns=79, excluded={"abstention": 6}, metrics=metrics)
+    if change == "cohort":
+        report["cases"] = 43
+    elif change == "exclusion":
+        report["excluded"] = {"unusable": 6}
+    elif change == "turns":
+        metrics["bm25"]["turns"] = 57
+    elif change == "cluster":
+        metrics["turn"]["vs_bm25"]["source_clusters"] = 43
+    elif change == "upper_bound":
+        metrics["whole_window_max"]["turns"] = 79
+    else:
+        metrics["native"]["session_recall"] = float("nan")
+    with pytest.raises(ValueError, match="historical summary mismatch"):
+        audit.verify_historical_summary(report)
