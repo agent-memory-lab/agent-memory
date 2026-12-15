@@ -5,9 +5,12 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from agent_memory.retrieval import analyzer
 from agent_memory.retrieval.packing import token_estimate
+from . import public_retrieval, v8_turn_order
 from . import candidate_attribution as ca
 from . import development_retrieval as dev
+from .provider_contract import strict_json_loads
 from .public_retrieval import BlindSession, DATASET_REVISION, DATASET_SHA256, bm25, sha
 from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
 
@@ -61,12 +64,34 @@ def eligible(windows, pool):
             raise ValueError("whole candidate windows required")
 
 
-def select(question, sessions, windows, pool, native):
+def han_matches(question, turns, ascii_hits):
+    """Preserve the first ASCII hit and add at most two distinct Han matches."""
+    terms = frozenset(t for t in analyzer.lexical_terms(question) if not t.isascii())
+    if not terms:
+        return ascii_hits
+    ranked = bm25(question, turns, len(turns), tokenizer=analyzer.lexical_terms)
+    bodies = {turn.source_id: turn.text for turn in turns}
+    # A question echo can match every term while a shorter reply supplies
+    # the fact. Keep different match sets. Repeats still compete by pool rank.
+    promoted, seen = [], set()
+    for key in ranked:
+        matched = terms.intersection(analyzer.lexical_terms(bodies[key]))
+        if matched and matched not in seen:
+            promoted.append(key)
+            seen.add(matched)
+            if len(promoted) == 2:
+                break
+    return ascii_hits[:1] + promoted + ascii_hits[1:]
+
+
+def select(question, sessions, windows, pool, native, *, han_turns=False, ordered_turns=False):
     """Interleave RRF with lexical turn matches. Also test protecting Native spans.
 
     Reconstruct role boundaries from the structured blind transcript, never from
     speaker-like strings in message text. Score only content inside the pool.
     """
+    if type(han_turns) is not bool or type(ordered_turns) is not bool:
+        raise ValueError("invalid selection mode")
     eligible(windows, pool)
     if not native.keys() <= pool.keys() or any(len(spans) != 1 for spans in native.values()):
         raise ValueError("expected one native span per delivered candidate")
@@ -130,16 +155,29 @@ def select(question, sessions, windows, pool, native):
 
     hits = bm25(question, turns, len(turns))
     excerpts = {k: span for k, span in protected.items() if span != [0, len(windows[k]["text"])]}
-    return {"rank": pack([]), "turn": pack(hits), "user_turn": pack(bm25(question, users, len(users))),
+    arms = {"rank": pack([]), "turn": pack(hits), "user_turn": pack(bm25(question, users, len(users))),
             "guarded": pack(hits, protected), "excerpts": pack(hits, excerpts, upgrade=True)}
+    if han_turns:
+        arms["turn_han"] = pack(han_matches(question, turns, hits))
+    if ordered_turns:
+        bodies = {sid: [(a, b) for a, b, _ in entries if a < b] for sid, entries in ranges.items()}
+        base = arms["turn"]
+        arms["turn_ordered"] = v8_turn_order.restore_order(base, windows, bodies)
+        if han_turns:
+            # A lexical hit can repeat the question. Preserve baseline priority
+            # among retained windows, then append replacements before grouping.
+            promoted = arms["turn_han"]
+            stable = [row for row in base if row in promoted] + [row for row in promoted if row not in base]
+            arms["turn_han_ordered"] = v8_turn_order.restore_order(stable, windows, bodies)
+    return arms
 
 
 def read_artifact(path):
     raw = path.read_bytes()
-    return json.loads(raw), sha256(raw).hexdigest()
+    return strict_json_loads(raw), sha256(raw).hexdigest()
 
 
-def freeze(prepared, candidates, matched):
+def freeze(prepared, candidates, matched, *, han_turns=False, ordered_turns=False):
     # Only neutral case IDs and blind files are needed here. Even the original
     # question IDs (which encode abstention) stay out of this process.
     if sha(PROTOCOL_DIR / "manifest.json") != MANIFEST_SHA256:
@@ -160,18 +198,34 @@ def freeze(prepared, candidates, matched):
         windows = dev.make_windows(record, window_mode="turn-aligned")
         stages = traced[cid]["stages"]
         rows[cid] = select(queries[cid]["question"], record["sessions"], windows,
-                           stages["reranked_exact"], stages["delivered_exact"])
+                           stages["reranked_exact"], stages["delivered_exact"],
+                           han_turns=han_turns, ordered_turns=ordered_turns)
     frozen = dict(schema="v8-blind-selection/1", retrieval_sha=trace["core_identity"]["git_revision"],
                   selector_sha256=sha(Path(__file__)), candidate_sha256=candidate_hash,
                   matched_sha256=matched_hash, control_sha256=CONTROL_SHA256,
                   prepared_manifest_sha256=manifest, rows=rows)
+    if han_turns or ordered_turns:
+        frozen.update(schema="v8-blind-turn-delivery/1", han_turns=han_turns, ordered_turns=ordered_turns,
+                      bm25_sha256=sha(public_retrieval.__file__))
+        if han_turns:
+            frozen.update(analyzer_version=analyzer.LEXICAL_ANALYZER_VERSION,
+                          analyzer_sha256=sha(analyzer.__file__))
+        if ordered_turns:
+            frozen["ordering_sha256"] = sha(v8_turn_order.__file__)
     return frozen, traced, paired
+
+
+def add_turn_options(parser):
+    parser.add_argument("--han-turns", action="store_true", help="Add Han-aware turn matching")
+    parser.add_argument("--ordered-turns", action="store_true", help="Group complete turns in source order")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("prepared", "candidates", "matched", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    add_turn_options(parser)
     args = parser.parse_args()
-    frozen, _, _ = freeze(args.prepared, args.candidates, args.matched)
+    frozen, _, _ = freeze(args.prepared, args.candidates, args.matched,
+                          han_turns=args.han_turns, ordered_turns=args.ordered_turns)
     dev.write_new(args.output, frozen)

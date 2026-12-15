@@ -14,7 +14,8 @@ from . import development_retrieval as dev
 from .answer_turn_coverage import labelled_turn_ranges
 from .public_retrieval import DATASET_SHA256, sha, stable
 from .question_packing_replay import paired_intervals
-from .v8_selection import eligible, freeze, read_artifact
+from .v8_selection import add_turn_options, eligible, freeze, read_artifact
+from .v8_turn_order import order_diagnostics
 
 
 def feasibility(windows, pool, labels, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT):
@@ -67,11 +68,19 @@ def delivery(spans, windows):
     return dev.evidence_result(items, windows, token_estimate)
 
 
-def audit(prepared, candidates, matched, data, selections):
-    frozen, selected_hash = read_artifact(selections)
-    replay, traced, paired = freeze(prepared, candidates, matched)
-    if frozen != replay:
+def verify_frozen(frozen, replay):
+    """Require type-preserving JSON equivalence, not Python numeric equality."""
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if canonical(frozen) != canonical(replay):
         raise ValueError("selection or input changed")
+
+
+def audit(prepared, candidates, matched, data, selections, *, han_turns=False, ordered_turns=False):
+    frozen, selected_hash = read_artifact(selections)
+    replay, traced, paired = freeze(prepared, candidates, matched, han_turns=han_turns,
+                                    ordered_turns=ordered_turns)
+    verify_frozen(frozen, replay)
     selected, manifest = set(frozen["rows"]), frozen["prepared_manifest_sha256"]
     if dev.pinned_inputs(prepared, score=True) != (selected, manifest) or sha(data) != DATASET_SHA256:
         raise ValueError("evaluator identity mismatch")
@@ -120,8 +129,16 @@ def audit(prepared, candidates, matched, data, selections):
                           turns=total, candidate_full=available, whole_window_max=maximum,
                           required_windows=items_needed, required_tokens=tokens,
                           native_partial=sum(0 < h < n for h, n in native), scores=scores))
+        if frozen.get("ordered_turns"):
+            order = order_diagnostics(frozen["rows"][cid], windows, turns)
+            for arm, counts in order.items():
+                if counts is not None and counts["full"] != scores[arm]["full"]:
+                    raise ValueError("turn coverage disagreement")
+            cases[-1]["order"] = order
     metrics = summarize(cases, clusters)
-    return dict(schema="v8-development-whole-window-oracle/1", split="development",
+    schema = ("v8-development-turn-delivery/1" if han_turns or ordered_turns
+              else "v8-development-whole-window-oracle/1")
+    return dict(schema=schema, split="development",
                 **{k: v for k, v in frozen.items() if k not in ("rows", "schema")},
                 evaluator_sha256=sha(Path(__file__)), dataset_sha256=DATASET_SHA256,
                 selections_sha256=selected_hash, cases=len(cases),
@@ -150,6 +167,13 @@ def summarize(cases, clusters):
                 "regressed": sum(delta[0] < 0 for _, delta in pairs),
                 **paired_intervals(pairs, names=("case_macro", "all_full_cases_rate")),
             }
+        if "order" in cases[0]:
+            counts = [c["order"][name] for c in cases]
+            stats["order"] = None
+            if counts[0] is not None:
+                stats["order"] = {key: sum(row[key] for row in counts) for key in counts[0]}
+                stats["order"]["all_strict_cases"] = sum(
+                    row["strict_full"] == case["turns"] for row, case in zip(counts, cases, strict=True))
         metrics[name] = stats
     for key in ("candidate_full", "whole_window_max"):
         metrics[key] = dict(turns=sum(c[key] for c in cases),
@@ -162,8 +186,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("prepared", "candidates", "matched", "data", "selections", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    add_turn_options(parser)
     args = parser.parse_args()
-    report = audit(args.prepared, args.candidates, args.matched, args.data, args.selections)
+    report = audit(args.prepared, args.candidates, args.matched, args.data, args.selections,
+                   han_turns=args.han_turns, ordered_turns=args.ordered_turns)
     dev.write_new(args.output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "per_case"}))
 
