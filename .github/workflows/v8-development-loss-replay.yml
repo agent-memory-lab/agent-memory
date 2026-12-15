@@ -2,6 +2,11 @@ name: V8 development loss replay
 on:
   push:
     branches: [codex/v8-development-loss-replay]
+    paths:
+      - 'src/**'
+      - 'experiments/public_longmemeval/**'
+      - '!experiments/public_longmemeval/v8_e5*.py'
+      - '!experiments/public_longmemeval/tests/test_v8_e5*.py'
 permissions:
   contents: read
 concurrency:

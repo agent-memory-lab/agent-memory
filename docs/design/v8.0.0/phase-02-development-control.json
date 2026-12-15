@@ -668,5 +668,167 @@
     },
     "quality_acceptance": false,
     "model_calls": 0
+  },
+  "prefix_replay": {
+    "run": 49490749349,
+    "artifact": 16855833937,
+    "archive_sha256": "68fea27a65dded48b65673c3b649d83dbce7a3e8f53c85df4c6dc83ea37c9bea",
+    "retrieval_sha": "145f02228378ff33cb759ab1e81da46794034f2b",
+    "selections_sha256": "b2e883e54935a5f227685261d9b3f998326e5e55ec1ce80ee456393bf7ee8945",
+    "control_sha256": "b3292fa469ec5ef632d577ad41d94a757ba7e2a424e2b8e9566b99dfef423441",
+    "identical_baseline_metrics": [
+      "bm25",
+      "candidate_full",
+      "complete_turn",
+      "complete_turn_first",
+      "excerpts",
+      "guarded",
+      "native",
+      "rank",
+      "turn",
+      "turn_han",
+      "turn_han_ordered",
+      "turn_ordered",
+      "user_turn",
+      "whole_window_max"
+    ],
+    "metrics": {
+      "turn_refill": {
+        "turns": 64,
+        "case_macro": 0.8348484848484848,
+        "mean_estimated_tokens": 2010.8863636363637,
+        "all_full_cases": 35,
+        "session_recall": 0.9378787878787879,
+        "vs_native": {
+          "improved": 7,
+          "regressed": 2,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.03787878787878787,
+              0.10227272727272728
+            ],
+            "all_full_cases_rate": [
+              -0.022727272727272728,
+              0.20454545454545456
+            ]
+          }
+        },
+        "vs_bm25": {
+          "improved": 8,
+          "regressed": 3,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.06666666666666667,
+              0.10909090909090909
+            ],
+            "all_full_cases_rate": [
+              -0.022727272727272728,
+              0.20454545454545456
+            ]
+          }
+        },
+        "vs_turn": {
+          "improved": 1,
+          "regressed": 1,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.06818181818181818,
+              0.022727272727272728
+            ],
+            "all_full_cases_rate": [
+              -0.06818181818181818,
+              0.06818181818181818
+            ]
+          }
+        },
+        "order": {
+          "missing": 15,
+          "partial": 0,
+          "full": 64,
+          "reversed": 0,
+          "interleaved": 1,
+          "overlap": 0,
+          "strict_full": 63,
+          "all_strict_cases": 34
+        }
+      },
+      "turn_prefix": {
+        "turns": 64,
+        "case_macro": 0.8416666666666667,
+        "mean_estimated_tokens": 2018.2727272727273,
+        "all_full_cases": 35,
+        "session_recall": 0.9416666666666665,
+        "vs_native": {
+          "improved": 7,
+          "regressed": 1,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.02954545454545454,
+              0.10378787878787878
+            ],
+            "all_full_cases_rate": [
+              -0.022727272727272728,
+              0.20454545454545456
+            ]
+          }
+        },
+        "vs_bm25": {
+          "improved": 9,
+          "regressed": 3,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.0606060606060606,
+              0.1143939393939394
+            ],
+            "all_full_cases_rate": [
+              -0.022727272727272728,
+              0.20454545454545456
+            ]
+          }
+        },
+        "vs_turn": {
+          "improved": 2,
+          "regressed": 2,
+          "source_clusters": 44,
+          "resamples": 2000,
+          "seed": 17,
+          "95pct_paired_rate_difference": {
+            "case_macro": [
+              -0.0659090909090909,
+              0.03636363636363637
+            ],
+            "all_full_cases_rate": [
+              -0.06818181818181818,
+              0.06818181818181818
+            ]
+          }
+        },
+        "order": {
+          "missing": 15,
+          "partial": 0,
+          "full": 64,
+          "reversed": 0,
+          "interleaved": 1,
+          "overlap": 0,
+          "strict_full": 63,
+          "all_strict_cases": 34
+        }
+      }
+    }
   }
 }
