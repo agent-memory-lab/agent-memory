@@ -42,3 +42,7 @@ python -m experiments.public_longmemeval.v8_projected_oracle \
 - 新增仓库测试 `experiments/public_longmemeval/tests/test_v8_projected_oracle.py`，覆盖实际合成盲选到评分、三个排除类别、共享来源聚类、错误标签与冻结门禁。尚待执行。
 - 待在同一 SHA 执行新增测试及原有 public-longmemeval-offline、core、postgres-live 等必要检查；保留原历史协议和全部 manifest pin。与 #56 的 oracle 可选 freeze 回调、两新增选证臂及 manifest 需同步复核。
 - 真实开发投影与可信摘要尚不可访问；未执行真实开发/留出数据回放，不报新质量或延迟指标。未调用收费模型，CI 费用待核。
+
+## 完整发言组选证的集成预检（未验收）
+
+独立候选同步 #56 的两个完整发言组实验臂与 #57 的独立投影入口。仅在盲选和评分命令均显式传入 `--complete-turn-groups` 时启用两个实验臂；默认仍保持历史五臂、原冻结 schema 与指标。新模式冻结组选择器摘要和独立 schema，使用同一候选、预算、开发集与共享评分核心。评分前按同一显式模式重放；模式不匹配或组选择器摘要变化必须在访问评分投影前拒绝。保留旧 oracle 的 freeze callback 接口。本候选不得替代 #56/#57 的各自 CI 或实际授权数据验收；未运行真实评测、不启用生产策略。

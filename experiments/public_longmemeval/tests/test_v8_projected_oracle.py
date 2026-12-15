@@ -94,3 +94,48 @@ def test_freeze_checked_before_scoring(replay, packet, monkeypatch):
     with pytest.raises(ValueError, match="selection or input changed"):
         audit.audit_projected(root, candidates, matched, selections, scoring,
                               manifest_sha256=digest, scoring_sha256=seal())
+
+
+def test_projected_complete_turn_groups_share_controls_and_score(replay, packet, monkeypatch):
+    from experiments.public_longmemeval import v8_turn_groups as groups
+
+    root, candidates, matched, digest, expected = replay
+    _, _, _, scoring, seal = packet
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("legacy full-prepared reader called")
+
+    monkeypatch.setattr(audit.oracle.dev, "pinned_inputs", forbidden)
+    monkeypatch.setattr(audit.oracle.dev, "read_selected", forbidden)
+    control, traced, paired = audit.projected.freeze_projected(
+        root, candidates, matched, manifest_sha256=digest)
+    grouped, traced_groups, paired_groups = audit.projected.freeze_projected(
+        root, candidates, matched, manifest_sha256=digest, complete_turn_groups=True)
+    assert control["rows"] == expected
+    assert traced_groups == traced and paired_groups == paired
+    assert grouped["schema"] == "v8-projected-blind-turn-groups/1"
+    assert grouped["group_selector_sha256"] == audit.oracle.sha(groups.__file__)
+    for cid, arms in grouped["rows"].items():
+        assert {name: arms[name] for name in expected[cid]} == expected[cid]
+        assert arms.keys() - expected[cid].keys() == {"complete_turn", "complete_turn_first"}
+    selected = candidates.parent / "grouped.json"
+    selected.write_text(json.dumps(grouped), encoding="utf-8")
+    report = audit.audit_projected(root, candidates, matched, selected, scoring,
+                                   manifest_sha256=digest, scoring_sha256=seal(),
+                                   complete_turn_groups=True)
+    assert report["cases"] == 50
+    for name in ("complete_turn", "complete_turn_first"):
+        assert name in report["metrics"]
+        assert "vs_bm25" in report["metrics"][name]
+    assert report["answer_accuracy"] is None and not report["quality_acceptance"]
+
+    monkeypatch.setattr(audit, "load_scoring_projection", forbidden)
+    with pytest.raises(ValueError, match="selection or input changed"):
+        audit.audit_projected(root, candidates, matched, selected, scoring,
+                              manifest_sha256=digest, scoring_sha256=seal())
+    grouped["group_selector_sha256"] = "0" * 64
+    selected.write_text(json.dumps(grouped), encoding="utf-8")
+    with pytest.raises(ValueError, match="selection or input changed"):
+        audit.audit_projected(root, candidates, matched, selected, scoring,
+                              manifest_sha256=digest, scoring_sha256=seal(),
+                              complete_turn_groups=True)

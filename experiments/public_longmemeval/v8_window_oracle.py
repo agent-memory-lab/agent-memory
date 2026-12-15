@@ -67,9 +67,9 @@ def delivery(spans, windows):
     return dev.evidence_result(items, windows, token_estimate)
 
 
-def audit(prepared, candidates, matched, data, selections):
+def audit(prepared, candidates, matched, data, selections, *, freeze_selections=None):
     frozen, selected_hash = read_artifact(selections)
-    replay, traced, paired = freeze(prepared, candidates, matched)
+    replay, traced, paired = (freeze_selections or freeze)(prepared, candidates, matched)
     if frozen != replay:
         raise ValueError("selection or input changed")
     selected, manifest = set(frozen["rows"]), frozen["prepared_manifest_sha256"]

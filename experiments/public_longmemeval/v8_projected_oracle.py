@@ -89,12 +89,14 @@ def load_scoring_projection(path, *, scoring_sha256, blind_sha256, manifest, rec
     return gold, labels, clusters
 
 
-def audit_projected(root, candidates, matched, selections, scoring, *, manifest_sha256, scoring_sha256):
+def audit_projected(root, candidates, matched, selections, scoring, *, manifest_sha256,
+                    scoring_sha256, complete_turn_groups=False):
     """Reproduce the freeze before opening evaluator data; share the legacy metric core."""
     raw = selections.read_bytes()
     frozen = projection._json(raw)
     replay, traced, paired = projected.freeze_projected(
-        root, candidates, matched, manifest_sha256=manifest_sha256)
+        root, candidates, matched, manifest_sha256=manifest_sha256,
+        complete_turn_groups=complete_turn_groups)
     if frozen != replay:
         raise ValueError("selection or input changed")
     manifest, _, records = projection.load_blind_projection(root, manifest_sha256=manifest_sha256)
@@ -116,10 +118,12 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--scoring-sha256", required=True)
+    parser.add_argument("--complete-turn-groups", action="store_true")
     args = parser.parse_args()
     report = audit_projected(args.projection, args.candidates, args.matched, args.selections,
                              args.scoring, manifest_sha256=args.manifest_sha256,
-                             scoring_sha256=args.scoring_sha256)
+                             scoring_sha256=args.scoring_sha256,
+                             complete_turn_groups=args.complete_turn_groups)
     oracle.dev.write_new(args.output, report)
 
 
