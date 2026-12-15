@@ -52,3 +52,16 @@ python examples/v8_mvp.py
 python -m pytest -q tests/test_v8_claim_source_value.py tests/test_v8_empty_lexical_query.py tests/test_v8_chat_claims.py tests/test_v8_event_retry.py tests/test_registered_fact_lookup.py tests/test_extraction_diagnostics.py tests/test_source_bound_trajectory.py tests/test_trajectory_extraction.py tests/test_unified_memory.py tests/test_architecture.py tests/test_lexical_analyzer.py tests/test_sqlite_lexical_index.py tests/test_lexical_retrieval.py
 python -X warn_default_encoding -W error::EncodingWarning -W error::ResourceWarning -m pytest -q -rs experiments/public_longmemeval/tests
 ```
+
+
+## 修订 10 统一入口集成（待本提交 CI）
+
+旧路径的 `observe()` 委托 `remember()`，默认事件类型是 `agent.memory`；普通聊天抽取器只接收 `user.message`。显式 `await memory.observe(message, event_type="user.message", actor="user", idempotency_key=key)` 复用普通事件入口；不指定时保留原默认。类型化抽取禁止同时指定 event_type。新测试覆盖默认无调用、显式抽取、旧新入口重试、同键异类型拒绝、擦除后重放及类型化路径参数冲突，待当前 SHA 的 SQLite/真实 PostgreSQL CI。无真实服务调用、无付费实验。
+
+```bash
+python examples/v8_mvp.py
+python examples/v8_runtime.py
+python -m pytest -q tests/test_v8_chat_claims.py tests/test_v8_reader_profile.py tests/test_v8_runtime_spine.py tests/test_v8_hybrid_routing.py tests/test_v8_model_routing.py tests/test_v8_extraction_modes.py tests/test_v8_claim_source_value.py tests/test_v8_empty_lexical_query.py tests/test_v8_event_retry.py tests/test_architecture.py
+```
+
+保留 R10 原有显式混合召回与终验要求、固定 packing 策略、三种抽取模式及 Reader 预算校验。回退时先停止显式用户消息调用并停用 ReaderProfile；旧 remember 和无模型默认路径不变。这里不声称真实模型成绩或统一所有模型配置结构。

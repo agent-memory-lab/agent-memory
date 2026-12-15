@@ -302,3 +302,39 @@ def test_chat_must_not_round_confidence_before_admission(raw):
     with pytest.raises(ExtractionFormatError):
         asyncio.run(wire.generator().extractor().extract(EVENT))
     assert wire.receipts[0].error == "invalid_structured_output"
+
+
+def test_observe_routes_explicit_user_messages_and_preserves_retry_identity(store):
+    from agent_memory import AgentMemory
+
+    async def run():
+        wire = Wire()
+        async with store() as (engine, _, scope, _):
+            kernel = MemoryKernel(engine.repository, wire.generator().extractor(),
+                                  TrustedMemoryPolicy(), ReciprocalRankFusionReranker())
+            memory = await AgentMemory(kernel, scope).initialize()
+            plain = await memory.observe(EVENT.content, idempotency_key="plain")
+            assert not plain.claim_ids and not wire.requests
+            for event_type in ("", " ", 1):
+                with pytest.raises(ValueError, match="event_type"):
+                    await memory.observe(EVENT.content, event_type=event_type)
+            result = await memory.observe(EVENT.content, event_type="user.message",
+                                          actor="user", idempotency_key="chat")
+            assert result.extraction.accepted_count == 1
+            claim, = await memory.state()
+            assert claim.value == "tea"
+            assert claim.provenance.source_event_ids == (result.event_id,)
+            duplicate = await memory.remember(EVENT.content, event_type="user.message",
+                                              actor="user", idempotency_key="chat")
+            assert duplicate.duplicate and duplicate.event_id == result.event_id
+            with pytest.raises(ValueError, match="event idempotency conflict"):
+                await memory.observe(EVENT.content, actor="user", idempotency_key="chat")
+            assert len(wire.requests) == 1
+            await memory.forget(memory_ids=(result.event_id,), erase=True)
+            assert not await memory.state()
+            with pytest.raises(ValueError, match="forgotten|deleted source identity"):
+                await memory.observe(EVENT.content, event_type="user.message",
+                                     actor="user", idempotency_key="chat")
+            assert len(wire.requests) == 1
+
+    asyncio.run(run())
