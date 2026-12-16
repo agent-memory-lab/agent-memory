@@ -14,9 +14,7 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       PYTHONHASHSEED: '0'
     steps:
-      - name: Check available versions for both platforms
-        run: |
-          for arch in x86_64 aarch64
-          do
-            curl -fsSL --retry 2 "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/$arch/APKINDEX.tar.gz" | tar -xzO APKINDEX | grep -A1 '^P:sqlite-libs$'
-          done
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build --target base .
