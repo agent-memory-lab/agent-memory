@@ -113,7 +113,7 @@ class ScopedLexicalRetrieverPlugin:
             channels=query.channels,
         )
         candidates = tuple(result.candidates)
-        if self._whole_repository is not None and any(c.item.metadata.get("excerpt") for c in candidates):
+        if self._whole_repository is not None and candidates:
             from .sqlite_event_windows import complete_lexical
 
             candidates = await asyncio.to_thread(

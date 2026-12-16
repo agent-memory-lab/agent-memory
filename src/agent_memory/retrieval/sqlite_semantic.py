@@ -20,8 +20,8 @@ from uuid import uuid4
 from ..domain import MemoryChannel, MemoryItem, MemoryKind, MemoryScope, canonical_json
 from ..operations.sqlite_restore_state import require_generation
 from . import semantic_scan, sqlite_event_windows as events_io
-from .evidence import MAX_SOURCE_WINDOW_CHARS
 from . import sqlite_lexical_index as spans
+from .evidence import MAX_SOURCE_WINDOW_CHARS
 from .semantic import (
     ScopedSemanticMatch, SemanticIndexDescriptor, SemanticIndexState, SemanticVectorSpec,
     _validated_vector,
@@ -72,6 +72,18 @@ class SQLiteSemanticIndex:
             if type(self.vector_batch_size) is not int or not 1 <= self.vector_batch_size <= 32:
                 raise ValueError("expected vector_batch_size in 1..32")
             semantic_scan.numpy_backend()
+
+    def register_retrievers(self, loader, encoder):
+        """Register matching SQLite lexical and semantic modes before loading plugins."""
+        from ..extensions.registry import PluginKind
+        from .retriever_plugin import register_sqlite_lexical_retriever
+        from .semantic import SemanticRetrieverPlugin
+
+        if encoder.vector_spec() != self.spec:
+            raise ValueError("semantic index requires a compatible encoder")
+        register_sqlite_lexical_retriever(loader, self.repository, whole_events=self.whole_events)
+        loader.register(name="semantic-vector", kind=PluginKind.RETRIEVER,
+                        factory=lambda: SemanticRetrieverPlugin(encoder, self))
 
     @property
     def _key(self):
@@ -129,6 +141,7 @@ class SQLiteSemanticIndex:
     async def index_events(self, events: Mapping[str, str], encoder) -> int:
         """Encode one bounded {event_id: original_text} batch outside SQLite.
 
+        Up to 128 windows, subject to the encoder batch limit.
         encoder.vector_spec() must match; encoder.embed(texts) preserves order.
         Configure a locally trusted or separately authorized document encoder.
         A newer reservation or removal defeats an older in-flight batch.
@@ -245,11 +258,19 @@ class SQLiteSemanticIndex:
         with self._transaction() as db:
             db.set_progress_handler(stop.is_set, 1000)
             protected = set(self.repository._admission_protected_sources(db, self.scope))
+            length = ", c.source_chars" if self.whole_events else ""
+            locator = """JOIN lexical_chunks c ON c.source_table='events' AND c.source_id=e.id
+                         AND c.partition_key=e.partition_key AND c.span_start=0
+                         AND c.source_revision=v.revision""" if self.whole_events else ""
             rows = db.execute(
-                """SELECT v.event_id, v.revision, v.embedding FROM semantic_event_vectors_v1 v
-                   JOIN events e ON e.id=v.event_id AND e.partition_key=v.partition_key
-                   WHERE v.partition_key=? AND v.generation=? AND v.embedding IS NOT NULL
-                     AND e.archived_at IS NULL""", self._key,
+                f"""SELECT v.event_id, v.revision, v.embedding{length}
+                    FROM semantic_event_vectors_v1 v
+                    JOIN events e ON e.id=v.event_id AND e.partition_key=v.partition_key
+                    {locator}
+                    WHERE v.partition_key=? AND v.generation=? AND v.embedding IS NOT NULL
+                      AND e.archived_at IS NULL AND e.event_type='agent.memory'
+                      AND NOT EXISTS (SELECT 1 FROM retention_entries t WHERE t.kind='ticket'
+                          AND t.partition_key=e.partition_key AND t.event_id=e.id)""", self._key,
             )
 
             visible = (row for row in rows if row[0] not in protected)

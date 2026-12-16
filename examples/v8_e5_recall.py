@@ -23,8 +23,6 @@ from agent_memory.model_execution import ModelRuntime
 from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.adaptive import AdaptiveRetriever, RetrievalNeeds
 from agent_memory.retrieval.guard import GovernedCandidate
-from agent_memory.retrieval.retriever_plugin import register_sqlite_lexical_retriever
-from agent_memory.retrieval.semantic import SemanticRetrieverPlugin
 from agent_memory.retrieval.sqlite_semantic import SQLiteSemanticIndex
 from agent_memory.sqlite import SQLiteMemoryRepository
 from agent_memory_local_models.e5 import E5SmallV2, SPEC
@@ -186,9 +184,7 @@ async def run(db, model_dir):
         await index.index_events({key: text}, encoder)
     build_calls = len(runtime.receipts)
     loader = PluginLoader(core_version="0.1.0")
-    register_sqlite_lexical_retriever(loader, repo, whole_events=True)
-    loader.register(name="semantic-vector", kind=PluginKind.RETRIEVER,
-                    factory=lambda: SemanticRetrieverPlugin(encoder, index))
+    index.register_retrievers(loader, encoder)
     try:
         for name in ("scoped-lexical", "semantic-vector"):
             await loader.load(name, PluginKind.RETRIEVER, PluginContext(

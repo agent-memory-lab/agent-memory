@@ -28,8 +28,9 @@ def pack(groups, vectors):
 
 def expand_rows(rows, dimension):
     size = 8 * dimension
-    for identity, revision, blob in rows:
-        if (not isinstance(blob, bytes) or not blob or not 1 <= blob[0] <= MAX_WINDOWS
+    for identity, revision, blob, chars in rows:
+        expected = 1 + max(0, chars - spans.CHUNK_CHARS + STRIDE - 1) // STRIDE
+        if (not isinstance(blob, bytes) or not blob or not 1 <= blob[0] == expected <= MAX_WINDOWS
                 or len(blob) != 1 + blob[0] * size):
             raise ValueError("invalid stored window vectors")
         for i in range(1, len(blob), size):
@@ -56,7 +57,7 @@ def read_event(db, scope, identity, protected, *, whole):
            FROM events e JOIN lexical_chunks c ON c.source_table='events'
              AND c.source_id=e.id AND c.partition_key=e.partition_key AND c.span_start=0
            WHERE e.partition_key=? AND e.id=? AND e.archived_at IS NULL
-             AND e.event_type='agent.memory' AND c.source_chars<=?
+             AND e.event_type='agent.memory' AND c.source_chars<=? AND length(CAST(e.content AS BLOB))<=4*c.source_chars
              AND NOT EXISTS (SELECT 1 FROM retention_entries t WHERE t.partition_key=e.partition_key
                              AND t.kind='ticket' AND t.event_id=e.id)""",
         (scope.partition_key(), identity, MAX_SOURCE_WINDOW_CHARS if whole else spans.CHUNK_CHARS),
@@ -80,14 +81,16 @@ def complete_lexical(repository, scope, candidates):
         for candidate in candidates:
             item = candidate.item
             evidence = SourceEvidence.for_stored_event(item)
-            if (not item.metadata.get("excerpt") or evidence is None
-                    or evidence.source_chars > MAX_SOURCE_WINDOW_CHARS
-                    or item.metadata.get("event_type") != "agent.memory"):
-                result.append(candidate)
+            if (evidence is None or evidence.source_chars > MAX_SOURCE_WINDOW_CHARS
+                    or item.metadata.get("event_type") != "agent.memory"
+                    or candidate.source_event_ids != (item.id,)):
                 continue
             row = read_event(db, scope, item.id, protected, whole=True)
             if (row is None or evidence.revision != row["source_revision"]
                     or not evidence.matches_source(item.text, row["content"])):
+                continue
+            if not item.metadata.get("excerpt"):
+                result.append(candidate)
                 continue
             metadata = {"event_type": row["event_type"], "source_event_ids": (item.id,),
                         "matched_source_span": evidence.span.to_metadata(), **spans.lineage(row)}
