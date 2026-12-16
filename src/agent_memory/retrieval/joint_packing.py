@@ -43,6 +43,8 @@ class JointFocus:
     def __post_init__(self):
         if type(self.compact) is not bool or type(self.automatic) is not bool:
             raise TypeError("focus switches must be boolean")
+        if self.automatic and not self.compact:
+            raise ValueError("automatic focus requires compact mode")
         if type(self.groups) is not tuple or not 1 <= len(self.groups) <= 16:
             raise ValueError("joint focus requires 1 to 16 groups")
         patterns = []

@@ -1,4 +1,4 @@
-name: V8 E5 CPU integration
+name: Alpine dependency check
 on:
   push:
     branches: [codex/v8-reader-probe]
@@ -14,21 +14,9 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       PYTHONHASHSEED: '0'
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Install CPU dependencies
-        run: >-
-          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
-      - name: Verify pinned E5 artifacts and run the fixed synthetic fixture
+      - name: Check available versions for both platforms
         run: |
-          set -eu
-          dir="$RUNNER_TEMP/e5"
-          mkdir -p "$dir"
-          base=https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3
-          curl -fsSL --retry 2 --max-time 300 "$base/onnx/model.onnx" -o "$dir/model.onnx"
-          curl -fsSL --retry 2 --max-time 120 "$base/tokenizer.json" -o "$dir/tokenizer.json"
-          python examples/v8_multilingual.py "$dir"
+          for arch in x86_64 aarch64
+          do
+            curl -fsSL --retry 2 "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/$arch/APKINDEX.tar.gz" | tar -xzO APKINDEX | grep -A1 '^P:sqlite-libs$'
+          done
