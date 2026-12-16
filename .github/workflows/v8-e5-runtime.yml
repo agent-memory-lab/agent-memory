@@ -1,0 +1,53 @@
+name: V8 E5 CPU integration
+on:
+  pull_request:
+    branches: [dev/v8]
+    paths:
+      - .github/workflows/v8-e5-runtime.yml
+      - packages/local-models/src/agent_memory_local_models/e5.py
+      - examples/v8_e5_recall.py
+      - src/agent_memory/retrieval/sqlite_event_windows.py
+      - src/agent_memory/retrieval/sqlite_semantic.py
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install CPU dependencies
+        run: python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+      - name: Verify pinned E5 artifacts and run the fixed synthetic fixture
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+          python examples/v8_e5_recall.py "$dir" > "$RUNNER_TEMP/report.json"
+          cat "$RUNNER_TEMP/report.json"
+          python - "$RUNNER_TEMP/report.json" <<'PYTHON'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          assert r['query_calls'] == r['questions'] == 16 and r['failed_calls'] == 0
+          assert not any(a['degraded'] for a in r['arms'].values())
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v8-e5-runtime
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          retention-days: 14

@@ -164,3 +164,75 @@ def test_truncated_window_blob_rejected(tmp_path, batch):
         with pytest.raises(ValueError, match="window vectors"):
             await index.search((1, 0), SCOPE, limit=1)
     asyncio.run(run())
+
+
+def test_count_header_must_agree_with_source_even_when_blob_length_matches(tmp_path):
+    async def run():
+        index, docs = await stored(tmp_path / "m", ["alpha " * 200 + "quartz"])
+        await index.index_events(docs, WindowEncoder())
+        with index.repository._connection() as db:
+            db.execute("""UPDATE semantic_event_vectors_v1 SET embedding=
+                          CAST(X'01'||substr(embedding,2,16) AS BLOB)""")
+        with pytest.raises(ValueError, match="window vectors"):
+            await index.search((1, 0), SCOPE, limit=1)
+    asyncio.run(run())
+
+
+def test_legacy_excerpt_and_full_text_conflict_is_visible(tmp_path):
+    async def run():
+        path = tmp_path / "m"
+        index, docs = await stored(path, ["old " * 300 + "quartz"])
+        encoder = WindowEncoder()
+        await index.index_events(docs, encoder)
+        loader = PluginLoader(core_version="0.1.0")
+        register_sqlite_lexical_retriever(loader, index.repository)
+        loader.register(name="semantic-vector", kind=PluginKind.RETRIEVER,
+                        factory=lambda: SemanticRetrieverPlugin(encoder, index))
+        try:
+            for name in ("scoped-lexical", "semantic-vector"):
+                await loader.load(name, PluginKind.RETRIEVER, PluginContext(
+                    scope=SCOPE, resource_limits=PluginResourceLimits(), request_id=name,
+                ))
+            pipeline = AdaptiveRetriever(loader.loaded, TrustedResolver()).as_recall_pipeline(
+                needs=RetrievalNeeds(primary="hybrid")
+            )
+            async with AgentMemory.local(path, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                bundle = await memory.recall("quartz")
+                assert not bundle.relevant_memories and not bundle.citations
+                assert bundle.retrieval_metadata["fusion_conflicts"] == 1
+                assert bundle.retrieval_metadata["degraded"]
+                assert not bundle.retrieval_metadata["world_negative"]
+        finally:
+            await loader.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("batch", [None, 32])
+def test_ticket_cannot_displace_live_event_or_be_expanded(tmp_path, batch):
+    async def run():
+        path = tmp_path / "m"
+        index, docs = await stored(path, ["quartz " * 200, "basalt", "quartz"], batch)
+        encoder = WindowEncoder()
+        await index.index_events(docs, encoder)
+        first, second, third = docs
+        with index.repository._connection() as db:
+            for key in (first, third):
+                db.execute("INSERT INTO retention_entries VALUES(?,'ticket',?,?,NULL,'live','{}')",
+                           (SCOPE.partition_key(), key, key))
+        assert [h.item.id for h in await index.search((1, 0), SCOPE, limit=1)] == [second]
+        loader = PluginLoader(core_version="0.1.0")
+        index.register_retrievers(loader, encoder)
+        try:
+            for name in ("scoped-lexical", "semantic-vector"):
+                await loader.load(name, PluginKind.RETRIEVER, PluginContext(
+                    scope=SCOPE, resource_limits=PluginResourceLimits(), request_id=name,
+                ))
+            pipeline = AdaptiveRetriever(loader.loaded, TrustedResolver()).as_recall_pipeline(
+                needs=RetrievalNeeds(primary="hybrid")
+            )
+            async with AgentMemory.local(path, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                bundle = await memory.recall("quartz")
+                assert [m.id for m in bundle.relevant_memories] == [second]
+        finally:
+            await loader.close()
+    asyncio.run(run())
