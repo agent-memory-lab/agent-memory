@@ -62,7 +62,7 @@ index.register_retrievers(loader, encoder)
 
 ### 真实模型验证口径
 
-[验证程序](../../../examples/v8_e5_recall.py)在单个临时 SQLite 库中写入 28 条英文合成事件，用 16 道冻结开发题比较词法与混合。每路最多 8 个候选，另报融合前 8，最终同为 3 条、1,024 估算内容 token。以每道问题必需的完整原文和事件引用是否交齐计分，报告 20 个必需事件的命中、成对得失、降级、编码调用、输入 token 和召回延迟。延迟包括查询编码与终验，未计模型加载与索引构建。16 题的 P95 是单次样本最大值，不能推断生产尾延迟。
+[验证程序](../../../examples/v8_e5_recall.py)在单个临时 SQLite 库中写入 28 条英文合成事件，用 16 道冻结开发题比较词法、独立语义与混合。每路最多 8 个候选，另报融合前 8，固定 1,024 估算内容 token，分 3 条和 2 条两档独立召回。以每道问题必需的完整原文和事件引用是否交齐计分，报告 20 个必需事件的命中、成对得失、降级、编码调用、输入 token 和召回延迟。延迟包括查询编码与终验，未计模型加载与索引构建。16 题的 P95 是单次样本最大值，不能推断生产尾延迟。
 
 ```sh
 python -m pip install -e . -e 'packages/local-models[e5]'
@@ -71,7 +71,15 @@ PYTHONHASHSEED=0 python examples/v8_e5_recall.py /path/to/verified-e5
 
 [只读验证任务](../../../.github/workflows/v8-e5-runtime.yml)仅在同仓相关改动发往 dev/v8 的 PR 中运行，下载固定公开权重，校验摘要，只上传汇总。模型失败和降级不剔除题目。没有使用 Reader、独立留出集或付费 API，`answer_accuracy` 保持为空。
 
-### 2026-12-16 CPU 验证
+### 三路交付对照 · synthetic-e5-recall/2
+
+每档分别运行三次完整的 16 题召回，复用同一索引。独立语义仅向现有 available 路由提供 semantic-vector 插件。三路都经过组包、终验、整条原文与引用核对。逐题核对单路候选 ID 和名次与混合池的分路记录一致，同时核对两档候选排名。任一处漂移均中止比较。两档均能容纳每题最多两条必需事件。混合池并集可能超过单路深度，交付上限相同。
+
+报告中题号从 1 开始。每档分开统计各路交齐的题数、必需事件数、未列为必需的事件数、候选齐全但交付不齐的题号和两两比较的得失。未标注为必需的事件也可能有用。报告仅含计数和题号。构建耗时只计逐事件索引，构建与查询分开计量。每档独立语义和混合各编码 16 次，词法 0 次。固定顺序与小样本限制了延迟比较。
+
+`rendered_json_e5_tokens` 使用校验过的 E5 分词器，累计问题、按交付顺序排列的事件 ID、正文和来源所组成的紧凑 JSON 的未截断长度，含特殊 token。该值仅用于比较本地组包大小，未计聊天模板和生成模型分词差异。未发送给 Reader，`reader_input_tokens` 与 `answer_accuracy` 为空。重放旧协议请用下方对应版本。回退本次探针及其工作流即可恢复两路对照，无存储迁移。
+
+### 2026-12-16 CPU 验证 · 历史 /1
 
 [云端记录](https://github.com/agent-memory-lab/agent-memory/actions/runs/49700276947)使用实现版本 [2291dd41](https://github.com/agent-memory-lab/agent-memory/commit/2291dd41b586e972f43aae8eefaf1ee3dbf703b5) 的相同运行时代码和开发集，单独的执行配置见该次运行。报告 SHA-256 为 `27f56ccf0b8764ff428913e0e61e5aa841c56e0d5fde8a2a3528fe0dee95ce33`。语料与题目标签合并摘要为 `79a35d775e13e02f35bbab9edbf37ac7b866ac703dcf6f3122da1db8955e3bbc`。
 
