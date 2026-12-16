@@ -10,8 +10,17 @@ from dataclasses import dataclass, field
 from unicodedata import normalize
 
 from ..domain import MemoryBundle, MemoryKind
+from .analyzer import query_content_anchors
 from .evidence import SourceEvidence
 from .joint_selection import JointCandidate, select_joint
+
+
+# Positive retention hints only. They never decide the truth of a statement.
+_QUALIFIER = re.compile(
+    r"\b(?:not|no|never|except|unless|correction|instead|formerly|previously|until|since|"
+    r"before|after|moved|replaced|changed|cancelled|only)\b|更正|改为|取消|不再|除非|例外|此前|截至",
+    re.IGNORECASE,
+)
 
 
 def _phrase(text):
@@ -27,9 +36,13 @@ class JointFocus:
     """All groups are wanted; any phrase within one group is an alternative."""
 
     groups: tuple[tuple[str, ...], ...]
+    compact: bool = False
+    automatic: bool = False
     _patterns: tuple[re.Pattern, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
+        if type(self.compact) is not bool or type(self.automatic) is not bool:
+            raise TypeError("focus switches must be boolean")
         if type(self.groups) is not tuple or not 1 <= len(self.groups) <= 16:
             raise ValueError("joint focus requires 1 to 16 groups")
         patterns = []
@@ -42,6 +55,14 @@ class JointFocus:
         if len(set(patterns)) != len(patterns):
             raise ValueError("duplicate focus group")
         object.__setattr__(self, "_patterns", tuple(map(re.compile, patterns)))
+
+    @classmethod
+    def from_query(cls, text):
+        """Conservative lexical hints. Unsupported queries retain regular packing."""
+        terms = query_content_anchors(text)
+        if not 1 <= len(terms) <= 12 or any(len(t) > 128 for t in terms):
+            return None
+        return cls(tuple((t,) for t in terms), compact=True, automatic=True)
 
     def _matches(self, item):
         if item.kind is not MemoryKind.EVENT or item.metadata.get("excerpt"):
@@ -63,20 +84,47 @@ class JointFocus:
         if not tokens or not characters or not slots:
             return ranked
         candidates = []
+        mandatory = set()
+        if self.compact:
+            # Keep the first hit of each method even for zero lexical overlap.
+            # Whole-event retention keeps in-turn negation and qualifiers intact.
+            for i, row in enumerate(ranked):
+                if i == 0 or any(rank == 1 for _, rank in row.method_ranks):
+                    mandatory.add(i)
+                if self._matches(row.item) and _QUALIFIER.search(row.item.text):
+                    mandatory.add(i)
+            if len(mandatory) > slots or len(mandatory) + len(self.groups) > 16:
+                return ranked
+        required = tuple(map(str, range(len(self.groups))))
+        pins = {i: f"pin-{i}" for i in sorted(mandatory)}
         for rank, candidate in enumerate(ranked):
             item = candidate.item
+            covers = self._matches(item)
+            if rank in pins:
+                if item.kind is not MemoryKind.EVENT or item.metadata.get("excerpt"):
+                    return ranked
+                covers += (pins[rank],)
             if (candidate.source_event_ids != (item.id,) or len(item.text) > characters
-                    or not (covers := self._matches(item))):
+                    or not covers):
                 continue
             # Charge each item for its tighter resource. Conservative when
             # mixing scripts. The normal packer still enforces both hard caps.
             cost = max(estimate(item.text), (len(item.text) * tokens + characters - 1) // characters)
             if cost <= tokens:
                 candidates.append(JointCandidate(str(rank), rank, cost, covers, rank=rank))
+        if self.automatic:
+            observed = {key for c in candidates for key in c.covers}
+            required = tuple(key for key in required if key in observed)
+            if not required:
+                return ranked
         solution = select_joint(
-            tuple(candidates), tuple(map(str, range(len(self.groups)))),
+            tuple(candidates), required + tuple(pins.values()),
             budget=tokens, item_limit=slots,
         )
         chosen = {int(key) for key in solution.keys}
+        if self.compact:
+            if not solution.complete or not solution.exact:
+                return ranked
+            return [ranked[i] for i in sorted(chosen)]
         return ([ranked[i] for i in sorted(chosen)]
                 + [c for i, c in enumerate(ranked) if i not in chosen])

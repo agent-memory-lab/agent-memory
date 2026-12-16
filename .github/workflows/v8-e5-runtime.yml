@@ -43,7 +43,9 @@ jobs:
           python - "$RUNNER_TEMP/report.json" <<'PYTHON'
           import json, sys
           r = json.load(open(sys.argv[1]))
-          assert r['query_calls'] == r['questions'] == 16 and r['failed_calls'] == 0
+          assert r['query_calls'] == 3 * r['questions'] == 48 and r['failed_calls'] == 0
+          assert set(r['arms']) == {'lexical', 'dense', 'hybrid', 'joint'}
+          assert r['arms']['hybrid']['complete_questions']['delivered'] == 16
           assert not any(a['degraded'] for a in r['arms'].values())
           PYTHON
       - uses: actions/upload-artifact@v4
