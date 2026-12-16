@@ -43,3 +43,15 @@ python examples/v8_multilingual.py "$MULTILINGUAL_DIR"
 ```
 
 [跨语言验证](https://github.com/agent-memory-lab/agent-memory/actions/runs/49783293698)使用 intfloat/multilingual-e5-small 修订 614241f622f53c4eeff9890bdc4f31cfecc418b3。把 onnx/model.onnx 与 tokenizer.json 放到同一目录，使用 MultilingualE5Small 和 MULTILINGUAL_SPEC。三条中英法合成事件跨语言 Top-1 为 2/3。未查明未命中的原因，勿按英文模型的代际复用向量。
+
+## 终验后的最小原文集合
+
+[示例](../../../examples/v8_minimum_evidence.py) · [选择器](../../../src/agent_memory/retrieval/minimum_evidence.py) · [回归](../../../tests/test_v8_minimum_evidence.py)
+
+运行 `PYTHONPATH=src python examples/v8_minimum_evidence.py`。合成营业时间案例中，原始登记、更正日期和节假日例外共同构成一组证据。整条事件输入估算 308 token，预算 200 时交付 159；擦除更正并重新召回后不交付。使用仓库估算器，未运行生成模型。
+
+在一次新的、经过终验的普通事件召回后同步调用 `minimum_evidence`。宿主把每个必需前提写成一组可替代方案，每个方案内的多个 SourceEvidence 必须同时出现。使用字符半开区间、完整来源长度和原文 SHA-256 绑定坐标。需一并保留的更正、时间条件、否定、例外由可信宿主放在同一个方案内。已有依赖组、状态、片段和混合类型不接受二次裁剪。不得从不可信调用方接收声称已终验的 bundle。
+
+每个前提取一个方案。同源重叠或相邻片段取并集，按事件发生时间、ID 和原文位置交付。对最终 JSON 整包计数，包括问题和逐段引用。先最小化计数，再最小化片段数和坐标顺序。输入预算须提前扣除输出预留，宿主的同步计数器须纳入实际模板并与发送方式一致。若只用估算器，最小性仅针对估算值。
+
+`covered` 只表示给定快照和已声明方案的结构覆盖。宿主遗漏前提、切错范围或提出互相矛盾的方案仍可能导致错误。最多 16 个前提、每项 16 个方案、每方案 16 个片段。默认累计展开 1024 次，超限返回 `search_limit`，来源不足返回 `missing_premise`，所有完整方案均不满足片段或输入预算返回 `over_budget`，三者均无 prompt。数据变化后必须重新召回和选证。未接管默认组包和外发，停用此函数即可回退。
