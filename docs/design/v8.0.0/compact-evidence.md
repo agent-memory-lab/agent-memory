@@ -1,0 +1,45 @@
+# V8 · 预算选证与 Reader 诊断
+
+2026-12-16。默认召回不变。用 [E5 示例](../../../examples/v8_e5_recall.py) 注册同一 SQLite 完整事件索引后，可用 `RetrievalNeeds(primary="dense")` 单独运行语义召回。自动选证按问题构造，不向候选检索器提供评分标签。
+
+```python
+from agent_memory.retrieval.adaptive import RetrievalNeeds
+from agent_memory.retrieval.joint_packing import JointFocus
+
+pipeline = adaptive.as_recall_pipeline(
+    select_needs=lambda q: RetrievalNeeds(primary="hybrid", joint_focus=JointFocus.from_query(q.text))
+)
+```
+
+### 选择边界
+
+- 显式 `JointFocus(groups, compact=True)` 复用现有约束搜索，按覆盖、保守成本、条数和排名选出完整事件。覆盖不全或搜索发生剪枝时回到原排序。成本合并字符和估算 token，最优性仅适用于给定候选与成本。停止发生于打包阶段，未减少候选召回调用。
+- 自动模式只在普通完整事件前缀超过剩余估算预算一半且能放下时尝试精简。保留头部、各路首位、低成本事件以及与关注点相交且含限定提示的事件。只对可观察的词面覆盖求解。按时间恢复交付顺序，保留引用和最终权限复查。提示词可能漏掉隐含更正或跨事件指代，不能证明事实完整、有效或缺失。joint_pruned 统计候选列表缩减，含原本排在名额之外的候选。
+- 可用 [decompose_query](../../../src/agent_memory/retrieval/requirements_focus.py) 调用一次宿主授权的 Reader。适配器只收问题和空证据，输出 JSON 数组，每项提供问题原文 quote 和同义词列表 aliases。格式或原文核对失败时退回词面提示，授权与调用异常上抛。候选别名不能作为事实。该接口已做契约测试，四组实测使用词面提示。
+- [LiveAliasResolver](../../../src/agent_memory/consolidation/entity_aliases.py) 接入 EntityRetrieverPlugin，每次读取宿主最新授权别名，不缓存。歧义不自动合并。宿主仍须提供完整增量数据、撤回记录与实体索引。未建立通用自动实体图谱。
+- [index.observe](../../../src/agent_memory/retrieval/sqlite_semantic.py) 显式接收同库同域 memory、原文、编码器及幂等键。原文提交后编码。失败通过 IndexingFailed.receipt 暴露已提交记录，可按相同幂等键重试。无后台全库回填或自动外发。
+
+### 固定开发集与反例
+
+[首轮实验](https://github.com/agent-memory-lab/agent-memory/actions/runs/49782232160)在 16 道英文合成题中将内容估算降至 1680 token，却仅交齐 10 题。按此失败改动了停止条件，故下表属于同集开发回归。每路最多 8 条，最终最多 3 条、1024 估算内容 token。混合与联合按题核对候选 ID 集。共 28 条事件，20 个必需事件，未使用独立留出集。
+
+[修订后实测及运行配置](https://github.com/agent-memory-lab/agent-memory/actions/runs/49782616005)使用真实 E5 和 google/flan-t5-small（0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab）。Reader 上限 512 输入、48 输出，超限不截断，按固定分母记录。输入总量仅累计实际运行的题。答案词项齐全且必需原文交齐才计命中，不能识别语义矛盾。正式 QA 准确率未测。
+
+| 策略 | 交齐 /16 | 内容估算 | 超限 | 实际 Reader 输入合计 | 有证据且答案词项齐全 /16 |
+|---|---:|---:|---:|---:|---:|
+| 词法 | 12 | 3902 | 3 | 1862 | 4 |
+| Dense | 16 | 7514 | 6 | 2951 | 6 |
+| Hybrid | 16 | 6641 | 4 | 3318 | 6 |
+| Hybrid + 联合选证 | 16 | 4522 | 0 | 4534 | 8 |
+
+同一开发集的内容估算减少 31.9%，实际生成请求从 12 增至 16，无法据此宣称总推理费用下降。联合组 8 题未命中全部答案词项。对照同时改变了选证与时间排序，尚未隔离两者贡献。
+
+复现使用 Python 3.13、NumPy 2.2.6、ONNX Runtime 1.22.1、tokenizers 0.21.4、CPU torch 2.7.1、transformers 4.53.2、sentencepiece 0.2.1。按 local-models 文档部署 E5，Reader 目录提供标准 safetensors、配置、分词器与记录版本的 revision 文件。模型由宿主离线提供。常规 CI 验证四路检索，Reader 单独运行。
+
+```sh
+export PYTHONPATH=src:packages/local-models/src PYTHONHASHSEED=0
+python examples/v8_e5_recall.py "$E5_DIR" --reader-dir "$FLAN_DIR"
+python examples/v8_multilingual.py "$MULTILINGUAL_DIR"
+```
+
+[跨语言验证](https://github.com/agent-memory-lab/agent-memory/actions/runs/49783293698)使用 intfloat/multilingual-e5-small 修订 614241f622f53c4eeff9890bdc4f31cfecc418b3。把 onnx/model.onnx 与 tokenizer.json 放到同一目录，使用 MultilingualE5Small 和 MULTILINGUAL_SPEC。三条中英法合成事件跨语言 Top-1 为 2/3。未查明未命中的原因，勿按英文模型的代际复用向量。
