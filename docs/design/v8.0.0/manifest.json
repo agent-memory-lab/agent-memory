@@ -156,7 +156,7 @@
     "experiments/public_longmemeval/public_retrieval.py": "1111fcb19caa61ba0df50a2097540b600c191015",
     "experiments/public_longmemeval/tests/test_v8_blind_projection.py": "77dde1f2788525710304682cd259c29f986077be",
     "experiments/public_longmemeval/tests/test_v8_dense_replay.py": "10cf419cef00b980f93781960f6c8eff5dc5ffee",
-    "experiments/public_longmemeval/tests/test_v8_development_replay.py": "e2f07eb4d0b2cdd06ced19ae6b136a8edb4586da",
+    "experiments/public_longmemeval/tests/test_v8_development_replay.py": "e7c0fa60e9cd8d1cd8eb52a1d9174dab80d4a2ea",
     "experiments/public_longmemeval/tests/test_v8_e5_cpu.py": "ddd987bd83aa7ead626acd4e28fefaaf6fccaddf",
     "experiments/public_longmemeval/tests/test_v8_e5_development.py": "183109b8cb29bcaf04f479f574df82ddfa805ba9",
     "experiments/public_longmemeval/tests/test_v8_e5_score.py": "1ac1929f59cfb7cef2b6abf3ad9a515274369179",
@@ -275,7 +275,20 @@
     "base": "00168db38f9c5eb0f2db3a4eda17b2b5b28b6e5d",
     "source_run": 49667811404,
     "source_artifact": 16940538889,
-    "scope": "50 development cases only, fixed dataset/protocol, no model or holdout; frozen selection and loss report bind explicit profile; historical gate remains default; R11 replay and CI pending",
-    "quality_acceptance": false
+    "scope": "50 development cases only, fixed dataset/protocol, no model or holdout scoring; real R11 replay succeeded; cross-platform fixture correction pending CI; historical gate remains default",
+    "quality_acceptance": false,
+    "r11_replay": {
+      "head": "4ac1af7143de6dd168f7fe0b2c01c2f0070d32bb",
+      "run": 49687467701,
+      "artifact": 16949521530,
+      "artifact_sha256": "85973466f30d56729b282ae2c8dedb97c6ef36687428b461cfb3ad53f4ad8430",
+      "cases": 50,
+      "first_failure": {
+        "no_observed_failure": 37,
+        "L2": 12,
+        "L1": 1
+      },
+      "model_qa_acceptance": false
+    }
   }
 }

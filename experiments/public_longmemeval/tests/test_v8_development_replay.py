@@ -55,26 +55,33 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
         monkeypatch.setattr(module, "PROTOCOL_DIR", protocol)
         monkeypatch.setattr(module, "MANIFEST_SHA256", runner.public.sha(protocol / "manifest.json"))
 
-    # The test's own control digest is scoped to this fixture, never a production override.
-    original = selection.controls
+    # Register the synthetic pin before the real freeze reads it. Never change
+    # the pin on replay: a mismatched control must still fail validation.
+    original = runner.projected.freeze_projected
+    registered = False
 
-    def synthetic_controls(trace, run, cohort, manifest, *, control_profile=None):
-        assert control_profile == profile
-        paired = {(r["case_id"], r["arm"]): r for r in run["rows"]}
-        reference = []
-        for row in trace["rows"]:
-            cid = row["case_id"]
-            arms = [{k: paired[cid, arm][k] for k in selection.DELIVERY} for arm in runner.dev.ARMS]
-            reference.append([cid, *[list(row["stages"][s].items()) for s in runner.ca.STAGES[:-1]], *arms])
-        digest = sha256(json.dumps(reference, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        if profile is None:
-            for module in (selection, loss):
-                monkeypatch.setattr(module, "CONTROL_SHA256", digest)
-        else:
-            monkeypatch.setattr(selection, "R11_V2_CONTROL_SHA256", digest)
-        return original(trace, run, cohort, manifest, control_profile=control_profile)
+    def freeze_with_synthetic_pin(projection, candidates, matched, **kwargs):
+        nonlocal registered
+        assert kwargs.get("control_profile") == profile
+        if not registered:
+            trace, _ = selection.read_artifact(candidates)
+            run, _ = selection.read_artifact(matched)
+            paired = {(r["case_id"], r["arm"]): r for r in run["rows"]}
+            reference = []
+            for row in trace["rows"]:
+                cid = row["case_id"]
+                arms = [{k: paired[cid, arm][k] for k in selection.DELIVERY} for arm in runner.dev.ARMS]
+                reference.append([cid, *[list(row["stages"][s].items()) for s in runner.ca.STAGES[:-1]], *arms])
+            pin = sha256(json.dumps(reference, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if profile is None:
+                for module in (selection, loss):
+                    monkeypatch.setattr(module, "CONTROL_SHA256", pin)
+            else:
+                monkeypatch.setattr(selection, "R11_V2_CONTROL_SHA256", pin)
+            registered = True
+        return original(projection, candidates, matched, **kwargs)
 
-    monkeypatch.setattr(selection, "controls", synthetic_controls)
+    monkeypatch.setattr(runner.projected, "freeze_projected", freeze_with_synthetic_pin)
     runner.project(root)
     assert not source.exists()
     asyncio.run(runner.freeze(root, control_profile=profile))
@@ -83,6 +90,16 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
     with pytest.raises(ValueError, match="frozen control profile mismatch"):
         runner.score(root, control_profile="r11-v2" if profile is None else None)
     assert source.exists() and not (root / "scoring.json").exists()
+    frozen_file = root / "selected.json"
+    saved = frozen_file.read_bytes()
+    frozen = json.loads(saved)
+    assert frozen["control_sha256"] == selection.expected_control(profile)
+    frozen["control_sha256"] = "0" * 64
+    frozen_file.write_text(json.dumps(frozen), encoding="utf-8")
+    with pytest.raises(ValueError, match="frozen control profile mismatch"):
+        runner.score(root, control_profile=profile)
+    assert source.exists() and not (root / "scoring.json").exists()
+    frozen_file.write_bytes(saved)
     runner.score(root, control_profile=profile)
     assert not source.exists()
     assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json"}
