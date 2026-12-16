@@ -40,6 +40,12 @@ def test_independent_delivery_and_budget_accounting(monkeypatch, tmp_path):
         assert dense["complete_questions"]["pool"] == 4
         assert dense["complete_questions"]["delivered"] == trial["items"]
         assert dense["pool_complete_delivery_incomplete"] == list(range(trial["items"] + 1, 5))
+        loss = dense["loss_trace"][-1]
+        assert loss["question"] == 4
+        assert loss["candidates"][3] == {
+            "event": "m03", "ranks": {"semantic": 4}, "required": True, "delivered": False
+        }
+        assert sum(c["delivered"] for c in loss["candidates"]) == trial["items"]
         assert trial["delivery_changes"]["semantic_vs_lexical"]["lost"] == list(range(5, 17))
         for arm in arms.values():
             assert arm["delivered_events"] <= trial["items"] * 16

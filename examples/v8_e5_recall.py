@@ -178,6 +178,24 @@ def verify_channels(arms):
             raise ValueError("hybrid channel IDs or ranks drifted")
 
 
+def loss_trace(pairs):
+    """Use fixture ordinals only. Consult required IDs after all deliveries."""
+    losses = []
+    for ordinal, (need, row) in enumerate(pairs, 1):
+        if not need <= row["pool"] or need <= row["delivered"]:
+            continue
+        # Keep actual candidate order; the packer can reorder score ties.
+        losses.append({
+            "question": ordinal,
+            "candidates": [
+                {"event": key, "ranks": ranks, "required": key in need,
+                 "delivered": key in row["delivered"]}
+                for key, ranks in row["ranks"].items()
+            ],
+        })
+    return losses
+
+
 def score(arms):
     verify_channels(arms)
     required = [{f"m{i:02}" for i in ids} for ids in REQUIRED]
@@ -188,6 +206,7 @@ def score(arms):
         hits = {stage: [need <= row[stage] for need, row in pairs] for stage in stages}
         complete[mode] = hits["delivered"]
         ms = sorted(row["ms"] for row in rows)
+        losses = loss_trace(pairs)
         summary[mode] = {
             "complete_questions": {k: sum(v) for k, v in hits.items()},
             "evidence_events": {k: sum(len(need & row[k]) for need, row in pairs) for k in stages},
@@ -195,10 +214,8 @@ def score(arms):
                                    for i, name in enumerate(GROUPS)},
             "delivered_events": sum(len(row["delivered"]) for row in rows),
             "extra_events": sum(len(row["delivered"] - need) for need, row in pairs),
-            "pool_complete_delivery_incomplete": [
-                i for i, (need, row) in enumerate(pairs, 1)
-                if need <= row["pool"] and not need <= row["delivered"]
-            ],
+            "pool_complete_delivery_incomplete": [loss["question"] for loss in losses],
+            "loss_trace": losses,
             "rendered_json_e5_tokens": sum(row["rendered"] for row in rows),
             "degraded": sum(row["degraded"] for row in rows),
             "content_tokens_estimated": sum(row["tokens"] for row in rows),
