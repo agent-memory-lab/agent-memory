@@ -167,6 +167,7 @@ class GovernedRecallPipeline:
             packing=packed.trace,
             degraded=(
                 parallel.degraded
+                or bool(parallel.fusion.trace.conflict_count)
                 or bool(guarded.rejected)
                 or bool(packed.bundle.retrieval_metadata["state_dropped_budget"])
                 or rank_trace is not None
@@ -182,6 +183,7 @@ class GovernedRecallPipeline:
                 "query_policy_version": query.policy_version,
                 "run_id": query.run_id,
                 "candidate_limit": candidate_limit,
+                "fusion_conflicts": parallel.fusion.trace.conflict_count,
                 "fusion_truncated": parallel.fusion.trace.truncated,
                 "coverage": "partial",
                 "world_negative": False,

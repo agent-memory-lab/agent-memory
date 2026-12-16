@@ -30,6 +30,7 @@ class ScopedLexicalRetrieverPlugin:
 
     def __init__(self, source: ScopedEvidenceSource) -> None:
         self._source = source
+        self._whole_repository = None
         self._context: PluginContext | None = None
         self._manifest = PluginManifest(
             name="scoped-lexical",
@@ -49,11 +50,16 @@ class ScopedLexicalRetrieverPlugin:
 
     @classmethod
     def from_sqlite(
-        cls, repository: "SQLiteMemoryRepository"
+        cls, repository: "SQLiteMemoryRepository", *, whole_events: bool = False
     ) -> "ScopedLexicalRetrieverPlugin":
         from .sqlite_source import SQLiteRecentEventEvidenceSource
 
-        return cls(SQLiteRecentEventEvidenceSource(repository))
+        if type(whole_events) is not bool:
+            raise TypeError("whole_events must be a boolean")
+        plugin = cls(SQLiteRecentEventEvidenceSource(repository))
+        if whole_events:
+            plugin._whole_repository = repository
+        return plugin
 
     def plugin_manifest(self) -> PluginManifest:
         return self._manifest
@@ -106,20 +112,27 @@ class ScopedLexicalRetrieverPlugin:
             max_items=min(limits.max_batch_size, 512),
             channels=query.channels,
         )
+        candidates = tuple(result.candidates)
+        if self._whole_repository is not None and candidates:
+            from .sqlite_event_windows import complete_lexical
+
+            candidates = await asyncio.to_thread(
+                complete_lexical, self._whole_repository, query.scope, candidates
+            )
         if context is not self._context or context.cancelled or context.expired:
             raise PluginError(
                 "retriever context expired before returning candidates",
                 code=PluginErrorCode.PLUGIN_LOAD_FAILED,
             )
-        return tuple(result.candidates)
+        return candidates
 
 
 def register_sqlite_lexical_retriever(
-    loader: "PluginLoader", repository: "SQLiteMemoryRepository"
+    loader: "PluginLoader", repository: "SQLiteMemoryRepository", *, whole_events: bool = False
 ) -> None:
     """Register an opt-in local retriever without changing the default recall path."""
     loader.register(
         name="scoped-lexical",
         kind=PluginKind.RETRIEVER,
-        factory=lambda: ScopedLexicalRetrieverPlugin.from_sqlite(repository),
+        factory=lambda: ScopedLexicalRetrieverPlugin.from_sqlite(repository, whole_events=whole_events),
     )

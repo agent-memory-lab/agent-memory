@@ -14,7 +14,9 @@
   "implementation_validation": "phase-01.md",
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
+    ".github/workflows/v8-e5-runtime.yml": "63684b3aae27cbfc44ff01901dad0ed158d8de58",
     "docs/design/v8.0.0/r11_sqlite_history_probe.py": "b035e709b72a7a8e5a34ac073384149819f25094",
+    "examples/v8_e5_recall.py": "8cd56075eaf51a9c8523c3322121c4ee5912a546",
     "examples/v8_joint_recall.py": "9172bc767b8f9782ee18ffb80c3e556a402cb8d7",
     "examples/v8_mvp.py": "5218fa37408b15f8edc05e5e39c13d4ad9d7826c",
     "examples/v8_runtime.py": "c32869776daaae1952d40c837f01fc8b4df7da1b",
@@ -31,6 +33,10 @@
     "experiments/public_longmemeval/v8_qa_attribution.py": "5a54e8029bd0c483c2ac56adbfe95829a2d7ad52",
     "experiments/public_longmemeval/v8_selection.py": "b047dcc59d976d885a67f3ea696e010d194a188c",
     "experiments/public_longmemeval/v8_window_oracle.py": "3e3c087f20cb13c53803101491ecaac00b156155",
+    "packages/local-models/README.md": "0fd3c740d624631acff1fb760d877fa444e0128b",
+    "packages/local-models/pyproject.toml": "f27438e44a34a6e3373c9fb45db7a3a34b4a239f",
+    "packages/local-models/src/agent_memory_local_models/e5.py": "01e3428bd675fe988b16f826ad7ef87d33b20955",
+    "packages/local-models/tests/test_e5.py": "acbaa8bea63f03f0ae65777e6e7c12cbe92226e2",
     "packages/mcp-server/src/agent_memory_mcp/cli.py": "273660151da652d3102efa5249ed61e155473135",
     "packages/mcp-server/tests/test_restore_cli.py": "f06f3475dfddfa19d590510799592d56e51d9ccc",
     "packages/postgres/migrations/026_restore_barrier.sql": "2c2e73d37b74a65628c72f0760203742789eb608",
@@ -90,19 +96,21 @@
     "src/agent_memory/retrieval/evidence_research_contracts.py": "afeb0121bb8a3c7b5098b1c0dd7f8e92f38cfb53",
     "src/agent_memory/retrieval/fact_delivery.py": "d6ea436b158c9f7347ec62df8f2434322f952193",
     "src/agent_memory/retrieval/fact_lookup.py": "f687e024f8622ec2d74190da86e7d3d92098c137",
-    "src/agent_memory/retrieval/governed.py": "265ab54696e395bcc0aa2f609b85316bab203c38",
+    "src/agent_memory/retrieval/governed.py": "6f55055ad5007dd4e4e659f3bd4e0df9510e4c57",
     "src/agent_memory/retrieval/identity_join.py": "9850507565e86bce99a1a09dae564d28c5193456",
     "src/agent_memory/retrieval/joint_packing.py": "e42ca3c7c832153dd9fff370997424328dfbcb37",
     "src/agent_memory/retrieval/joint_selection.py": "ecb60a4cd54f7eb55c1998cd2459cbbdb14a61cd",
     "src/agent_memory/retrieval/requirement_graph.py": "215e2f48b03128c504ac455069f9568d860818f6",
+    "src/agent_memory/retrieval/retriever_plugin.py": "d82162a9c3eab255f136cd7a1adc3ab65f6d1bc8",
     "src/agent_memory/retrieval/semantic_scan.py": "924434f922a24de5d1141fca9abd668c2bf2b939",
     "src/agent_memory/retrieval/sqlite_census_delivery.py": "c639fbcb9c8d253492abf7259fd6f732fdc8ee26",
     "src/agent_memory/retrieval/sqlite_census_epochs.py": "39da862fe6450a3e5625da3f46cd8427003a48b3",
     "src/agent_memory/retrieval/sqlite_census_handoff.py": "266cabe41a87c9f0b34869e090cfeea18e037aec",
     "src/agent_memory/retrieval/sqlite_census_revisions.py": "5357818e0d65b3b38c09062aeb8ac445994c8157",
+    "src/agent_memory/retrieval/sqlite_event_windows.py": "6ea823076832fac691fec1d898bae5197134263a",
     "src/agent_memory/retrieval/sqlite_fact_lookup.py": "e107b02ab0a5840869eed27eaa3b19db496f492e",
     "src/agent_memory/retrieval/sqlite_identity_guard.py": "49b70d64e62d194a9017637989223e9f0cadaffb",
-    "src/agent_memory/retrieval/sqlite_semantic.py": "3db0687c696829860018cc83e7650dbd36a0d06b",
+    "src/agent_memory/retrieval/sqlite_semantic.py": "45ad5c30448bb39a4926ceef74c151a11eb403fd",
     "src/agent_memory/retrieval/temporal_history.py": "646e33b8844a2fb75b587d9a91dda09a1d82e574",
     "src/agent_memory/retrieval/temporal_join.py": "cc15cfbd9db9d4b9266746237acd1bb1b888583f",
     "src/agent_memory/runtime.py": "55c200fab149d073b36ee599bcaa7fd18714049f",
@@ -154,7 +162,8 @@
     "tests/test_v8_sqlite_dependency_queries.py": "8b6d31d4b2114755366f5f22241aaaad4dbf80df",
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
-    "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723"
+    "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
   },
   "sha256": "759dd00eeac8a00cd73ae6f40637758bc63c794c85f7c83b705268dc6fd83a01",
   "document_hashes": {
@@ -190,8 +199,8 @@
     "docs/design/v8.0.0/requirements.md": "0a6a9cb2954268041d5fc53564ac5f3efa5537a0635073086f31d6388bc11b0a",
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
-    "docs/design/v8.0.0/sqlite-semantic-n03.md": "596413ed2ecae9cc2067ecebeb9c8bd58533c204aaca9e201768a4e7fae4345c",
-    "docs/design/v8.0.0/task.md": "daec871af95bdc4d61ab8138667a94c33f7792cd82dedf2f1ac1662e970e025b",
+    "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
+    "docs/design/v8.0.0/task.md": "09ec0500056e996a6f25b400ea3459b4eff6c344097348ef0aea3136ea528389",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
@@ -227,5 +236,12 @@
     "base": "b2bf1f64c55cccde8f6425f41c9e7933ba3cc1c6",
     "validation": "sqlite-semantic-n03.md",
     "opt_in": true
+  },
+  "sqlite_whole_events": {
+    "implementation_commit": "2291dd41b586e972f43aae8eefaf1ee3dbf703b5",
+    "base": "00168db38f9c5eb0f2db3a4eda17b2b5b28b6e5d",
+    "validation": "sqlite-semantic-n03.md",
+    "opt_in": true,
+    "answer_accuracy": null
   }
 }
