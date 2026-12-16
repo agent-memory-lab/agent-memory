@@ -30,3 +30,7 @@ python -m experiments.public_longmemeval.v8_loss_report \
 - `unauthorized_delivery` 单列越权交付。上述字段需由独立复核提供，本命令仅记录其摘要和标记。
 
 输出不含问答原文。Native 与 BM25、全部轮次选证与 Native 的改善和退化按完整轮次数逐题比较。它们不代表回答准确率或统计显著性。命令不调用模型，也不签发质量验收结果。
+
+## 版本 2：可行性与选择损失分离
+
+原 /1 输出保留用于历史复算；`--report-version 2` 仅接收不含额外观测的已校验 oracle。开发回放同时导出 loss.json 和 loss-v2.json，选证策略、候选和冻结协议不变。L2 仅在整窗能交齐或实际已选齐时记 true；整窗装不下不证明片段不可行，故为 null。其证明范围是估算正文 token，不是最终 Reader 模板 token。L3 在可行整窗上界严格大于实际完整交付轮次时记 false，即使同时缺少候选；选齐也不能证明实际 Reader 收到，故 L3 不自动记 true。selection_complete、whole_window_feasible、feasible_selection_gap 与 reader_delivery_verified 独立登记。/2 不接受仅含摘要的 /1 额外观测；真实回执与判分绑定另行验收。无正式 QA、留出集或付费调用。

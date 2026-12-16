@@ -152,7 +152,7 @@ def scoring_rows(selected):
 
 def score(root, *, control_profile=None):
     from .v8_projected_oracle import audit_projected
-    from .v8_loss_report import diagnose
+    from .v8_loss_report import diagnose, reclassify_selection_only
 
     digest = (root / "blind.sha256").read_text(encoding="ascii")
     labels = root / "scoring.json"
@@ -189,6 +189,7 @@ def score(root, *, control_profile=None):
     }
     dev.write_new(out / "metrics.json", metrics)
     dev.write_new(out / "loss.json", loss)
+    dev.write_new(out / "loss-v2.json", reclassify_selection_only(loss))
     print(json.dumps({"cases": loss["cases"], "first_failure": loss["first_failure"]}))
 
 

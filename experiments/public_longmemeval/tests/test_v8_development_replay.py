@@ -102,7 +102,7 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
     frozen_file.write_bytes(saved)
     runner.score(root, control_profile=profile)
     assert not source.exists()
-    assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json"}
+    assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json", "loss-v2.json"}
     for path in (root / "export").iterdir():
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))

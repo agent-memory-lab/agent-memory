@@ -123,6 +123,41 @@ class LossTests(unittest.TestCase):
             loss.diagnose(self.source, oracle_sha256=sha(self.source))
 
 
+    def test_v2_separates_feasibility_and_selection(self):
+        report = loss.reclassify_selection_only(self.diagnose())
+        row = report["per_case"][0]
+        self.assertEqual(report["schema"], "v8-native-loss-report/2")
+        self.assertTrue(row["layers"]["L2"])
+        self.assertFalse(row["layers"]["L3"])
+        self.assertEqual(row["first_failed_layer"], "L3")
+        self.assertIsNone(row["reader_delivery_verified"])
+
+    def test_v2_whole_window_limit_does_not_prove_excerpt_infeasibility(self):
+        self.rows["per_case"] = [case(bound=1, outcome="whole_windows_over_budget")]
+        row = loss.reclassify_selection_only(self.diagnose())["per_case"][0]
+        self.assertFalse(row["whole_window_feasible"])
+        self.assertIsNone(row["layers"]["L2"])
+        self.assertIsNone(row["layers"]["L3"])
+        self.rows["per_case"] = [case(bound=1, full=2, outcome="native_complete")]
+        row = loss.reclassify_selection_only(self.diagnose())["per_case"][0]
+        self.assertTrue(row["layers"]["L2"])
+        self.assertTrue(row["selection_complete"])
+        self.assertIsNone(row["layers"]["L3"])
+
+    def test_v2_concurrent_candidate_and_selection_loss(self):
+        self.rows["per_case"] = [case(pool=1, bound=1, full=0, outcome="missing_candidate")]
+        row = loss.reclassify_selection_only(self.diagnose())["per_case"][0]
+        self.assertEqual(row["failed_layers"], ["L1", "L3"])
+        self.assertIsNone(row["layers"]["L2"])
+        self.rows["per_case"] = [case(pool=1, bound=1, full=1, outcome="missing_candidate")]
+        row = loss.reclassify_selection_only(self.diagnose())["per_case"][0]
+        self.assertEqual(row["failed_layers"], ["L1"])
+
+    def test_v2_rejects_unbound_observations(self):
+        with self.assertRaisesRegex(ValueError, "selection-only"):
+            loss.reclassify_selection_only(self.diagnose({"a": receipt(delivery_matches=True)}))
+
+
 class OracleIntegrationTests(unittest.TestCase):
     def test_only_neutral_development_ids_needed(self):
         self.assertEqual(len(loss._development_ids()), 50)

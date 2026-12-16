@@ -182,6 +182,49 @@ def diagnose(oracle, *, oracle_sha256, checks=None, checks_sha256=None, control_
                 quality_acceptance=False, model_calls=0, per_case=cases)
 
 
+
+def reclassify_selection_only(report):
+    """Reclassify a validated, observation-free v1 report without reretrieval.
+
+    Whole-window feasibility is a sufficient witness, not an impossibility
+    proof for excerpts. Never promote unbound legacy sidecar observations.
+    """
+    if report["schema"] != "v8-native-loss-report/1" or report["checks_sha256"] is not None:
+        raise ValueError("v2 requires a selection-only validated report")
+    cases = []
+    for row in report["per_case"]:
+        if row["checks"]:
+            raise ValueError("v2 does not accept legacy observations")
+        layers = dict.fromkeys(LAYERS)
+        selection_complete = whole_window_feasible = feasible_selection_gap = None
+        if not row["abstention"]:
+            n, pool, bound, full = (row["evidence"][k] for k in (
+                "turns", "candidate_full", "whole_window_max", "native_full"))
+            layers["L1"] = pool == n
+            whole_window_feasible = bound == n if pool == n else None
+            if full == n or bound == n:
+                layers["L2"] = True
+            selection_complete = full == n
+            feasible_selection_gap = full < bound
+            if feasible_selection_gap:
+                layers["L3"] = False
+        failed = [k for k, v in layers.items() if v is False]
+        cases.append(dict(row, layers=layers, first_failed_layer=next(iter(failed), None),
+                          failed_layers=failed, selection_complete=selection_complete,
+                          whole_window_feasible=whole_window_feasible,
+                          feasible_selection_gap=feasible_selection_gap,
+                          reader_delivery_verified=None))
+    scored = [c for c in cases if not c["abstention"]]
+    return dict(report, schema="v8-native-loss-report/2", per_case=cases,
+                layers={k: _counts([c["layers"][k] for c in
+                                   (cases if k == "L0" else scored)]) for k in LAYERS},
+                first_failure=dict(Counter(c["first_failed_layer"] or "no_observed_failure"
+                                           for c in cases)),
+                feasibility_scope="estimated_content_tokens_whole_window_witness",
+                selection_complete=_counts([c["selection_complete"] for c in scored]),
+                reader_delivery_verified=_counts([c["reader_delivery_verified"] for c in scored]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--oracle", type=Path, required=True)
@@ -189,10 +232,13 @@ def main(argv=None):
     parser.add_argument("--checks", type=Path)
     parser.add_argument("--checks-sha256")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--report-version", type=int, choices=(1, 2), default=1)
     parser.add_argument("--control-profile", choices=("r11-v2",))
     args = parser.parse_args(argv)
     report = diagnose(args.oracle, oracle_sha256=args.oracle_sha256,
                       checks=args.checks, checks_sha256=args.checks_sha256, control_profile=args.control_profile)
+    if args.report_version == 2:
+        report = reclassify_selection_only(report)
     write_new(args.output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "per_case"}))
 
