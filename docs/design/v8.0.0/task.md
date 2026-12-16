@@ -1,10 +1,12 @@
 # V8.0.0 任务台账 · 修订 11
 
-2026-12-15　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
+2026-12-16　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
 
 ## R11 后续 · N03 精确语义召回
 
 [SQLite 语义索引、接入和验证](sqlite-semantic-n03.md) · [专项测试](../../../tests/test_v8_sqlite_semantic.py)
+
+2026-12-16 新增[真实 E5 部署与整条事件交付](sqlite-semantic-n03.md#跨窗口召回与完整事件交付)，按需启用。两路使用相同修订的原文，语义按窗口最高分归并，同一事件只占一项。已测试跨窗口、重复命中、票据、冲突、超预算与擦除。[E5 CPU 合成开发对照](https://github.com/agent-memory-lab/agent-memory/actions/runs/49700276947)中，词法与混合的完整原文交齐分别为 12/16、16/16。交付内容 token 估算增加约 70%，仍为可选策略。尚未验收超过 4096 字的整轮、多语言嵌入与独立留出问答。
 
 2026-12-16 已实现[可选批量精确扫描](sqlite-semantic-n03.md#同机对照)。1 万事件、32 并发合成索引查询 P95 从 4158.75 ms 降至 168.01 ms，64 个不同查询的前 8 名全部符合独立穷举。待验真实负载与端到端问答。
 
@@ -68,8 +70,8 @@
 | --- | --- | --- | --- |
 | V8-01 | 02 准备 | 对照复现，账本待核 | [初次预检](phase-02-preflight.json)后核实原始数据和无标签输入。50/50 组候选与 100/100 组交付匹配。保留[独立校验](../../../experiments/public_longmemeval/v8_selection.py)，不启用付费评测。 |
 | V8-02 | 02 | 开发集回放，效果待验收 | [可行上界与五组消融](phase-02-window-replay.md)表明 12 道题在现有预算内可交齐。交替选证使 35/44 题证据齐全，但知识更新题出现退化，较 BM25 的配对区间跨零。先核验候选再分配预算已通过合成日期冲突反例。真实来源选择与 Reader 待验收，默认策略不变。 |
-| V8-26 | 02 开发诊断 | 历史开发集已复现；当前控制漂移待诊断 | [联合回放与逐题归因](phase-02-development-loss.md)核对 50 组开发候选与 100 组交付。盲选和评分隔离，区分候选缺失、整窗不可行、有预算但未选齐。未观测的 L0、L3 至 L5 不补造数据 |
-| V8-28 | 02 检索对照 | 历史六组对照；十路同池实验待验 | [原四路报告](phase-02-e5-development-v1.json)及[六组对照](runtime-r10-validation.md)。融合候选覆盖 79/79；按轮次交付 64/79、整题交齐 36/44，原 BM25 为 31/44。固定选择器时融合收益区间跨零；默认策略不变。重新核验 R10 基线、历史控制、独立留出及真实 Reader |
+| V8-26 | 02 开发诊断 | 历史控制与 R11-v2 独立回放已复现；真实 QA 待验 | [联合回放与逐题归因](phase-02-development-loss.md)核对 50 组开发候选与 100 组交付。盲选和评分隔离，区分候选缺失、整窗不可行、有预算但未选齐。未观测的 L0、L3 至 L5 不补造数据 |
+| V8-28 | 02 检索对照 | 开发集十路同池对照已完成；原生 E5 集成后待重验 | [原四路报告](phase-02-e5-development-v1.json)及[六组对照](runtime-r10-validation.md)。融合候选覆盖 79/79；按轮次交付 64/79、整题交齐 36/44，原 BM25 为 31/44。固定选择器时融合收益区间跨零；默认策略不变。重新核验 R10 基线、历史控制、独立留出及真实 Reader |
 | V8-03 | 03 | 部分实现 | 现有按轮预算、准入和无进展恢复。仍需与单轮、固定多轮在同一全局预算比较正确率、调用和 P95。 |
 | V8-06 | 03 | 部分实现 | 测充分性、矛盾、精度、开放缺失、封闭枚举及拒答。补查必须可归因于缺失前提。 |
 | V8-07 | 03 | 待验收 | 长期问题按依赖失效，分开测原文、缓存、增量与仅刷新证明。纳入空范围、维护费用、撤权和过期发布。 |
