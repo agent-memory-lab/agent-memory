@@ -1,4 +1,4 @@
-"""Fixed English development probe. No network, Reader, or answer labels.
+"""Fixed English development probe. Optional offline Reader after retrieval is frozen.
 
 PYTHONPATH=src:packages/local-models/src python examples/v8_e5_recall.py /path/to/model
 The 16 prompts use one shared corpus. Each plugin gets at most eight hits.
@@ -22,6 +22,7 @@ from agent_memory.domain import MemoryEvent
 from agent_memory.model_execution import ModelRuntime
 from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.adaptive import AdaptiveRetriever, RetrievalNeeds
+from agent_memory.retrieval.joint_packing import JointFocus
 from agent_memory.retrieval.guard import GovernedCandidate
 from agent_memory.retrieval.sqlite_semantic import SQLiteSemanticIndex
 from agent_memory.sqlite import SQLiteMemoryRepository
@@ -77,9 +78,9 @@ REQUIRED = (
 GROUPS = ("disjoint_terms", "hard_negative", "cross_window", "multi_event")
 
 
-def deployment(model_dir):
+def deployment(model_dir, *, adapter=E5SmallV2, spec=SPEC):
     binding = ModelBinding(
-        task="embedding", endpoint="local", adapter_id="e5", adapter=E5SmallV2(model_dir),
+        task="embedding", endpoint="local", adapter_id="e5", adapter=adapter(model_dir),
         max_batch=8, context_tokens=4096, max_output_tokens=0, count_mode="exact",
     )
     request = RouteRequest(
@@ -95,7 +96,7 @@ def deployment(model_dir):
     runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
                            count_input=lambda b, args: b.adapter.count_tokens(args[0]))
     return runtime, runtime.bind_semantic(
-        request, SPEC, query_prefix="query: ", document_prefix="passage: "
+        request, spec, query_prefix="query: ", document_prefix="passage: "
     )
 
 
@@ -116,7 +117,13 @@ class Corpus:
 
 
 async def collect(db, adaptive, corpus, mode):
-    pipeline = adaptive.as_recall_pipeline(needs=RetrievalNeeds(primary=mode))
+    primary = "hybrid" if mode == "joint" else mode
+
+    def needs(query):
+        focus = JointFocus.from_query(query.text) if mode == "joint" else None
+        return RetrievalNeeds(primary=primary, joint_focus=focus)
+
+    pipeline = adaptive.as_recall_pipeline(select_needs=needs)
     results = []
     async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
         for question in QUESTIONS:
@@ -125,7 +132,7 @@ async def collect(db, adaptive, corpus, mode):
             bundle = await memory.recall(question, limit=ITEMS, token_budget=TOKENS)
             elapsed = (perf_counter() - start) * 1000
             meta = bundle.retrieval_metadata
-            if (meta["delivery_guard"]["status"] != "validated" or meta["adaptive_primary"] != mode
+            if (meta["delivery_guard"]["status"] != "validated" or meta["adaptive_primary"] != primary
                     or len(bundle.relevant_memories) > ITEMS or bundle.token_estimate > TOKENS
                     or meta["fusion_truncated"]):
                 raise ValueError("invalid recall execution")
@@ -133,6 +140,7 @@ async def collect(db, adaptive, corpus, mode):
             delivered = {m.id for m in bundle.relevant_memories
                          if m.text == corpus.documents.get(m.id) and citations.get(m.id) == (m.id,)}
             results.append({
+                "texts": tuple(m.text for m in bundle.relevant_memories if m.id in delivered),
                 "pool": {key for key, _ in corpus.pool},
                 "top8": {key for key, _ in corpus.pool[:DEPTH]},
                 "semantic": {key for key, ranks in corpus.pool if "semantic" in ranks},
@@ -162,14 +170,16 @@ def score(arms):
             "recall_p95_ms": round(ms[math.ceil(.95 * len(ms)) - 1], 2),
         }
     changes = list(zip(complete["lexical"], complete["hybrid"], strict=True))
+    joint = list(zip(complete["hybrid"], complete["joint"], strict=True))
     return {
+        "joint_gains": joint.count((False, True)), "joint_losses": joint.count((True, False)),
         "questions": len(required), "events_required": sum(map(len, required)), "arms": summary,
         "delivery_gains": changes.count((False, True)),
         "delivery_losses": changes.count((True, False)), "answer_accuracy": None,
     }
 
 
-async def run(db, model_dir):
+async def run(db, model_dir, reader_dir=None):
     runtime, encoder = deployment(model_dir)
     repo, corpus = SQLiteMemoryRepository(db), Corpus()
     await repo.initialize()
@@ -192,12 +202,18 @@ async def run(db, model_dir):
                 request_id=name,
             ))
         adaptive = AdaptiveRetriever(loader.loaded, corpus)
-        arms = {mode: await collect(db, adaptive, corpus, mode) for mode in ("lexical", "hybrid")}
+        arms = {mode: await collect(db, adaptive, corpus, mode) for mode in ("lexical", "dense", "hybrid", "joint")}
     finally:
         await loader.close()
+    if any(a["pool"] != b["pool"] for a, b in zip(arms["hybrid"], arms["joint"], strict=True)):
+        raise RuntimeError("joint comparison requires identical pools")
+    reader = None
+    if reader_dir:
+        from v8_reader_probe import evaluate
+        reader = await evaluate(reader_dir, QUESTIONS, REQUIRED, arms)
     receipts = runtime.receipts
     return {
-        "protocol": "synthetic-e5-recall/1", "model": SPEC.model,
+        "protocol": "synthetic-e5-recall/2", "reader": reader, "model": SPEC.model,
         "embedding_version": encoder.vector_spec().embedding_version,
         "fixture_sha256": hashlib.sha256(json.dumps([DOCUMENTS, QUESTIONS, REQUIRED]).encode()).hexdigest(),
         "events": len(DOCUMENTS), "per_channel_limit": DEPTH, "items": ITEMS, "tokens": TOKENS,
@@ -212,6 +228,7 @@ async def run(db, model_dir):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path)
+    parser.add_argument("--reader-dir", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        print(json.dumps(asyncio.run(run(Path(directory) / "events.db", args.model_dir)), indent=2))
+        print(json.dumps(asyncio.run(run(Path(directory) / "events.db", args.model_dir, args.reader_dir)), indent=2))

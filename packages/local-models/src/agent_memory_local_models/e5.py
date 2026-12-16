@@ -17,6 +17,15 @@ SPEC = SemanticVectorSpec(
 )
 
 
+MULTILINGUAL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+_MULTI_MODEL = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+_MULTI_TOKENIZER = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+MULTILINGUAL_SPEC = SemanticVectorSpec(
+    "onnx-cpu", "intfloat/multilingual-e5-small", 384, VectorNormalization.L2,
+    "masked-mean-l2-v1/" + sha256((_MULTI_MODEL + _MULTI_TOKENIZER).encode()).hexdigest(),
+)
+
+
 def _read(path, limit, expected):
     # Load the same verified bytes into the runtime, even if the path changes.
     with path.open("rb") as stream:
@@ -32,16 +41,19 @@ class E5SmallV2:
     dimensions = SPEC.dimension
 
     def __init__(self, model_dir):
+        self._load(model_dir, TOKENIZER_SHA256, MODEL_SHA256, "[PAD]")
+
+    def _load(self, model_dir, tokenizer_hash, model_hash, pad):
         root = Path(model_dir)
-        tokenizer = _read(root / "tokenizer.json", 10_000_000, TOKENIZER_SHA256)
-        model = _read(root / "model.onnx", 300_000_000, MODEL_SHA256)
+        tokenizer = _read(root / "tokenizer.json", 20_000_000, tokenizer_hash)
+        model = _read(root / "model.onnx", 500_000_000, model_hash)
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         self._tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))
         self._tokenizer.no_truncation()
         self._tokenizer.no_padding()
-        self._pad = self._tokenizer.token_to_id("[PAD]")
+        self._pad = self._tokenizer.token_to_id(pad)
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
@@ -111,3 +123,10 @@ class E5SmallV2:
         if not np.isfinite(norms).all() or (norms <= 0).any():
             raise ValueError("invalid E5 embedding")
         return (pooled / norms).tolist()
+
+
+class MultilingualE5Small(E5SmallV2):
+    """Separate multilingual vector space. Supply onnx/model.onnx as model.onnx."""
+
+    def __init__(self, model_dir):
+        self._load(model_dir, _MULTI_TOKENIZER, _MULTI_MODEL, "<pad>")
