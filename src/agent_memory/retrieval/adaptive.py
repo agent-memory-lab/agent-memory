@@ -38,7 +38,7 @@ class RetrievalNeeds:
     entities: tuple[EntityReference, ...] = ()
     temporal: bool = False
     hard_entity_filter: bool = False
-    primary: Literal["available", "lexical", "hybrid"] = "available"
+    primary: Literal["available", "lexical", "dense", "hybrid"] = "available"
     joint_focus: JointFocus | None = None
 
     def __post_init__(self) -> None:
@@ -56,8 +56,8 @@ class RetrievalNeeds:
             raise ValueError("hard_entity_filter requires explicit entities")
         if self.hard_entity_filter and self.temporal:
             raise ValueError("hard entity and temporal intersection is unsupported")
-        if type(self.primary) is not str or self.primary not in ("available", "lexical", "hybrid"):
-            raise ValueError("primary must be available, lexical or hybrid")
+        if type(self.primary) is not str or self.primary not in ("available", "lexical", "dense", "hybrid"):
+            raise ValueError("primary must be available, lexical, dense or hybrid")
         if self.hard_entity_filter and self.primary != "available":
             raise ValueError("hard entity filtering cannot be combined with a primary search")
 
@@ -208,6 +208,8 @@ class AdaptiveRetriever:
         primary = ("lexical.search", "semantic.search")
         if needs.hard_entity_filter:
             primary = ()
+        elif needs.primary == "dense":
+            primary = ("semantic.search",)
         elif needs.primary == "lexical":
             primary = ("lexical.search",)
         for capability in primary:
