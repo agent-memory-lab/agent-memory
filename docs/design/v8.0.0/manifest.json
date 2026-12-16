@@ -195,7 +195,7 @@
     "docs/design/v8.0.0/requirements.md": "0a6a9cb2954268041d5fc53564ac5f3efa5537a0635073086f31d6388bc11b0a",
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
-    "docs/design/v8.0.0/sqlite-semantic-n03.md": "e1c6281b71c297693c97ffdfdbe6c56385a40e327ffaf294d0b0142f9edc274c",
+    "docs/design/v8.0.0/sqlite-semantic-n03.md": "c937bf9756b486a2ab7333171adc6a0cecf52c49dd3a6279bbfd1f802efa5fff",
     "docs/design/v8.0.0/task.md": "becacd5f0a3c2543640261f876725e4f6bcdc45328cdb626ce525f1f1c9a86f5",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",

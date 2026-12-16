@@ -79,6 +79,21 @@ PYTHONHASHSEED=0 python examples/v8_e5_recall.py /path/to/verified-e5
 
 `rendered_json_e5_tokens` 使用校验过的 E5 分词器，累计问题、按交付顺序排列的事件 ID、正文和来源所组成的紧凑 JSON 的未截断长度，含特殊 token。该值仅用于比较本地组包大小，未计聊天模板和生成模型分词差异。未发送给 Reader，`reader_input_tokens` 与 `answer_accuracy` 为空。重放旧协议请用下方对应版本。回退本次探针及其工作流即可恢复两路对照，无存储迁移。
 
+#### 三路实测 · 2026-12-16
+
+[运行 49781729069](https://github.com/agent-memory-lab/agent-memory/actions/runs/49781729069) 使用 [ed868233](https://github.com/agent-memory-lab/agent-memory/commit/ed8682335373df0345658e4f3cbf315c43c78904)。[归档](https://github.com/agent-memory-lab/agent-memory/actions/runs/49781729069/artifacts/16991021766) ZIP SHA-256 为 `99ca3d170fc990f34fa70f6cf6a61d842c4c33550efcf6cd3d9bf372e743a091`，已比对日志与归档。建索引 887.73 ms，编码 28 次共 1,450 输入 token。查询共 64 次编码、704 输入 token，零失败、零降级。
+
+| 条数上限 | 路径 | 整题交齐 /16 | 必需事件 /20 | 额外事件 | 估算内容 token | 本地 JSON 的 E5 token | 召回 P95 毫秒 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 3 | 词法 | 12 | 16 | 22 | 3,902 | 4,743 | 24.27 |
+| 3 | 语义 | 16 | 20 | 28 | 7,514 | 8,072 | 28.84 |
+| 3 | 混合 | 16 | 20 | 28 | 6,641 | 7,336 | 34.56 |
+| 2 | 词法 | 12 | 16 | 12 | 1,754 | 2,652 | 18.31 |
+| 2 | 语义 | 16 | 20 | 12 | 2,963 | 3,785 | 25.72 |
+| 2 | 混合 | 15 | 19 | 13 | 2,669 | 3,536 | 31.18 |
+
+两档词法在无共同词项组均为 0/4。语义和混合的候选前 8 都交齐 16 题所需事件。仅两条上限的混合路径丢失第 2 题的预约日期。复查词法单路只命中保险记录，此语料最长三条合计 907 估算 token。独立用仓库融合与打包函数枚举可复现保险记录挤出语义第二名的现象。原始汇总没有保存该题逐项名次。跨题结论需更大样本和真实 Reader；不因该反例调整默认权重。
+
 ### 2026-12-16 CPU 验证 · 历史 /1
 
 [云端记录](https://github.com/agent-memory-lab/agent-memory/actions/runs/49700276947)使用实现版本 [2291dd41](https://github.com/agent-memory-lab/agent-memory/commit/2291dd41b586e972f43aae8eefaf1ee3dbf703b5) 的相同运行时代码和开发集，单独的执行配置见该次运行。报告 SHA-256 为 `27f56ccf0b8764ff428913e0e61e5aa841c56e0d5fde8a2a3528fe0dee95ce33`。语料与题目标签合并摘要为 `79a35d775e13e02f35bbab9edbf37ac7b866ac703dcf6f3122da1db8955e3bbc`。
