@@ -43,8 +43,20 @@ jobs:
           python - "$RUNNER_TEMP/report.json" <<'PYTHON'
           import json, sys
           r = json.load(open(sys.argv[1]))
-          assert r['query_calls'] == r['questions'] == 16 and r['failed_calls'] == 0
-          assert not any(a['degraded'] for a in r['arms'].values())
+          assert r['protocol'] == 'synthetic-e5-recall/2'
+          assert r['fixture_sha256'] == '79a35d775e13e02f35bbab9edbf37ac7b866ac703dcf6f3122da1db8955e3bbc'
+          assert (r['questions'], r['events_required'], r['tokens'], r['per_channel_limit']) == (16, 20, 1024, 8)
+          assert (r['build_calls'], r['build_input_tokens']) == (28, 1450)
+          assert (r['query_calls'], r['query_input_tokens'], r['failed_calls']) == (64, 704, 0)
+          assert [t['items'] for t in r['trials']] == [3, 2]
+          for t in r['trials']:
+              assert set(t['arms']) == {'lexical', 'semantic', 'hybrid'}
+              for name, a in t['arms'].items():
+                  expected = (0, 0) if name == 'lexical' else (16, 176)
+                  assert (a['query_calls'], a['query_input_tokens']) == expected
+                  assert not a['degraded'] and a['rendered_json_e5_tokens'] > 0
+                  assert a['delivered_events'] <= t['items'] * r['questions']
+          assert r['answer_accuracy'] is r['reader_input_tokens'] is None
           PYTHON
       - uses: actions/upload-artifact@v4
         with:

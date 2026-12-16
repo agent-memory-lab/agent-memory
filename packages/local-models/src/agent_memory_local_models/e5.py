@@ -79,6 +79,12 @@ class E5SmallV2:
         """Total unpadded model input, including prefixes and special tokens."""
         return sum(map(len, self._encode(texts)))
 
+    def count_rendered_tokens(self, text: str) -> int:
+        """Untruncated local WordPiece count, not an embedding or Reader request."""
+        if type(text) is not str or not 1 <= len(text) <= 65536:
+            raise ValueError("expected bounded rendered text")
+        return len(self._tokenizer.encode(text, add_special_tokens=True).ids)
+
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
         return await asyncio.to_thread(self._run, self._encode(texts))
 
