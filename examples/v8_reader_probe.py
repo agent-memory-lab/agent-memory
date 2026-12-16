@@ -28,6 +28,56 @@ def classify(answer, groups, needed, row):
     return "supported_anchor_hit"
 
 
+def diagnose(answer, groups, needed, row, prompt_tokens, cap=512):
+    """Independent observations, not an oracle for feasibility or QA correctness."""
+    overflow = prompt_tokens > cap
+    if overflow != (answer is None):
+        raise ValueError("reader execution and input budget disagree")
+    missing_candidate = not needed <= row["pool"]
+    missing_delivery = not needed <= row["delivered"]
+    anchor_hit = None if answer is None else all(
+        set(re.findall(r"[a-z0-9]+", answer.lower())).intersection(group.split("/"))
+        for group in groups
+    )
+    legacy = "input_overflow" if overflow else classify(answer, groups, needed, row)
+    first = (
+        "missing_candidate" if missing_candidate else
+        "missing_delivery" if missing_delivery else
+        "input_overflow" if overflow else
+        "reader_anchor_miss" if not anchor_hit else
+        "supported_anchor_hit"
+    )
+    return {
+        "missing_candidate": missing_candidate,
+        "missing_delivery": missing_delivery,
+        "candidate_present_delivery_missing": not missing_candidate and missing_delivery,
+        "input_overflow": overflow,
+        "reader_called": answer is not None,
+        "anchor_hit": anchor_hit,
+        "prompt_tokens": prompt_tokens,
+        "first_observed_outcome": first,
+        "legacy_outcome": legacy,
+    }
+
+
+def summarize(rows, inputs, outputs):
+    # Preserve the old mutually exclusive counters for existing report readers.
+    outcomes = ("missing_candidate", "missing_delivery", "reader_anchor_miss",
+                "supported_anchor_hit", "input_overflow")
+    counts = {k: sum(r["legacy_outcome"] == k for r in rows) for k in outcomes}
+    first = {k: sum(r["first_observed_outcome"] == k for r in rows) for k in outcomes}
+    observed = {k: sum(r[k] for r in rows) for k in (
+        "missing_candidate", "missing_delivery", "candidate_present_delivery_missing",
+        "input_overflow", "reader_called",
+    )}
+    observed["anchor_hit"] = sum(r["anchor_hit"] is True for r in rows)
+    observed["anchor_miss"] = sum(r["anchor_hit"] is False for r in rows)
+    return dict(counts, questions=len(rows), input_tokens=inputs, output_tokens=outputs,
+                attempted_prompt_tokens=sum(r["prompt_tokens"] for r in rows),
+                first_observed_outcome=first, observations=observed,
+                per_question=rows)
+
+
 async def evaluate(path, questions, required, arms):
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -65,17 +115,21 @@ async def evaluate(path, questions, required, arms):
     reader = runtime.bind(request)
     results = {}
     for mode, rows in arms.items():
-        counts = dict(missing_candidate=0, missing_delivery=0, reader_anchor_miss=0,
-                      supported_anchor_hit=0, input_overflow=0)
+        diagnostics = []
         inputs = outputs = 0
         for i, (q, row) in enumerate(zip(questions, rows, strict=True)):
-            if encode(q, row["texts"]).shape[1] > 512:
-                counts["input_overflow"] += 1
-                continue
-            assessment = await reader(q, row["texts"], CallAllowance(f"{mode}-{i}",512,48,1,60000))
-            inputs += assessment.input_tokens
-            outputs += assessment.output_tokens
+            prompt_tokens = encode(q, row["texts"]).shape[1]
             needed = {f"m{v:02}" for v in required[i]}
-            counts[classify(assessment.answer, ANCHORS[i], needed, row)] += 1
-        results[mode] = dict(counts, input_tokens=inputs, output_tokens=outputs)
-    return {"revision": (Path(path) / "revision").read_text().strip(), "arms": results}
+            answer = None
+            if prompt_tokens <= 512:
+                assessment = await reader(q, row["texts"], CallAllowance(f"{mode}-{i}",512,48,1,60000))
+                inputs += assessment.input_tokens
+                outputs += assessment.output_tokens
+                answer = assessment.answer
+            diagnostics.append(dict(question=i, **diagnose(
+                answer, ANCHORS[i], needed, row, prompt_tokens
+            )))
+        results[mode] = summarize(diagnostics, inputs, outputs)
+    return {"protocol": "reader-probe/2", "revision": (Path(path) / "revision").read_text(encoding="utf-8").strip(),
+            "unobserved": ["storage_fidelity", "budget_feasibility", "semantic_qa_accuracy"],
+            "arms": results}
