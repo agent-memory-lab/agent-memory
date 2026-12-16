@@ -10,7 +10,7 @@ from test_v8_joint_packing import SCOPE, candidate
 
 from agent_memory import AgentMemory
 from agent_memory.domain import canonical_json
-from agent_memory.retrieval.bundle import pack_memory_bundle
+from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
 from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
 from agent_memory.retrieval.minimum_evidence import minimum_evidence
 
@@ -122,3 +122,24 @@ def test_example_stays_within_budget_and_fails_closed(tmp_path):
     result = asyncio.run(run(tmp_path / "hours.db"))
     assert result["selected_estimate"] <= result["budget"] < result["whole_estimate"]
     assert result["after_erasure"] == "missing_premise"
+
+
+def test_prepacked_budget_loss_is_not_reader_infeasibility():
+    # Same candidate and premise: the whole event exceeds the first packing
+    # cap, but the required short span fits the independent reader budget.
+    phrase = "Atlas opens Friday."
+    text = phrase + " filing history" * 30
+    pool = (candidate(0, text, .5),)
+    narrow = pack_memory_bundle(SCOPE, pool, budget=BundleBudget(max_tokens=64))
+    assert narrow.trace.dropped_token_budget == 1
+    wide = pack_memory_bundle(SCOPE, pool, budget=BundleBudget(max_tokens=1200))
+    needs = (((source("0", text, 0, len(phrase)),),),)
+
+    def guarded(packed):
+        return replace(packed.bundle, retrieval_metadata={"delivery_guard": {"status": "validated"}})
+
+    lost = solve(guarded(narrow), needs, budget=256)
+    kept = solve(guarded(wide), needs, budget=256)
+    assert lost.status == "missing_premise" and lost.prompt is None
+    assert kept.status == "covered" and kept.input_tokens <= 256
+    assert json.loads(kept.prompt)["evidence"][0]["text"] == phrase
