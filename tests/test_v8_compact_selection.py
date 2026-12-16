@@ -40,3 +40,60 @@ def test_missing_explicit_condition_or_unmatched_query_never_stops():
                   JointFocus.from_query("forest"), JointFocus.from_query("???")):
         assert len(packed(pool, focus).citations) == 2
     assert JointFocus.from_query(" ".join("term" + str(i) for i in range(13))) is None
+
+
+def test_automatic_pressure_preserves_winners_and_stops_without_refill():
+    pool = [hit(1, "park"), hit(2, "trail", "semantic", 1), hit(3, "noise " * 450)]
+    focus = JointFocus.from_query("park")
+    result = packed(pool, focus, slots=3)
+    assert [m.id for m in result.relevant_memories] == ["1", "2"]
+    assert result.retrieval_metadata["joint_pruned"] == 1
+    assert len(packed(pool[:2], focus, slots=3).citations) == 2
+
+
+def test_live_alias_update_ambiguity_and_revocation():
+    import asyncio
+    from agent_memory.consolidation.entity_aliases import AliasEvidence, LiveAliasResolver
+    from agent_memory.retrieval.entity import EntityReference
+    from agent_memory.domain import MemoryScope
+
+    one = EntityReference("team", "north")
+    two = EntityReference("team", "other")
+    rows = [AliasEvidence(SCOPE, "a", one, "星河"), AliasEvidence(SCOPE, "b", two, "星河")]
+
+    async def lookup(text, scope):
+        return tuple(rows)
+
+    resolver = LiveAliasResolver(SCOPE, lookup)
+    assert not asyncio.run(resolver.resolve("星河的进展", SCOPE))
+    rows.pop()
+    assert asyncio.run(resolver.resolve("星河的进展", SCOPE)) == (one,)
+    rows.clear()
+    assert not asyncio.run(resolver.resolve("星河的进展", SCOPE))
+    rows.append(AliasEvidence(MemoryScope("other"), "c", one, "星河"))
+    with pytest.raises(ValueError):
+        asyncio.run(resolver.resolve("星河", SCOPE))
+
+
+def test_automatic_index_failure_exposes_committed_receipt_and_retries(tmp_path):
+    import asyncio
+    from agent_memory import AgentMemory
+    from agent_memory.retrieval.sqlite_semantic import IndexingFailed
+    from test_v8_sqlite_semantic import setup, Encoder, SCOPE as scope
+
+    class Broken(Encoder):
+        async def embed(self, texts):
+            raise TimeoutError
+
+    async def run():
+        path = tmp_path / "index.db"
+        index, _ = await setup(path)
+        async with AgentMemory.local(path, scope=scope) as memory:
+            with pytest.raises(IndexingFailed) as exc:
+                await index.observe(memory, "example", Broken(), idempotency_key="retry")
+            receipt = await index.observe(memory, "example", Encoder(), idempotency_key="retry")
+            assert receipt.event_id == exc.value.receipt.event_id
+            assert (await index.search((0, 1), scope, limit=1))[0].item.id == receipt.event_id
+            await memory.forget(memory_ids=[receipt.event_id], erase=True)
+            assert not await index.search((0, 1), scope, limit=1)
+    asyncio.run(run())

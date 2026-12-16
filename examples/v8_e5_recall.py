@@ -78,9 +78,9 @@ REQUIRED = (
 GROUPS = ("disjoint_terms", "hard_negative", "cross_window", "multi_event")
 
 
-def deployment(model_dir):
+def deployment(model_dir, *, adapter=E5SmallV2, spec=SPEC):
     binding = ModelBinding(
-        task="embedding", endpoint="local", adapter_id="e5", adapter=E5SmallV2(model_dir),
+        task="embedding", endpoint="local", adapter_id="e5", adapter=adapter(model_dir),
         max_batch=8, context_tokens=4096, max_output_tokens=0, count_mode="exact",
     )
     request = RouteRequest(
@@ -96,7 +96,7 @@ def deployment(model_dir):
     runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
                            count_input=lambda b, args: b.adapter.count_tokens(args[0]))
     return runtime, runtime.bind_semantic(
-        request, SPEC, query_prefix="query: ", document_prefix="passage: "
+        request, spec, query_prefix="query: ", document_prefix="passage: "
     )
 
 
