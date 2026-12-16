@@ -27,7 +27,8 @@ def test_only_selected_objects_are_decoded(monkeypatch):
         list(runner.selected_records(json.dumps(rows + rows).encode(), {selected}))
 
 
-def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", [None, "r11-v2"])
+def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profile):
     data, ids = [], []
     for i in range(50):
         qid = f"synthetic-{i}" + ("_abs" if i >= 44 else "")
@@ -57,7 +58,8 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch):
     # The test's own control digest is scoped to this fixture, never a production override.
     original = selection.controls
 
-    def synthetic_controls(trace, run, cohort, manifest):
+    def synthetic_controls(trace, run, cohort, manifest, *, control_profile=None):
+        assert control_profile == profile
         paired = {(r["case_id"], r["arm"]): r for r in run["rows"]}
         reference = []
         for row in trace["rows"]:
@@ -65,23 +67,30 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch):
             arms = [{k: paired[cid, arm][k] for k in selection.DELIVERY} for arm in runner.dev.ARMS]
             reference.append([cid, *[list(row["stages"][s].items()) for s in runner.ca.STAGES[:-1]], *arms])
         digest = sha256(json.dumps(reference, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        for module in (selection, loss):
-            monkeypatch.setattr(module, "CONTROL_SHA256", digest)
-        return original(trace, run, cohort, manifest)
+        if profile is None:
+            for module in (selection, loss):
+                monkeypatch.setattr(module, "CONTROL_SHA256", digest)
+        else:
+            monkeypatch.setattr(selection, "R11_V2_CONTROL_SHA256", digest)
+        return original(trace, run, cohort, manifest, control_profile=control_profile)
 
     monkeypatch.setattr(selection, "controls", synthetic_controls)
     runner.project(root)
     assert not source.exists()
-    asyncio.run(runner.freeze(root))
+    asyncio.run(runner.freeze(root, control_profile=profile))
     assert not (root / "scoring.json").exists()
     source.write_bytes(raw)
-    runner.score(root)
+    with pytest.raises(ValueError, match="frozen control profile mismatch"):
+        runner.score(root, control_profile="r11-v2" if profile is None else None)
+    assert source.exists() and not (root / "scoring.json").exists()
+    runner.score(root, control_profile=profile)
     assert not source.exists()
     assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json"}
     for path in (root / "export").iterdir():
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))
         assert json.loads(encoded)["model_calls"] == 0
+        assert json.loads(encoded).get("control_profile") == profile
 
 
 def test_prefix_fill_preserves_user_spans_and_charges_dates(monkeypatch):
@@ -122,3 +131,11 @@ def test_prefix_fill_restores_replies_with_room_and_preserves_assistant_only():
     pool = {wid: [[0, len(w["text"])]] for wid, w in windows.items()}
     arms = selection.select("blue", sessions, windows, pool, {}, prefix_fill=True)
     assert arms["turn_refill"] == arms["turn_prefix"] == arms["turn"]
+
+
+def test_reviewed_control_pins_are_distinct_and_not_caller_supplied():
+    assert selection.expected_control() == selection.CONTROL_SHA256
+    assert selection.expected_control("r11-v2") == selection.R11_V2_CONTROL_SHA256
+    assert selection.expected_control() != selection.expected_control("r11-v2")
+    with pytest.raises(ValueError, match="unknown control profile"):
+        selection.expected_control("0" * 64)

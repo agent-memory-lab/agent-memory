@@ -18,7 +18,7 @@ from . import public_retrieval as public, v8_blind_projection as blind
 from . import v8_projected_selection as projected
 from .core import core_identity
 from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
-from .v8_selection import ControlDrift
+from .v8_selection import ControlDrift, expected_control
 
 SOURCE = "source.tmp"
 IDS = "development.case-ids.json"
@@ -92,7 +92,8 @@ def project(root):
     (root / "blind.sha256").write_text(public.sha(target / "manifest.json"), encoding="ascii")
 
 
-async def freeze(root):
+async def freeze(root, *, control_profile=None):
+    expected_control(control_profile)
     if (root / SOURCE).exists() or (root / "scoring.json").exists():
         raise ValueError("blind workspace contains non-blind inputs")
     digest = (root / "blind.sha256").read_text(encoding="ascii")
@@ -119,7 +120,7 @@ async def freeze(root):
     dev.write_new(matched, dict(common, protocol=dev.ALIGNED_PROTOCOL, runner_sha256=public.sha(dev.__file__), rows=controls))
     try:
         frozen, _, _ = projected.freeze_projected(root / "blind", candidates, matched,
-                                                   manifest_sha256=digest, **OPTIONS)
+                                                   manifest_sha256=digest, control_profile=control_profile, **OPTIONS)
     except ControlDrift as error:
         dev.write_new(root / "control-drift.json", error.report)
         raise
@@ -149,23 +150,28 @@ def scoring_rows(selected):
     return rows
 
 
-def score(root):
+def score(root, *, control_profile=None):
     from .v8_projected_oracle import audit_projected
     from .v8_loss_report import diagnose
 
     digest = (root / "blind.sha256").read_text(encoding="ascii")
     labels = root / "scoring.json"
-    if not (root / "selected.json").is_file():
+    selected = root / "selected.json"
+    if not selected.is_file():
         raise ValueError("missing frozen selections")
+    frozen = json.loads(selected.read_bytes())
+    if (frozen.get("control_profile") != control_profile
+            or frozen.get("control_sha256") != expected_control(control_profile)):
+        raise ValueError("frozen control profile mismatch")
     dev.write_new(labels, dict(schema="v8-development-scoring/1", dataset_sha256=public.DATASET_SHA256,
                               development_ids_sha256=blind.DEVELOPMENT_IDS_SHA256, blind_manifest_sha256=digest,
                               prepared_manifest_sha256=MANIFEST_SHA256, rows=scoring_rows(records(root))))
     report = audit_projected(root / "blind", root / "candidates.json", root / "matched.json",
                              root / "selected.json", labels, manifest_sha256=digest,
-                             scoring_sha256=public.sha(labels), **OPTIONS)
+                             scoring_sha256=public.sha(labels), control_profile=control_profile, **OPTIONS)
     oracle = root / "oracle.json"
     dev.write_new(oracle, report)
-    loss = diagnose(oracle, oracle_sha256=public.sha(oracle))
+    loss = diagnose(oracle, oracle_sha256=public.sha(oracle), control_profile=control_profile)
     if (loss["cases"], loss["answerable"], report["labelled_turns"]) != (50, 44, 79):
         raise ValueError("development counts changed")
     out = root / "export"
@@ -173,6 +179,8 @@ def score(root):
     metrics = {k: report[k] for k in ("schema", "split", "retrieval_sha", "control_sha256",
                "selections_sha256", "dataset_sha256", "cases", "excluded", "labelled_turns",
                "outcomes", "metrics", "model_calls", "answer_accuracy", "quality_acceptance")}
+    if control_profile is not None:
+        metrics["control_profile"] = control_profile
     # Only anonymized, paired full-turn deltas, with no source identifiers.
     metrics["vs_turn_deltas"] = {
         arm: {row["case_id"]: row["scores"][arm]["full"] - row["scores"]["turn"]["full"]
@@ -188,13 +196,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("project", "freeze", "score"))
     parser.add_argument("root", type=Path)
+    parser.add_argument("--control-profile", choices=("r11-v2",))
     args = parser.parse_args()
     if args.stage == "freeze":
-        asyncio.run(freeze(args.root))
+        asyncio.run(freeze(args.root, control_profile=args.control_profile))
     elif args.stage == "project":
         project(args.root)
     else:
-        score(args.root)
+        score(args.root, control_profile=args.control_profile)
 
 
 if __name__ == "__main__":

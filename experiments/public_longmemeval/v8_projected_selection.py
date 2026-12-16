@@ -13,7 +13,7 @@ from . import v8_turn_groups as groups
 
 
 def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=False,
-                     ordered_turns=False, turn_groups=False, prefix_fill=False):
+                     ordered_turns=False, turn_groups=False, prefix_fill=False, control_profile=None):
     """Freeze controls and explicitly selected extensions against one blind projection."""
     if type(turn_groups) is not bool:
         raise ValueError("turn_groups must be boolean")
@@ -25,7 +25,12 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
     prepared_hash = manifest["prepared_manifest_sha256"]
     trace, candidate_hash = selection.read_artifact(candidates)
     run, matched_hash = selection.read_artifact(matched)
-    traced, paired = selection.controls(trace, run, selected, prepared_hash)
+    pin = selection.expected_control(control_profile)
+    if control_profile is None:
+        traced, paired = selection.controls(trace, run, selected, prepared_hash)
+    else:
+        traced, paired = selection.controls(trace, run, selected, prepared_hash,
+                                           control_profile=control_profile)
     if (trace["runner_sha256"] != selection.sha(Path(selection.ca.__file__))
             or run["runner_sha256"] != selection.sha(Path(selection.dev.__file__))):
         raise ValueError("retrieval runner changed")
@@ -51,7 +56,9 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
                   projection_manifest_sha256=manifest_sha256,
                   prepared_manifest_sha256=prepared_hash,
                   candidate_sha256=candidate_hash, matched_sha256=matched_hash,
-                  control_sha256=selection.CONTROL_SHA256, rows=rows)
+                  control_sha256=pin, rows=rows)
+    if control_profile is not None:
+        frozen["control_profile"] = control_profile
     schema = "v8-projected-turn-delivery/1"
     selection.pin_options(frozen, han_turns, ordered_turns, schema=schema)
     if turn_groups:
@@ -66,6 +73,7 @@ def add_options(parser):
     selection.add_turn_options(parser)
     parser.add_argument("--prefix-fill", action="store_true", help="Compare role-aware prefix packing")
     parser.add_argument("--turn-groups", action="store_true", help="Add complete turn groups")
+    parser.add_argument("--control-profile", choices=("r11-v2",), help="Explicit R11 development pin")
 
 
 def main():
@@ -78,7 +86,7 @@ def main():
     frozen, _, _ = freeze_projected(args.projection, args.candidates, args.matched,
                                     manifest_sha256=args.manifest_sha256, han_turns=args.han_turns,
                                     ordered_turns=args.ordered_turns, turn_groups=args.turn_groups,
-                                    prefix_fill=args.prefix_fill)
+                                    prefix_fill=args.prefix_fill, control_profile=args.control_profile)
     selection.dev.write_new(args.output, frozen)
 
 

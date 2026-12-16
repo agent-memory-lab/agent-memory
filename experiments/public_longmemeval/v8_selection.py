@@ -17,6 +17,18 @@ from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
 # Independent reference: #47 candidate stages plus #48 Native and BM25
 # deliveries. Preserve stage order, ignore timing and machine-specific fields.
 CONTROL_SHA256 = "b3292fa469ec5ef632d577ad41d94a757ba7e2a424e2b8e9566b99dfef423441"
+R11_V2_CONTROL_SHA256 = "a5f587fbfecfc2313e3d1cdc91782e5ff4dd75856a8304c3ce00b64a63f58e80"
+
+
+def expected_control(profile=None):
+    """Named, reviewed development pins only; no caller-supplied digest."""
+    if profile is None:
+        return CONTROL_SHA256
+    if profile == "r11-v2":
+        return R11_V2_CONTROL_SHA256
+    raise ValueError("unknown control profile")
+
+
 DELIVERY = ("ranking", "estimated_content_tokens", "delivered_items",
             "session_window_chars", "delivered_window_chars", "window_spans")
 
@@ -31,8 +43,9 @@ class ControlDrift(ValueError):
                          f"components={json.dumps(report['components'], sort_keys=True)}")
 
 
-def controls(trace, matched, selected, manifest):
+def controls(trace, matched, selected, manifest, *, control_profile=None):
     """Check the complete comparison before opening raw records or gold."""
+    pin = expected_control(control_profile)
     expected = dict(split="development", window_mode="turn-aligned", cases=50,
                     prepared_manifest_sha256=manifest, dataset_revision=DATASET_REVISION,
                     dataset_sha256=DATASET_SHA256, estimated_content_token_cap=dev.TOKEN_BUDGET,
@@ -59,7 +72,7 @@ def controls(trace, matched, selected, manifest):
             raise ValueError("instrumentation changed native delivery")
         reference.append([cid, *[list(stages[s].items()) for s in ca.STAGES[:-1]], *arms])
     digest = sha256(json.dumps(reference, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if digest != CONTROL_SHA256:
+    if digest != pin:
         names = (*ca.STAGES[:-1], *dev.ARMS)
         parts = {name: sha256(json.dumps([[row[0], row[i]] for row in reference],
                      sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
@@ -71,7 +84,7 @@ def controls(trace, matched, selected, manifest):
         raise ControlDrift(dict(schema="v8-rejected-control-drift/1",
                                 split="development", retrieval_sha=trace["core_identity"]["git_revision"],
                                 dataset_sha256=DATASET_SHA256, prepared_manifest_sha256=manifest,
-                                expected=CONTROL_SHA256, actual=digest, components=parts,
+                                expected=pin, actual=digest, components=parts,
                                 rows=rows, quality_acceptance=False))
     return traced, paired
 

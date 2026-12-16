@@ -14,7 +14,7 @@ from .development_retrieval import TOKEN_BUDGET, write_new
 from .provider_contract import strict_json_loads
 from .public_retrieval import DATASET_SHA256, sha
 from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
-from .v8_selection import CONTROL_SHA256
+from .v8_selection import CONTROL_SHA256, expected_control
 
 
 SCHEMAS = ("v8-development-whole-window-oracle/1", "v8-projected-development-oracle/1")
@@ -133,13 +133,16 @@ def _counts(values):
     return dict(passed=sum(observed), observed=len(observed), unknown=len(values) - len(observed))
 
 
-def diagnose(oracle, *, oracle_sha256, checks=None, checks_sha256=None):
+def diagnose(oracle, *, oracle_sha256, checks=None, checks_sha256=None, control_profile=None):
     """Join independently pinned post-run observations only after cohort checks."""
     report = _pinned(oracle, oracle_sha256)
     ids = _development_ids()
-    if (report["schema"] not in SCHEMAS or report["split"] != "development"
+    pin = CONTROL_SHA256 if control_profile is None else expected_control(control_profile)
+    if (report.get("control_profile") != control_profile
+            or (control_profile is not None and report["schema"] != SCHEMAS[1])
+            or report["schema"] not in SCHEMAS or report["split"] != "development"
             or report["dataset_sha256"] != DATASET_SHA256
-            or report["control_sha256"] != CONTROL_SHA256
+            or report["control_sha256"] != pin
             or type(report["model_calls"]) is not int or report["model_calls"] != 0
             or report["quality_acceptance"] is not False or report["answer_accuracy"] is not None):
         raise ValueError("unexpected development oracle")
@@ -170,7 +173,8 @@ def diagnose(oracle, *, oracle_sha256, checks=None, checks_sha256=None):
                                 regressed=sum(d < 0 for d in deltas), tied=deltas.count(0))
     return dict(schema="v8-native-loss-report/1", split="development", cases=len(cases),
                 oracle_sha256=oracle_sha256, checks_sha256=checks_sha256,
-                evaluator_sha256=sha(Path(__file__)), control_sha256=CONTROL_SHA256,
+                evaluator_sha256=sha(Path(__file__)), control_sha256=pin,
+                **({"control_profile": control_profile} if control_profile is not None else {}),
                 answerable=len(scored), layers=layers, first_failure=dict(first), comparisons=comparisons,
                 refusals=dict(Counter(c["refusal"] for c in cases)),
                 reasons=dict(Counter(reason for c in cases for reason in c["reasons"])),
@@ -185,9 +189,10 @@ def main(argv=None):
     parser.add_argument("--checks", type=Path)
     parser.add_argument("--checks-sha256")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--control-profile", choices=("r11-v2",))
     args = parser.parse_args(argv)
     report = diagnose(args.oracle, oracle_sha256=args.oracle_sha256,
-                      checks=args.checks, checks_sha256=args.checks_sha256)
+                      checks=args.checks, checks_sha256=args.checks_sha256, control_profile=args.control_profile)
     write_new(args.output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "per_case"}))
 
