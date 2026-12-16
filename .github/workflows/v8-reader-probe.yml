@@ -20,18 +20,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Identify public multilingual model artifacts
+      - name: Install CPU dependencies
+        run: >-
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+      - name: Verify pinned E5 artifacts and run the fixed synthetic fixture
         run: |
           set -eu
-          model=intfloat/multilingual-e5-small
-          curl -fsSL --retry 2 "https://huggingface.co/api/models/$model?blobs=true" > "$RUNNER_TEMP/model.json"
-          python - "$RUNNER_TEMP/model.json" <<'PYTHON'
-          import sys,json
-          r=json.load(open(sys.argv[1]))
-          print(r["sha"])
-          for f in r["siblings"]:
-              if f["rfilename"] in ("onnx/model.onnx","model.onnx","tokenizer.json"):
-                  print(f)
-          PYTHON
-          rev=$(python -c 'import sys,json;print(json.load(open(sys.argv[1]))["sha"])' "$RUNNER_TEMP/model.json")
-          curl -fsSL --retry 2 "https://huggingface.co/$model/resolve/$rev/tokenizer.json" | sha256sum
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3
+          curl -fsSL --retry 2 --max-time 300 "$base/onnx/model.onnx" -o "$dir/model.onnx"
+          curl -fsSL --retry 2 --max-time 120 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+          python examples/v8_multilingual.py "$dir"
