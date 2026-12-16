@@ -97,3 +97,23 @@ def test_automatic_index_failure_exposes_committed_receipt_and_retries(tmp_path)
             await memory.forget(memory_ids=[receipt.event_id], erase=True)
             assert not await index.search((0, 1), scope, limit=1)
     asyncio.run(run())
+
+
+def test_decomposition_accepts_only_anchored_hints_and_never_retries():
+    import asyncio
+    from agent_memory.retrieval.requirements_focus import decompose_query
+    from agent_memory.retrieval.evidence_research_contracts import CallAllowance, ReaderAssessment
+
+    calls = []
+    answers = iter(['[{"quote":"car","aliases":["automobile"]}]',
+                    '[{"quote":"unrelated","aliases":[]}]'])
+
+    async def reader(question, records, allowance):
+        calls.append(records)
+        return ReaderAssessment(answer=next(answers), model_calls=1)
+
+    budget = CallAllowance("request", 128, 48, 1, 1000)
+    focus = asyncio.run(decompose_query("my car", reader, budget))
+    assert focus.groups == (("car", "automobile"),)
+    assert asyncio.run(decompose_query("my car", reader, budget)).automatic
+    assert calls == [(), ()]
