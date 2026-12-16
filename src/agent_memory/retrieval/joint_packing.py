@@ -83,18 +83,33 @@ class JointFocus:
         """Reserve a feasible subset, keeping the original ranking for spare room."""
         if not tokens or not characters or not slots:
             return ranked
+        original = ranked
+        if self.automatic:
+            # A lexical match is a poor sufficiency test for semantic recall.
+            # Keep the ordinary prefix for low pressure or mixed evidence.
+            prefix = ranked[:slots]
+            if (len(prefix) < 2 or any(c.item.kind is not MemoryKind.EVENT
+                                      or c.item.metadata.get("excerpt") for c in prefix)):
+                return original
+            total = sum(estimate(c.item.text) for c in prefix)
+            if (total <= tokens // 2 or total > tokens
+                    or sum(len(c.item.text) for c in prefix) > characters):
+                return original
+            ranked = prefix
         candidates = []
         mandatory = set()
         if self.compact:
             # Keep the first hit of each method even for zero lexical overlap.
             # Whole-event retention keeps in-turn negation and qualifiers intact.
             for i, row in enumerate(ranked):
-                if i == 0 or any(rank == 1 for _, rank in row.method_ranks):
+                if i == 0 or (self.automatic and estimate(row.item.text) <= tokens // (2 * slots)) or any(
+                    rank == 1 for _, rank in row.method_ranks
+                ):
                     mandatory.add(i)
                 if self._matches(row.item) and _QUALIFIER.search(row.item.text):
                     mandatory.add(i)
             if len(mandatory) > slots or len(mandatory) + len(self.groups) > 16:
-                return ranked
+                return original
         required = tuple(map(str, range(len(self.groups))))
         pins = {i: f"pin-{i}" for i in sorted(mandatory)}
         for rank, candidate in enumerate(ranked):
@@ -102,7 +117,7 @@ class JointFocus:
             covers = self._matches(item)
             if rank in pins:
                 if item.kind is not MemoryKind.EVENT or item.metadata.get("excerpt"):
-                    return ranked
+                    return original
                 covers += (pins[rank],)
             if (candidate.source_event_ids != (item.id,) or len(item.text) > characters
                     or not covers):
@@ -116,7 +131,7 @@ class JointFocus:
             observed = {key for c in candidates for key in c.covers}
             required = tuple(key for key in required if key in observed)
             if not required:
-                return ranked
+                return original
         solution = select_joint(
             tuple(candidates), required + tuple(pins.values()),
             budget=tokens, item_limit=slots,
@@ -124,7 +139,9 @@ class JointFocus:
         chosen = {int(key) for key in solution.keys}
         if self.compact:
             if not solution.complete or not solution.exact:
-                return ranked
+                return original
+            if self.automatic and len(chosen) == len(ranked):
+                return original
             return [ranked[i] for i in sorted(chosen)]
         return ([ranked[i] for i in sorted(chosen)]
                 + [c for i, c in enumerate(ranked) if i not in chosen])
