@@ -88,3 +88,7 @@
 ### V8-26 · Reader 开发诊断补充（待 CI）
 
 基于 `f31d9e8b`（#69 已合入）。旧报告先计输入超限再跳过候选及交付归因。`reader-probe/2` 保留旧互斥计数供历史对照，新增独立观察、逐题匿名序号、首个可观察失败、所有尝试的 prompt token 与实际生成输入 token。候选未交齐不代表预算内可行；未运行 Reader 的词项命中记 null，词项命中不是语义 QA。存储保真、预算可行性、正式答案正确率仍未观察。无默认策略变更，无留出集或付费调用。新增反例见 `tests/test_v8_reader_probe_observations.py`，待 core / postgres-live / 完整 CI 验证；真实 Reader 重跑及同池选证与排序消融另验。回退本批仅还原诊断与对应测试、台账清单。
+
+### R11-D / V8-02：候选读取预算隔离（实验入口，待验）
+
+`RetrievalNeeds(candidate_token_budget=...)` 显式启用固定候选波次。`AdaptiveRetriever(max_candidates=...)` 约束全局原始候选数；每路仍受插件自身容量、截止时间和授权限制，融合结果另有上限。候选查询的 `limit` 与 `token_budget` 不随最终组包的 `limit/token_budget` 改变。候选 token 值是传给插件的查询提示，不是测得的读取工作量或实际 Reader 计费；历史与注册问题保持独立路径，不自动切换。旧默认行为不变。专项测试覆盖固定双路查询、非法预算、真实 SQLite 召回和擦除；当前提交的 CI、真实 Reader 与固定候选消融尚待验收。停用显式参数即可回到旧策略。

@@ -17,7 +17,10 @@ from ..extensions.registry import PluginKind
 from .bundle import BundleBudget
 from .diversity import DiversityBudget
 from .entity import EntityIndex, EntityReference, EntityRetrieverPlugin
-from .governed import CandidateGovernanceResolver, GovernedRecallPipeline, RecallPipeline
+from .governed import (
+    CandidateGovernanceResolver, GovernedRecallPipeline, RecallPipeline,
+    validate_candidate_token_budget,
+)
 from .joint_packing import JointFocus
 from .parallel import ParallelRetrieverOrchestrator
 from .question_router import QuestionRouter
@@ -33,6 +36,9 @@ class RetrievalNeeds:
     available preserves the original best-effort configuration. lexical and
     hybrid require dedicated primary plugins and never infer intent from text.
     joint_focus prioritizes intact event matches only on the governed path.
+    candidate_token_budget fixes the per-retriever query budget and uses the
+    host's configured max_candidates, independently of final packing limits.
+    It is a query hint, not a measured I/O or model-cost guarantee.
     """
 
     entities: tuple[EntityReference, ...] = ()
@@ -40,8 +46,10 @@ class RetrievalNeeds:
     hard_entity_filter: bool = False
     primary: Literal["available", "lexical", "dense", "hybrid"] = "available"
     joint_focus: JointFocus | None = None
+    candidate_token_budget: int | None = None
 
     def __post_init__(self) -> None:
+        validate_candidate_token_budget(self.candidate_token_budget)
         if self.joint_focus is not None and type(self.joint_focus) is not JointFocus:
             raise TypeError("joint_focus must be a JointFocus")
         if (
@@ -194,8 +202,13 @@ class AdaptiveRetriever:
     def plan(self, query: MemoryQuery, needs: RetrievalNeeds = _DEFAULT_NEEDS) -> RetrievalPlan:
         if not isinstance(query, MemoryQuery) or not isinstance(needs, RetrievalNeeds):
             raise TypeError("query and needs must be validated retrieval values")
-        capacity = min(self._max_candidates, max(16, min(query.limit * 8, query.token_budget // 8)))
+        capacity = (
+            self._max_candidates if needs.candidate_token_budget is not None else
+            min(self._max_candidates, max(16, min(query.limit * 8, query.token_budget // 8)))
+        )
         if query.valid_at is not None or query.known_at is not None:
+            if needs.candidate_token_budget is not None:
+                raise ValueError("historical candidate budget requires a snapshot-aware binding")
             if needs.entities:
                 raise ValueError(
                     "historical entity retrieval requires a host snapshot-aware binding"
@@ -294,6 +307,7 @@ class AdaptiveRetriever:
                 bundle_budget=BundleBudget(max_items=query.limit, max_tokens=query.token_budget),
                 diversity_budget=DiversityBudget(max_items=query.limit),
                 joint_focus=needs.joint_focus,
+                candidate_token_budget=needs.candidate_token_budget,
             )
             # Host state has no authoritative entity-match label. Do not add
             # unbound state alongside a hard-constrained candidate path.
@@ -341,6 +355,7 @@ class AdaptiveRetriever:
             or query.known_at is not None
             or needs.entities
             or needs.temporal
+            or needs.candidate_token_budget is not None
         ):
             # Question parameters are validated by the router, not translated
             # from independent retrieval hints or temporal input fields.
