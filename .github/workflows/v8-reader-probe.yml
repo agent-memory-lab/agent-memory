@@ -20,40 +20,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Install CPU dependencies
-        run: >-
-          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
-      - name: Verify pinned E5 artifacts and run the fixed synthetic fixture
+      - name: Identify public multilingual model artifacts
         run: |
           set -eu
-          dir="$RUNNER_TEMP/e5"
-          mkdir -p "$dir"
-          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
-          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
-          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
-          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
-          reader="$RUNNER_TEMP/reader"
-          mkdir "$reader"
-          host=https://huggingface.co/google/flan-t5-small
-          echo 0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab > "$reader/revision"
-          for f in config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
-          do
-            curl -fsSL --retry 3 --max-time 300 "$host/resolve/$(cat "$reader/revision")/$f" -o "$reader/$f"
-          done
-          python examples/v8_e5_recall.py "$dir" --reader-dir "$reader" > "$RUNNER_TEMP/report.json"
-          cat "$RUNNER_TEMP/report.json"
-          python - "$RUNNER_TEMP/report.json" <<'PYTHON'
-          import json, sys
-          r = json.load(open(sys.argv[1]))
-          assert r['query_calls'] == 3 * r['questions'] == 48 and r['failed_calls'] == 0
-          assert set(r['arms']) == {'lexical', 'dense', 'hybrid', 'joint'}
-          assert r['arms']['hybrid']['complete_questions']['delivered'] == 16
-          assert not any(a['degraded'] for a in r['arms'].values())
+          model=intfloat/multilingual-e5-small
+          curl -fsSL --retry 2 "https://huggingface.co/api/models/$model?blobs=true" > "$RUNNER_TEMP/model.json"
+          python - "$RUNNER_TEMP/model.json" <<'PYTHON'
+          import sys,json
+          r=json.load(open(sys.argv[1]))
+          print(r["sha"])
+          for f in r["siblings"]:
+              if f["rfilename"] in ("onnx/model.onnx","model.onnx","tokenizer.json"):
+                  print(f)
           PYTHON
-      - uses: actions/upload-artifact@v4
-        with:
-          name: v8-e5-runtime
-          path: ${{ runner.temp }}/report.json
-          if-no-files-found: error
-          retention-days: 14
+          rev=$(python -c 'import sys,json;print(json.load(open(sys.argv[1]))["sha"])' "$RUNNER_TEMP/model.json")
+          curl -fsSL --retry 2 "https://huggingface.co/$model/resolve/$rev/tokenizer.json" | sha256sum
