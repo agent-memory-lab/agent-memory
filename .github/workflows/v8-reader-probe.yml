@@ -36,7 +36,7 @@ jobs:
           reader="$RUNNER_TEMP/reader"
           mkdir "$reader"
           host=https://huggingface.co/google/flan-t5-small
-          curl -fsSL --retry 3 https://huggingface.co/api/models/google/flan-t5-small | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])' > "$reader/revision"
+          echo 0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab > "$reader/revision"
           for f in config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
           do
             curl -fsSL --retry 3 --max-time 300 "$host/resolve/$(cat "$reader/revision")/$f" -o "$reader/$f"
