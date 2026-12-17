@@ -28,7 +28,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/5"
+PROTOCOL = "v8-development-turn-reader/6"
+PAIR_BUDGET = 256
+PAIR_ARMS = ("extractive", "generative")
 BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
@@ -108,7 +110,51 @@ def whole_prefix(bundle, question, count):
     return ((refs,),) if refs else None
 
 
-async def replay(db, query, record, reader, sent, count):
+def coordinates(refs):
+    return [[r.source_id, r.span.start, r.span.end] for r in refs]
+
+
+async def paired_read(memory, question, packet, pool, reader, generative, sent):
+    """Same frozen spans, model revision and limits; measure adapter differences only.
+
+    The evidence-only 256-token plan is fixed before either answer dispatch.
+    Both routes retain the 512-token full prompt and 48-token output caps.
+    The plan is not a declaration of semantic sufficiency.
+    """
+    planned = coordinates(packet.citations)
+    result = dict(plan_status=packet.status, planned=planned, arms={})
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative), strict=True):
+        sent.clear()
+        start = perf_counter()
+        answer = (await memory.answer_from_evidence(
+            question, ((packet.citations,),), reader=bound_reader
+        ) if planned else EvidenceAnswer(packet.status))
+        evidence = [e for request in sent for e in request["evidence"]]
+        actual = [[e["id"], e["start"], e["end"]] for e in evidence]
+        delivered = coordinates(answer.citations)
+        declared = coordinates(answer.reader_citations)
+        if (len(sent) != answer.total_model_calls or len(sent) > 1
+                or (sent and actual != planned)
+                or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)
+                or (delivered and delivered != actual)
+                or bool(delivered) != bool(answer.answer)
+                or any(ref not in delivered for ref in declared)
+                or (name == "generative" and (bool(declared) != bool(delivered)
+                                               or (delivered and answer.status != "proposed")))
+                or (name == "extractive" and declared)
+                or (sent and not (0 < answer.input_tokens == answer.counted_input <= INPUT
+                                  and 0 <= answer.output_tokens <= 48))):
+            raise ValueError("paired Reader trace mismatch")
+        result["arms"][name] = dict(
+            status=answer.status, sent=actual, delivered=delivered, declared=declared,
+            literal=literal_digest(answer.answer), reader_literal=literal_digest(answer.reader_answer),
+            calls=len(sent), input=answer.input_tokens or 0, output=answer.output_tokens or 0,
+            ms=round(1000 * (perf_counter() - start), 2),
+        )
+    return result
+
+
+async def replay(db, query, record, reader, sent, count, generative=None):
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
     question = query["question"]
@@ -160,8 +206,11 @@ async def replay(db, query, record, reader, sent, count):
                                        ms=round(1000 * (perf_counter() - start), 2))
         sent.clear()
         result["handoff"] = {}
+        pair_packet = None
         for limit in BUDGETS:
             packet = await memory.prepare_evidence(question, reader=reader, input_budget=limit)
+            if limit == PAIR_BUDGET:
+                pair_packet = packet
             diagnostics = {}
             traced = ranked_evidence(question, bundle, count_input=count,
                                      input_budget=limit, item_limit=DEPTH, diagnostics=diagnostics)
@@ -179,6 +228,9 @@ async def replay(db, query, record, reader, sent, count):
             result["handoff"][str(limit)] = dict(status=packet.status, spans=spans,
                                                  rendered_tokens=packet.input_tokens or 0,
                                                  diagnostics=diagnostics)
+        if generative is not None:
+            result["paired"] = await paired_read(memory, question, pair_packet, pool,
+                                                  reader, generative, sent)
         return result
 
 
@@ -191,13 +243,15 @@ async def run(prepared, model_dir, output):
     records = dev.read_selected(prepared / "corpus.jsonl", selected)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     sent = []
-    reader = offline_readers(model_dir, sent)["text"]
+    readers = offline_readers(model_dir, sent, include_generative=True)
+    reader = readers["text"]
 
     def count(prompt):
         return len(tokenizer(ExtractiveEvidenceReader.render(prompt), truncation=False).input_ids)
 
     with tempfile.TemporaryDirectory() as root:
-        rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count)
+        rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
+                             generative=readers["generative"])
                 for cid in sorted(selected)]
     dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
 
@@ -242,6 +296,9 @@ def score(prepared, frozen, data, output, expected_sha):
     handoff = {str(b): Counter() for b in BUDGETS}
     branches = {str(b): Counter() for b in BUDGETS}
     budget_failures = []
+    paired = {a: {k: Counter() for k in ("sent", "delivered", "declared", "status", "usage", "literal")}
+              for a in PAIR_ARMS}
+    pair_counts = Counter()
     for row in trace["rows"]:
         key = row["case_id"]
         truth = raw[key]
@@ -314,10 +371,49 @@ def score(prepared, frozen, data, output, expected_sha):
             arms[arm]["status"][rec["status"]] += 1
             arms[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))
+        pair = row["paired"]
+        frozen_plan = row["handoff"][str(PAIR_BUDGET)]
+        planned = pair["planned"]
+        if (planned != frozen_plan["spans"] or pair["plan_status"] != frozen_plan["status"]
+                or set(pair["arms"]) != set(PAIR_ARMS)):
+            raise ValueError("paired plan differs from frozen handoff")
+        pair_counts.update(cases=1, planned=int(bool(planned)),
+                           both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in PAIR_ARMS)))
+        for arm, rec in pair["arms"].items():
+            if (rec["calls"] not in (0, 1) or bool(rec["sent"]) != bool(rec["calls"])
+                    or (rec["sent"] and rec["sent"] != planned)
+                    or (rec["delivered"] and rec["delivered"] != rec["sent"])
+                    or any(ref not in rec["delivered"] for ref in rec["declared"])
+                    or (arm == "extractive" and rec["declared"])
+                    or (arm == "generative" and (bool(rec["declared"]) != bool(rec["delivered"])
+                                                  or (rec["delivered"] and rec["status"] != "proposed")))
+                    or bool(rec["literal"]) != bool(rec["delivered"])
+                    or bool(rec["reader_literal"]) != bool(rec["literal"])
+                    or (rec["calls"] and not (0 < rec["input"] <= INPUT and 0 <= rec["output"] <= 48))
+                    or (not rec["calls"] and (rec["input"] or rec["output"]))):
+                raise ValueError("invalid paired Reader trace")
+            for stage in ("sent", "delivered", "declared"):
+                values = coverage(rec[stage], gold)
+                paired[arm][stage].update(values)
+                detail[f"paired_{arm}_{stage}"] = values
+            reference = literal_digest(truth["answer"]) if gold else None
+            paired[arm]["literal"].update(
+                comparable=int(bool(reference)),
+                reader_exact=int(bool(reference) and rec["reader_literal"] == reference),
+                delivered_exact=int(bool(reference) and rec["literal"] == reference),
+            )
+            paired[arm]["status"][rec["status"]] += 1
+            paired[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
+                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))
+            detail["paired_" + arm] = {k: rec[k] for k in ("status", "calls", "input", "output", "ms")}
         per_case.append(detail)
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
                   arms=arms, evidence_only=handoff, selection_branches=branches,
-                  budget_failures=budget_failures, answer_accuracy=None, official_score_equivalent=False)
+                  budget_failures=budget_failures,
+                  paired_reader=dict(plan_budget=PAIR_BUDGET, input_cap=INPUT, output_cap=48,
+                                     counts=pair_counts, arms=paired, answer_accuracy=None,
+                                     citation_entailment=None),
+                  answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))
     dev.write_new(output, {**report, "cases": per_case})
 

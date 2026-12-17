@@ -14,7 +14,7 @@ from agent_memory.model_execution import ModelRuntime
 from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.evidence import SourceEvidence
 from agent_memory.retrieval.evidence_research_reader import (
-    ExtractiveEvidenceReader, ResearchModelReply,
+    ExtractiveEvidenceReader, GenerativeEvidenceReader, ResearchModelReply,
 )
 
 REVISION = "0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab"
@@ -26,7 +26,7 @@ CASES = (
 )
 
 
-def offline_readers(path, sent):
+def offline_readers(path, sent, *, include_generative=False):
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -58,6 +58,11 @@ def offline_readers(path, sent):
             sent.append(json.loads(packet))
             return await super().__call__(packet, records, allowance)
 
+    class ObservedGenerative(GenerativeEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
     class JsonControl(ExtractiveEvidenceReader):
         @staticmethod
         def render(packet):
@@ -79,8 +84,11 @@ def offline_readers(path, sent):
     def count_output(text):
         return len(tokenizer(text, truncation=False).input_ids)
 
-    return {"json": bind(JsonControl(read, count_output=count_output)),
-            "text": bind(ObservedReader(read, count_output=count_output))}
+    readers = {"json": bind(JsonControl(read, count_output=count_output)),
+               "text": bind(ObservedReader(read, count_output=count_output))}
+    if include_generative:
+        readers["generative"] = bind(ObservedGenerative(read, count_output=count_output))
+    return readers
 
 
 async def compare(directory, readers):

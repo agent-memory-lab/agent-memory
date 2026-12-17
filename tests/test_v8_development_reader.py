@@ -95,3 +95,49 @@ def test_candidate_pool_not_prepacked_by_reader_limit(tmp_path):
             assert bundle.token_estimate > 1200
             assert {m.id: m.text for m in bundle.relevant_memories} == {r.source_id: r.text for r in rows}
     asyncio.run(check())
+
+
+def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
+    from agent_memory.retrieval.evidence_research_reader import GenerativeEvidenceReader
+
+    sent = []
+
+    class Extractive(ExtractiveEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
+    class Generative(GenerativeEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
+    async def extract(prompt, allowance):
+        return ResearchModelReply("Monday", input_tokens=len(prompt.split()), output_tokens=1)
+
+    async def generate(prompt, allowance):
+        data = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+        assert data["evidence"]
+        raw = '{"answer":"Monday","evidence":[1]}'
+        return ResearchModelReply(raw, input_tokens=len(prompt.split()), output_tokens=1)
+
+    extractive = Extractive(extract, count_output=lambda s: len(s.split()))
+    generative = Generative(generate, count_output=lambda s: len(s.split()))
+    count = lambda s: len(extractive.render(s).split())
+    _, reader = bound(extractive, grant, budget=512, count=count)
+    _, generator = bound(generative, grant, budget=512,
+                         count=lambda s: len(generative.render(s).split()))
+    query = dict(case_id="case-paired", question="When does Atlas open?", question_date="2025-03-01")
+    record = dict(case_id="case-paired", sessions=[
+        session("session-0000", "Atlas opens Monday."),
+    ])
+    result = asyncio.run(replay(tmp_path / "paired.db", query, record, reader, sent,
+                                count, generative=generator))
+    pair = result["paired"]
+    assert pair["planned"] == result["handoff"]["256"]["spans"]
+    for arm in pair["arms"].values():
+        assert arm["calls"] == 1 and arm["sent"] == pair["planned"] == arm["delivered"]
+    assert pair["arms"]["extractive"]["declared"] == []
+    assert pair["arms"]["generative"]["declared"] == pair["planned"]
+    assert pair["arms"]["generative"]["status"] == "proposed"
+    assert "Monday" not in json.dumps(result)
