@@ -65,3 +65,6 @@ def test_sqlite_replay_freezes_coordinates_and_never_exports_text(tmp_path):
     assert whole["calls"] == auto["calls"] == 1
     assert whole["input"] > auto["input"] > 0
     assert "Monday" not in json.dumps(result) and "Atlas" not in json.dumps(result)
+    assert result["handoff"]["128"]["status"] == "over_budget"
+    assert result["handoff"]["256"]["spans"] == whole["sent"]
+    assert result["handoff"]["512"]["rendered_tokens"] == whole["input"]

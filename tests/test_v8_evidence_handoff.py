@@ -1,0 +1,101 @@
+"""Exercise source-only handoff separately from guarded model dispatch."""
+import asyncio
+import json
+
+import pytest
+from test_atom_admission import store as store
+from test_v8_evidence_answer import bound, grant
+from test_v8_minimum_evidence import fixture, solve, source, windows
+
+from agent_memory import AgentMemory
+from agent_memory.retrieval.evidence import SourceEvidence
+from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader, ResearchModelReply
+from agent_memory.retrieval.premise_discovery import ranked_evidence
+
+
+def test_output_constraint_can_change_the_minimum_or_prevent_any_dispatch():
+    a = "Price: 14, excluding tax."
+    b = "Total before tax is 14."
+    bundle = fixture(a, b)
+    requirements = (((source("0", a),), (source("1", b),)),)
+    best = solve(bundle, requirements)
+    short, = best.citations
+    feasible = solve(bundle, requirements, fits_output=lambda p: json.loads(p)["evidence"][0]["id"] != short.source_id)
+    assert feasible.status == "covered" and feasible.citations != best.citations
+    assert solve(bundle, requirements, fits_output=lambda _: False).status == "output_budget"
+    assert solve(bundle, requirements, budget=1, fits_output=lambda _: False).status == "over_budget"
+
+
+def test_partial_material_never_hides_a_known_change_or_fills_a_gap():
+    def material(bundle, slots=1):
+        return ranked_evidence("When does Atlas open?", bundle, count_input=len,
+                               input_budget=2048, item_limit=slots)
+    for update in ("Correction: Friday.", "Except on holidays.", "Atlas now moved to Friday.",
+                   "Atlas does not open on Monday."):
+        bundle = fixture("Atlas opens Monday.", update)
+        assert material(bundle).status == "over_budget" and not material(bundle).citations
+        full = material(bundle, 2)
+        assert full.status == "partial" and len(full.citations) == 2
+    assert material(windows("Atlas opens Monday.", (0, 4), (6, 12))).status == "incomplete_source"
+
+
+def test_budgeted_handoff_rechecks_current_sources_without_reader_or_permission_reuse(store, monkeypatch):
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            text = "Atlas opens Monday."
+            key = (await memory.observe(text)).event_id
+
+            async def forbidden(*_):
+                pytest.fail("evidence preparation must not invoke an adapter or model authorization")
+
+            runtime, reader = bound(forbidden, forbidden, budget=1024)
+            request = memory.prepare_evidence
+            question = "When does Atlas open?"
+            partial = await request(question, reader=reader)
+            assert partial.status == "partial" and partial.input_tokens == len(partial.prompt)
+            assert partial.citations[0].source_id == key
+            for bad in (False, 0, 1025):
+                with pytest.raises(ValueError):
+                    await request(question, reader=reader, input_budget=bad)
+            below = await request(question, reader=reader, input_budget=partial.input_tokens - 1)
+            assert below.status == "over_budget" and not below.prompt
+            explicit = (((SourceEvidence.from_quote(key, text),),),)
+            exact = await request(question, explicit, reader=reader, input_budget=partial.input_tokens)
+            assert exact.status == "covered" and partial.citations == exact.citations
+
+            original = kernel.guard_native_delivery
+
+            async def erase(query, snapshot):
+                await memory.forget(memory_ids=[key], erase=True)
+                return await original(query, snapshot)
+
+            monkeypatch.setattr(kernel, "guard_native_delivery", erase)
+            changed = await request(question, reader=reader)
+            assert changed.status == "delivery_changed" and not changed.citations and not changed.prompt
+            assert not runtime.receipts
+
+    asyncio.run(run())
+
+
+def test_impossible_auto_answer_skips_reader_but_input_is_still_available(store):
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            await memory.observe("Atlas opens Friday except holidays.")
+            calls = []
+
+            async def transport(prompt, allowance):
+                calls.append(prompt)
+                return ResearchModelReply("Friday", input_tokens=len(prompt), output_tokens=1)
+
+            adapter = ExtractiveEvidenceReader(transport, count_output=len)
+            runtime, reader = bound(adapter, grant, budget=512, count=lambda p: len(adapter.render(p)))
+            question = "When does Atlas open?"
+            answer = await memory.answer_from_evidence(question, discover=True, reader=reader)
+            assert answer.status == "output_budget" and answer.total_model_calls == 0
+            assert answer.answer is None and not answer.citations and not calls and not runtime.receipts
+            evidence = await memory.prepare_evidence(question, reader=reader)
+            assert evidence.status == "partial" and "except holidays" in evidence.prompt
+
+    asyncio.run(run())

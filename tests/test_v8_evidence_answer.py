@@ -292,6 +292,12 @@ def test_qualified_output_overflow_has_no_partial_answer(tmp_path):
             _, short = await notes(memory)
             adapter = ExtractiveEvidenceReader(transport, count_output=len)
             rt, reader = bound(adapter, grant, count=lambda p: len(adapter.render(p)))
+            blocked = await memory.answer_from_evidence(QUESTION, (((short,),),), reader=reader)
+            assert blocked.status == "output_budget" and not blocked.answer and not blocked.citations
+            assert not rt.receipts and blocked.model_calls == 0
+            # Simulate a changed counter after dispatch. Final validation still applies.
+            counts = iter((1, len(PHRASE)))
+            adapter.count_output = lambda _: next(counts)
             result = await memory.answer_from_evidence(QUESTION, (((short,),),), reader=reader)
             assert result.status == "incomplete_answer" and result.output_tokens == 1
             assert result.answer is result.reader_answer is None and not result.citations
@@ -362,4 +368,3 @@ def test_extractive_numeric_and_final_output_budget_on_real_store(
                 assert result.answer is result.reader_answer is None and not result.citations
 
     asyncio.run(run())
-

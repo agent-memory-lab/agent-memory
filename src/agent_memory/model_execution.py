@@ -296,6 +296,18 @@ class BoundReader(_Port):
             raise ValueError("shared evidence budget requires exact counting and reserved output")
         return self._request.input_tokens
 
+    def _evidence_allowance(self, query, budget):
+        route = self._request
+        return CallAllowance(query.request_id, budget, route.output_tokens + route.reasoning_tokens,
+                             1, route.max_latency_ms if route.max_latency_ms is not None else 30000)
+
+    def evidence_counter(self, query, budget):
+        """Local template counting only. No permission to call the model is conferred."""
+        if type(budget) is not int or not 1 <= budget <= self.exact_input_budget:
+            raise ValueError("invalid evidence input budget")
+        allowance = self._evidence_allowance(query, budget)
+        return lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance))
+
     async def read_evidence(self, query, bundle, premises, *, guard, item_limit, search_limit,
                             input_budget=None):
         """The bound adapter receives (canonical JSON prompt, (), allowance)."""
@@ -315,14 +327,16 @@ class BoundReader(_Port):
             budget = min(budget, input_budget)
             if not budget:
                 return EvidenceAnswer("over_budget")
-        allowance = CallAllowance(
-            query.request_id, budget, route.output_tokens + route.reasoning_tokens, 1,
-            route.max_latency_ms if route.max_latency_ms is not None else 30000,
-        )
+        allowance = self._evidence_allowance(query, budget)
+        fits_output = None
+        adapter = self._binding.adapter
+        if isinstance(adapter, ExtractiveEvidenceReader):
+            def fits_output(prompt):
+                return adapter.can_complete(prompt, route.output_tokens)
         snapshot = snapshot_delivery_bundle(bundle)
         packet = minimum_evidence(
             snapshot, query.text, premises, item_limit=item_limit, search_limit=search_limit,
-            input_budget=budget,
+            input_budget=budget, fits_output=fits_output,
             count_input=lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance)),
         )
         if packet.status != "covered":

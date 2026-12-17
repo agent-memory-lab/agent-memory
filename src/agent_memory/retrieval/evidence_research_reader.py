@@ -153,21 +153,30 @@ class ExtractiveEvidenceReader:
         return ReaderAssessment(answer=answer, model_calls=1,
                                 input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
 
-    def complete_answer(self, packet, proposal, output_limit):
-        """Keep mandatory quotes together. Do not pass a partial answer on overflow."""
+    @staticmethod
+    def _mandatory_text(packet):
         from .joint_packing import requires_context
 
         quotes = [item["text"] for item in json.loads(packet)["evidence"]]
-        if len(quotes) == 1 and not requires_context(quotes[0]):
-            text = proposal
-        else:
-            text = "\n".join(quotes)
+        return "\n".join(quotes) if len(quotes) > 1 or requires_context(quotes[0]) else None
+
+    def _fits(self, text, output_limit):
         if len(text.encode()) > 8192:
-            return None
+            return False
         tokens = self.count_output(text)
         if type(tokens) is not int or tokens < 1:
             raise ValueError("invalid extractive output count")
-        return text if tokens <= output_limit else None
+        return tokens <= output_limit
+
+    def can_complete(self, packet, output_limit):
+        """Only rule out an impossible mandatory output. A proposal may still fail."""
+        fixed = self._mandatory_text(packet)
+        return fixed is None or self._fits(fixed, output_limit)
+
+    def complete_answer(self, packet, proposal, output_limit):
+        """Keep mandatory quotes together. Recheck even after a successful preflight."""
+        text = self._mandatory_text(packet) or proposal
+        return text if self._fits(text, output_limit) else None
 
     @staticmethod
     def _in_source(answer, evidence):

@@ -112,3 +112,7 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 同候选语义选证和总输入预算
 
 在 16 题合成开发诊断中，[四路对照](https://github.com/agent-memory-lab/agent-memory/actions/runs/50040546346)显示 Hybrid 已进入自动选证的来源齐全数为 16，最终带齐来源且命中词面锚点为 12。[增加可拒选的语义模型](https://github.com/agent-memory-lab/agent-memory/actions/runs/50041666211)后为 15，额外选证 3 次、113 输入 token，最终 Reader 15 次、519 输入 token。牙科保险限定与预约问题存在词项重叠，保守拒选。该观察来自用于开发的合成样例。新增合并输入上限、恰好可用和差一 token 的双库验证。不能据此报告公开 QA 成绩或成本优势。
+
+### V8-26 · 只取证据与抽取式输出可行性
+
+为 [#71](https://github.com/agent-memory-lab/agent-memory/pull/71) 增加独立取证入口，区分声明前提齐全与未验证的排序材料。抽取式回答在派发前检查强制输出，保留派发后校验。固定开发题和候选池，按 128、256、512 token 分档，分别计量只取证据、实际派发与最终引用。详见[独立取证与输出预算](compact-evidence.md#独立取证与输出预算)。不能据此判定公开 QA 达标。

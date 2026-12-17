@@ -18,7 +18,7 @@ from agent_memory.retrieval.bundle import pack_memory_bundle
 from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
 from agent_memory.retrieval.fusion import FusedCandidate
-from agent_memory.retrieval.minimum_evidence import minimum_evidence
+from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence
 from agent_memory.sqlite import SQLiteMemoryRepository
 from examples.v8_evidence_answer import REVISION, offline_readers
 
@@ -26,7 +26,8 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/1"
+PROTOCOL = "v8-development-turn-reader/2"
+BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover")
 DEPTH = 8
 INPUT = 512
@@ -109,11 +110,12 @@ async def replay(db, query, record, reader, sent, count):
             sent.clear()
             options = whole_prefix(bundle, question, count) if arm == "whole" else None
             if arm == "whole" and not options:
-                from agent_memory.retrieval.minimum_evidence import EvidenceAnswer
                 answer = EvidenceAnswer("over_budget" if pool else "empty_pool")
             else:
                 answer = await memory.answer_from_evidence(question, options, reader=reader,
                                                            discover=arm == "discover")
+            planned = ([[r.source_id, r.span.start, r.span.end] for r in options[0][0]]
+                       if options is not None else None)
             evidence = [e for packet in sent for e in packet["evidence"]]
             spans = [[e["id"], e["start"], e["end"]] for e in evidence]
             delivered = [[r.source_id, r.span.start, r.span.end] for r in answer.citations]
@@ -124,9 +126,25 @@ async def replay(db, query, record, reader, sent, count):
                                       and 0 <= answer.output_tokens <= 48))):
                 raise ValueError("Reader and citation trace mismatch")
             result["arms"][arm] = dict(status=answer.status, sent=spans, delivered=delivered,
+                                       planned=sorted(planned) if planned else None,
                                        calls=len(sent), input=answer.input_tokens or 0,
                                        output=answer.output_tokens or 0,
                                        ms=round(1000 * (perf_counter() - start), 2))
+        sent.clear()
+        result["handoff"] = {}
+        for limit in BUDGETS:
+            packet = await memory.prepare_evidence(question, reader=reader, input_budget=limit)
+            spans = [[r.source_id, r.span.start, r.span.end] for r in packet.citations]
+            if sent or bool(spans) != (packet.status == "partial"):
+                raise ValueError("unexpected handoff or Reader dispatch")
+            if spans:
+                evidence = json.loads(packet.prompt)["evidence"]
+                if (count(packet.prompt) != packet.input_tokens or not 0 < packet.input_tokens <= limit
+                        or spans != [[e["id"], e["start"], e["end"]] for e in evidence]
+                        or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)):
+                    raise ValueError("unbound handoff evidence")
+            result["handoff"][str(limit)] = dict(status=packet.status, spans=spans,
+                                                 rendered_tokens=packet.input_tokens or 0)
         return result
 
 
@@ -185,6 +203,7 @@ def score(prepared, frozen, data, output):
     queries = dev.read_selected(prepared / "queries.jsonl", selected)
     totals, per_case = Counter(), []
     arms = {a: {k: Counter() for k in ("sent", "delivered", "status", "usage")} for a in ARMS}
+    handoff = {str(b): Counter() for b in BUDGETS}
     for row in trace["rows"]:
         key = row["case_id"]
         truth = raw[key]
@@ -201,9 +220,23 @@ def score(prepared, frozen, data, output):
                       pool_all=int(bool(gold) and gold.keys() <= pool))
         detail = dict(case_id=key, labelled_turns=len(gold), category=truth["question_type"],
                       pool_turns=len(gold.keys() & pool))
+        if set(row["handoff"]) != set(handoff):
+            raise ValueError("unexpected evidence budget")
+        for limit, packet in row["handoff"].items():
+            spans = packet["spans"]
+            if (any(k not in pool or i != 0 or j != sizes[k] for k, i, j in spans)
+                    or not 0 <= packet["rendered_tokens"] <= int(limit)
+                    or len({s[0] for s in spans}) != len(spans)):
+                raise ValueError("invalid handoff")
+            values = coverage(spans, gold)
+            handoff[limit].update(values)
+            handoff[limit].update(packets=int(bool(spans)), rendered_tokens=packet["rendered_tokens"])
+            detail["handoff_" + limit] = values
         for arm, rec in row["arms"].items():
             if (rec["delivered"] and rec["delivered"] != rec["sent"]
-                    or any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in rec["sent"])):
+                    or (arm == "whole" and rec["calls"] and sorted(rec["sent"]) != rec["planned"])
+                    or any(k not in pool or not 0 <= i < j <= sizes[k]
+                           for k, i, j in rec["sent"] + (rec["planned"] or []))):
                 raise ValueError("inconsistent evidence coordinates")
             for stage in ("sent", "delivered"):
                 values = coverage(rec[stage], gold)
@@ -214,7 +247,7 @@ def score(prepared, frozen, data, output):
                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))
         per_case.append(detail)
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
-                  arms=arms, answer_accuracy=None, official_score_equivalent=False)
+                  arms=arms, evidence_only=handoff, answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))
     dev.write_new(output, {**report, "cases": per_case})
 

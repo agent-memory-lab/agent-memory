@@ -367,6 +367,50 @@ class AgentMemory:
             require_validated_delivery(bundle)
         return bundle
 
+    async def _evidence_candidates(self, text):
+        guard = getattr(self._provider, "guard_native_delivery", None)
+        if not callable(guard):
+            raise NotImplementedError("native evidence revalidation required")
+        handles = getattr(self._provider, "handles_fact_question", None)
+        if callable(handles) and handles(text):
+            raise ValueError("registered questions require recall_fact")
+        query = MemoryQuery(self.scope, text, limit=self.limits.max_recall_items,
+                            token_budget=self.limits.max_context_tokens)
+        retrieve = getattr(self._provider, "retrieve_event_candidates", None)
+        if self._recall_pipeline is None and callable(retrieve):
+            bundle = await retrieve(query)
+        else:
+            bundle = await self._recall_query(query)
+        return query, bundle, guard
+
+    async def prepare_evidence(self, text: str, premises=None, *, reader, input_budget=None,
+                               item_limit: int = 8):
+        """Prepare sources without invoking the Reader. Only declared alternatives can be covered.
+
+        A ranked packet is partial evidence, never a proof of truth or absence.
+        Any later model dispatch requires fresh authorization and source checks.
+        """
+        from .model_execution import BoundReader
+        from .retrieval.delivery_guard import snapshot_delivery_bundle
+        from .retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
+        from .retrieval.premise_discovery import ranked_evidence
+
+        self._require_initialized()
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        budget = reader.exact_input_budget if input_budget is None else input_budget
+        if type(budget) is not int or not 1 <= budget <= reader.exact_input_budget:
+            raise ValueError("invalid evidence input budget")
+        query, bundle, guard = await self._evidence_candidates(text)
+        snapshot = snapshot_delivery_bundle(bundle)
+        limits = dict(count_input=reader.evidence_counter(query, budget),
+                      input_budget=budget, item_limit=item_limit)
+        packet = (ranked_evidence(text, snapshot, **limits) if premises is None
+                  else minimum_evidence(snapshot, text, premises, **limits))
+        if packet.citations and not await still_available(guard, query, snapshot):
+            return EvidencePacket("delivery_changed")
+        return packet
+
     async def answer_from_evidence(
         self, text: str, premises=None, *, reader, discover: bool = False, selector=None,
         item_limit: int = 8, search_limit: int = 1024,
@@ -388,19 +432,7 @@ class AgentMemory:
             raise TypeError("reader must be bound by ModelRuntime")
         if selector is not None and (not discover or type(selector) is not BoundReader):
             raise TypeError("selector requires discovery and a ModelRuntime binding")
-        guard = getattr(self._provider, "guard_native_delivery", None)
-        if not callable(guard):
-            raise NotImplementedError("native evidence revalidation required")
-        handles = getattr(self._provider, "handles_fact_question", None)
-        if callable(handles) and handles(text):
-            raise ValueError("registered questions require recall_fact")
-        query = MemoryQuery(self.scope, text, limit=self.limits.max_recall_items,
-                            token_budget=self.limits.max_context_tokens)
-        retrieve = getattr(self._provider, "retrieve_event_candidates", None)
-        if self._recall_pipeline is None and callable(retrieve):
-            bundle = await retrieve(query)
-        else:
-            bundle = await self._recall_query(query)
+        query, bundle, guard = await self._evidence_candidates(text)
         usage = {}
         remaining = None
         if discover:

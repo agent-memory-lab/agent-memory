@@ -1,7 +1,7 @@
 """Conservative event proposals. Word overlap does not prove semantic sufficiency."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from ..domain import MemoryBundle
@@ -9,7 +9,7 @@ from .analyzer import lexical_terms, query_content_anchors
 from .coverage_plan import _term_key, coverage_plan, explicit_endpoints
 from .evidence import SourceEvidence, SourceSpan
 from .joint_packing import requires_context
-from .minimum_evidence import Premise, _sources
+from .minimum_evidence import EvidencePacket, Premise, _sources, minimum_evidence
 
 # These questions need a different source of authority than a ranked event pool.
 _EXPLICIT = re.compile(
@@ -215,3 +215,67 @@ def discover_premises(question: str, bundle: MemoryBundle, *, allow_semantic=Fal
         return Discovery("search_limit")
     anchors.update(map(_term_key, names))
     return Discovery("discovered", tuple(_alternatives(e, anchors) for e in required))
+
+
+_QUALIFIED = re.compile(
+    r"\b(?:not|no longer|never|except|unless|cancelled|canceled|prohibited|instead)\b|更正|取消|禁止|撤销|除外|不再",
+    re.I,
+)
+
+
+def _linked_update(text, terms):
+    for sentence in _BOUNDARY.split(text):
+        if (_CHANGE.search(sentence) or _QUALIFIED.search(sentence)) and terms.intersection(
+                map(_term_key, lexical_terms(sentence))):
+            return True
+    return False
+
+
+_DEPENDENT = re.compile(
+    r"^(?:(?:user|assistant):\s*)?(?:correction\b|except\b|unless\b|instead\b|更正|例外|除非|改为)", re.I,
+)
+
+
+def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
+    """Ranked whole-turn material only. Do not assert that sampled history is exhaustive."""
+    if type(item_limit) is not int or not 1 <= item_limit <= 16:
+        raise ValueError("invalid evidence item limit")
+    _sources(bundle)
+    if any(m.metadata.get("excerpt") for m in bundle.relevant_memories):
+        return EvidencePacket("incomplete_source")
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    multiple = _EXPLICIT.search(question) or _COORDINATION.search(question)
+    rows = bundle.relevant_memories
+    # A detached amendment has no reliable antecedent. Keep the whole
+    # context together or decline. Never hand out the earlier value alone.
+    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
+        if len(rows) > item_limit:
+            return EvidencePacket("over_budget")
+        refs = tuple(SourceEvidence.from_quote(m.id, m.text) for m in rows)
+        packet = minimum_evidence(bundle, question, ((refs,),), count_input=count_input,
+                                  input_budget=input_budget, item_limit=item_limit)
+        return replace(packet, status="partial") if packet.status == "covered" else packet
+    refs, covered, best = (), set(), None
+    for m in rows:
+        if len(refs) == item_limit:
+            break
+        words = set(lexical_terms(m.text))
+        hits = terms.intersection(map(_term_key, words))
+        # The first two ranks may be complementary even when the anchors
+        # coincide. Preserve possible changes, dates and explicit sets.
+        if (len(refs) >= 2 and not multiple and not hits - covered
+                and not requires_context(m.text) and not any(c.isdigit() for c in m.text)
+                and not _DATE_WORDS.intersection(words)):
+            continue
+        trial = refs + (SourceEvidence.from_quote(m.id, m.text),)
+        packet = minimum_evidence(bundle, question, ((trial,),), count_input=count_input,
+                                  input_budget=input_budget, item_limit=item_limit)
+        if packet.status == "covered":
+            refs, best = trial, packet
+            covered.update(hits)
+    if best is None:
+        return EvidencePacket("over_budget" if bundle.relevant_memories else "empty_pool")
+    included = {ref.source_id for ref in refs}
+    if any(m.id not in included and _linked_update(m.text, terms) for m in rows):
+        return EvidencePacket("over_budget")
+    return replace(best, status="partial")

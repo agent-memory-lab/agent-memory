@@ -122,7 +122,7 @@ def _union(intervals):
 def minimum_evidence(
     bundle: MemoryBundle, question: str, premises: tuple[Premise, ...], *,
     count_input: Callable[[str], int], input_budget: int, item_limit: int,
-    search_limit: int = 1024,
+    search_limit: int = 1024, fits_output: Callable[[str], bool] | None = None,
 ) -> EvidencePacket:
     """Minimize rendered input tokens, then spans, then chronological coordinates.
 
@@ -167,6 +167,7 @@ def minimum_evidence(
         plans = {_union(plan + option) for plan in plans for option in options}
 
     best = None
+    output_blocked = False
     for plan in sorted(plans):
         if len(plan) > item_limit:
             continue
@@ -181,9 +182,12 @@ def minimum_evidence(
             raise ValueError("invalid rendered input count")
         score = tokens, len(plan), plan
         if tokens <= input_budget and (best is None or score < best[0]):
+            if fits_output is not None and fits_output(prompt) is not True:
+                output_blocked = True
+                continue
             best = score, prompt
     if best is None:
-        return EvidencePacket("over_budget")
+        return EvidencePacket("output_budget" if output_blocked else "over_budget")
     (tokens, _, plan), prompt = best
     citations = tuple(
         SourceEvidence(events[i][0], events[i][1], sources[events[i][0]][1], SourceSpan(a, b))
