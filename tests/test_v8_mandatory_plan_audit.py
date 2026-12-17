@@ -43,3 +43,33 @@ def test_every_fixed_plan_preserves_update_and_no_dependent_all_relaxation():
                    for key, lo, hi in plan["spans"])
     assert fixed_plans("When does Atlas open?", fixture(base, "Correction: Friday."),
                        size, 2) == {"dependent": True, "updates": [], "plans": []}
+
+
+def test_split_update_audit_keeps_markers_and_primary_without_claiming_equivalence():
+    question = "When does Atlas open?"
+    base = "Atlas opens Monday."
+    first = "Atlas moved to Friday."
+    last = "Atlas cancelled Friday."
+    update = first + " The archive is tidy." * 20 + " " + last
+    result = fixed_plans(question, fixture(base, update), size, 3)
+    plan = next(p for p in result["plans"] if p["primary"] == "0")
+    split = plan["split_update_plan"]
+    assert split["status"] == "covered"
+    assert split["tokens"] < plan["tokens"]
+    assert split["removed_chars"] > 0
+    assert ["0", 0, len(base)] in split["spans"]
+    for phrase in (first, last):
+        start = update.index(phrase)
+        assert any(k == "1" and lo <= start and hi >= start + len(phrase)
+                   for k, lo, hi in split["spans"])
+    assert next(p for p in result["plans"] if p["primary"] == "1")["split_update_plan"] is None
+
+
+def test_split_update_audit_respects_span_limit():
+    result = fixed_plans("When does Atlas open?", fixture(
+        "Atlas opens Monday.",
+        "Atlas moved to Friday." + " The archive is tidy." * 20 + " Atlas cancelled Friday."),
+        size, 2)
+    split = next(p for p in result["plans"] if p["primary"] == "0")["split_update_plan"]
+    assert split["status"] == "over_budget"
+    assert split["spans"] == []

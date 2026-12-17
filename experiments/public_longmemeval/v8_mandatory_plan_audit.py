@@ -20,7 +20,8 @@ from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceSpan
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
 from agent_memory.retrieval.minimum_evidence import _sources, minimum_evidence
 from agent_memory.retrieval.premise_discovery import (
-    _DEPENDENT, _context_interval, _update_interval, ranked_evidence,
+    _BOUNDARY, _CHANGE, _DEPENDENT, _QUALIFIED, _context_interval, _parts,
+    _update_interval, ranked_evidence,
 )
 from examples.v8_evidence_answer import REVISION
 from . import development_retrieval as dev
@@ -28,7 +29,7 @@ from .public_retrieval import DATASET_SHA256, sha
 from .v8_reader_delivery import BUDGETS, DEPTH, CANDIDATE_LIMITS, ranked, seed, turns
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-fixed-mandatory-plan-audit/1"
+SCHEMA = "v8-fixed-mandatory-plan-audit/2"
 
 
 def prepare(prepared, output):
@@ -45,6 +46,55 @@ def prepare(prepared, output):
                                prepared_manifest=digest,
                                rows=[dict(query=queries[key], corpus=corpus[key])
                                      for key in sorted(selected)]))
+
+
+def split_update(item, ref, terms):
+    """Diagnostic only: keep detected markers, anchor/context parts and endpoints.
+
+    Interior gaps can still carry implicit antecedents. This is not a proof of
+    semantic sufficiency and must never be used to dispatch a Reader.
+    """
+    text = item.text
+    lo, hi = ref.span.start, ref.span.end
+    anchors = _parts(text, terms)
+    boundaries = sorted({lo, hi, *(m.end() for m in _BOUNDARY.finditer(text)
+                                   if lo < m.end() < hi)})
+    kept = []
+    pairs = list(zip(boundaries, boundaries[1:]))
+    for i, (start, end) in enumerate(pairs):
+        part = text[start:end]
+        if (i == 0 or i == len(pairs) - 1 or _CHANGE.search(part)
+                or _QUALIFIED.search(part) or _DEPENDENT.match(part.strip())
+                or any(s.start < end and s.end > start for s in anchors)):
+            if kept and kept[-1].end == start:
+                start = kept.pop().start
+            kept.append(SourceSpan(start, end))
+    return tuple(replace(ref, span=span) for span in kept)
+
+
+def split_plan(question, bundle, primary, updates, terms, count_input, item_limit):
+    """Hold the non-update primary fixed; change only update span representation."""
+    if primary.id in updates:
+        return None
+    refs = [_context_interval(primary, terms)]
+    for item in bundle.relevant_memories:
+        if item.id in updates:
+            refs.extend(split_update(item, updates[item.id], terms))
+    if len(refs) > 16:
+        return dict(status="search_limit", tokens=None, spans=[], removed_chars=None)
+    packet = minimum_evidence(
+        bundle, question, ((tuple(refs),),), count_input=count_input,
+        input_budget=2**31-1, item_limit=item_limit,
+    )
+    spans = [[r.source_id, r.span.start, r.span.end] for r in packet.citations]
+    if packet.status == "covered":
+        if any(not any(k == ref.source_id and lo <= ref.span.start
+                       and hi >= ref.span.end for k, lo, hi in spans) for ref in refs):
+            raise ValueError("detected update span lost")
+    removed = sum(r.span.end - r.span.start for r in updates.values()) - sum(
+        r.span.end - r.span.start for r in refs[1:])
+    return dict(status=packet.status, tokens=packet.input_tokens, spans=spans,
+                removed_chars=removed)
 
 
 def fixed_plans(question, bundle, count_input, item_limit=DEPTH):
@@ -81,7 +131,9 @@ def fixed_plans(question, bundle, count_input, item_limit=DEPTH):
                                for k, lo, hi in spans):
                         raise ValueError("mandatory interval lost")
             plans.append(dict(primary=primary.id, primary_is_update=primary.id in updates,
-                              status=packet.status, tokens=packet.input_tokens, spans=spans))
+                              status=packet.status, tokens=packet.input_tokens, spans=spans,
+                              split_update_plan=split_plan(question, bundle, primary, updates,
+                                                           terms, count_input, item_limit)))
     return dict(dependent=False, updates=list(updates), plans=plans)
 
 
@@ -107,9 +159,13 @@ def compare(question, bundle, count_input, budgets=BUDGETS, item_limit=DEPTH):
         feasible = [p["primary"] for p in fixed["plans"]
                     if not p["primary_is_update"] and p["status"] == "covered"
                     and p["tokens"] <= budget]
+        split = plans[primary]["split_update_plan"] if primary is not None else None
         results[str(budget)] = dict(branch=diagnostic["branch"], status=packet.status,
                                     primary=primary, mandatory_tokens=diagnostic["mandatory_tokens"],
-                                    feasible_distinct_primary=feasible)
+                                    feasible_distinct_primary=feasible,
+                                    fixed_primary_split=split,
+                                    fixed_primary_split_feasible=bool(split and split["status"] == "covered"
+                                                                      and split["tokens"] <= budget))
     return {**fixed, "budgets": results}
 
 
@@ -155,7 +211,8 @@ async def audit(blind, expected_sha, tokenizer_dir, output):
         traces = [r["budgets"][str(b)] for r in result]
         failed = [r for r in traces if r["branch"] == "mandatory_update" and r["status"] == "over_budget"]
         summary[str(b)] = dict(mandatory_failures=len(failed),
-                               counterfactual_feasible=sum(bool(r["feasible_distinct_primary"]) for r in failed))
+                               counterfactual_feasible=sum(bool(r["feasible_distinct_primary"]) for r in failed),
+                               split_same_primary_feasible=sum(r["fixed_primary_split_feasible"] for r in failed))
     dev.write_new(output, dict(schema=SCHEMA, dataset=DATASET_SHA256, blind_sha256=expected_sha,
                                tokenizer=REVISION, summary=summary, cases=result,
                                model_calls=0, labels_used=False, answer_accuracy=None))
