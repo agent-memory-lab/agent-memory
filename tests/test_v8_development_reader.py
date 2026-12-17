@@ -7,7 +7,7 @@ import pytest
 from test_v8_evidence_answer import bound, grant
 
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader, ResearchModelReply
-from experiments.public_longmemeval.v8_reader_delivery import coverage, labels, replay, turns
+from experiments.public_longmemeval.v8_reader_delivery import coverage, labels, literal_digest, replay, turns
 
 
 def session(name, *texts):
@@ -68,3 +68,9 @@ def test_sqlite_replay_freezes_coordinates_and_never_exports_text(tmp_path):
     assert result["handoff"]["128"]["status"] == "over_budget"
     assert result["handoff"]["256"]["spans"] == whole["sent"]
     assert result["handoff"]["512"]["rendered_tokens"] == whole["input"]
+    proposal = result["arms"]["focused"]
+    assert proposal["status"] == "proposed"
+    assert proposal["input"] == auto["input"] and proposal["delivered"] == auto["delivered"]
+    assert proposal["literal"] == proposal["reader_literal"] == literal_digest("  MONDAY  ")
+    assert literal_digest("1.5") != literal_digest("15")
+    assert literal_digest(None) is None

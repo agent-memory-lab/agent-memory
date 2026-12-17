@@ -19,6 +19,7 @@ from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvide
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
 from agent_memory.retrieval.fusion import FusedCandidate
 from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence
+from agent_memory.retrieval.premise_discovery import focused_premises
 from agent_memory.sqlite import SQLiteMemoryRepository
 from examples.v8_evidence_answer import REVISION, offline_readers
 
@@ -26,9 +27,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/2"
+PROTOCOL = "v8-development-turn-reader/3"
 BUDGETS = (128, 256, 512)
-ARMS = ("whole", "discover")
+ARMS = ("whole", "discover", "focused")
 DEPTH = 8
 INPUT = 512
 
@@ -81,6 +82,13 @@ async def seed(db, scope, question, rows):
     return FrozenPool(scope, question, candidates)
 
 
+def literal_digest(value):
+    """A strict text diagnostic. Do not disclose predictions in the public trace."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return stable("literal/" + " ".join(value.casefold().split()))
+
+
 def whole_prefix(bundle, question, count):
     """Try whole messages in rank order, skipping a message if the prompt would overflow."""
     refs = ()
@@ -109,7 +117,13 @@ async def replay(db, query, record, reader, sent, count):
             start = perf_counter()
             sent.clear()
             options = whole_prefix(bundle, question, count) if arm == "whole" else None
-            if arm == "whole" and not options:
+            if arm == "focused":
+                # Declare one whole-or-compact primary group and its updates.
+                # This is an offline proposal, never a trusted production answer.
+                selection = focused_premises(question, bundle)
+                answer = (await memory.answer_from_evidence(question, selection.premises, reader=reader)
+                          if selection.premises else EvidenceAnswer(selection.status))
+            elif arm == "whole" and not options:
                 answer = EvidenceAnswer("over_budget" if pool else "empty_pool")
             else:
                 answer = await memory.answer_from_evidence(question, options, reader=reader,
@@ -125,7 +139,10 @@ async def replay(db, query, record, reader, sent, count):
                     or (sent and not (0 < answer.input_tokens == answer.counted_input <= INPUT
                                       and 0 <= answer.output_tokens <= 48))):
                 raise ValueError("Reader and citation trace mismatch")
-            result["arms"][arm] = dict(status=answer.status, sent=spans, delivered=delivered,
+            status = "proposed" if arm == "focused" and delivered else answer.status
+            result["arms"][arm] = dict(status=status, sent=spans, delivered=delivered,
+                                       literal=literal_digest(answer.answer),
+                                       reader_literal=literal_digest(answer.reader_answer),
                                        planned=sorted(planned) if planned else None,
                                        calls=len(sent), input=answer.input_tokens or 0,
                                        output=answer.output_tokens or 0,
@@ -202,7 +219,7 @@ def score(prepared, frozen, data, output):
     records = dev.read_selected(prepared / "corpus.jsonl", selected)
     queries = dev.read_selected(prepared / "queries.jsonl", selected)
     totals, per_case = Counter(), []
-    arms = {a: {k: Counter() for k in ("sent", "delivered", "status", "usage")} for a in ARMS}
+    arms = {a: {k: Counter() for k in ("sent", "delivered", "status", "usage", "literal")} for a in ARMS}
     handoff = {str(b): Counter() for b in BUDGETS}
     for row in trace["rows"]:
         key = row["case_id"]
@@ -224,7 +241,9 @@ def score(prepared, frozen, data, output):
             raise ValueError("unexpected evidence budget")
         for limit, packet in row["handoff"].items():
             spans = packet["spans"]
-            if (any(k not in pool or i != 0 or j != sizes[k] for k, i, j in spans)
+            if (any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in spans)
+                    or bool(spans) != (packet["status"] == "partial")
+                    or bool(spans) != bool(packet["rendered_tokens"])
                     or not 0 <= packet["rendered_tokens"] <= int(limit)
                     or len({s[0] for s in spans}) != len(spans)):
                 raise ValueError("invalid handoff")
@@ -242,6 +261,15 @@ def score(prepared, frozen, data, output):
                 values = coverage(rec[stage], gold)
                 arms[arm][stage].update(values)
                 detail[f"{arm}_{stage}"] = values
+            if bool(rec["literal"]) != bool(rec["delivered"]) or bool(rec["reader_literal"]) != bool(rec["literal"]):
+                raise ValueError("unbound Reader proposal")
+            reference = literal_digest(truth["answer"]) if gold else None
+            arms[arm]["literal"].update(
+                comparable=int(bool(reference)),
+                reader_exact=int(bool(reference) and rec["reader_literal"] == reference),
+                delivered_exact=int(bool(reference) and rec["literal"] == reference),
+                exact_with_all_sources=int(bool(reference) and rec["literal"] == reference and detail[arm + "_delivered"]["all_full"]),
+            )
             arms[arm]["status"][rec["status"]] += 1
             arms[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))

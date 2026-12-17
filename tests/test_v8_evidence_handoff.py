@@ -99,3 +99,40 @@ def test_impossible_auto_answer_skips_reader_but_input_is_still_available(store)
             assert evidence.status == "partial" and "except holidays" in evidence.prompt
 
     asyncio.run(run())
+
+
+def test_reserve_update_before_lower_priority_context_and_upgrade_only_if_it_fits():
+    original = "Atlas opens Monday."
+    distraction = "Atlas school has a library and a large parking lot."
+    correction = "Atlas moved to Friday, except holidays."
+    last = "The archive is tidy. " + correction + " Keep a copy."
+    bundle = fixture(original, distraction, last)
+
+    def size(prompt):
+        return sum(len(item["text"]) for item in json.loads(prompt)["evidence"])
+
+    def deliver(budget):
+        return ranked_evidence("When does Atlas open?", bundle, count_input=size,
+                               input_budget=budget, item_limit=2)
+
+    budget = len(original) + len(correction)
+    packet = deliver(budget)
+    assert packet.status == "partial" and packet.input_tokens == budget
+    assert [row["text"] for row in json.loads(packet.prompt)["evidence"]] == [original, correction]
+    start = last.index(correction)
+    assert packet.citations[1] == source("2", last, start, start + len(correction))
+    assert deliver(budget - 1).status == "over_budget"
+    assert deliver(len(original) + len(last)).citations == (source("0", original), source("2", last))
+
+
+def test_research_focus_keeps_amendments_and_excludes_aggregate_claims():
+    from agent_memory.retrieval.premise_discovery import focused_premises
+
+    base = "Atlas opens Monday."
+    changed = "Atlas doesn't open Monday. Atlas opens Friday instead."
+    bundle = fixture(base, "Unrelated text.", changed)
+    selected = focused_premises("When does Atlas open?", bundle)
+    assert selected.status == "discovered"
+    assert solve(bundle, selected.premises).citations == (source("0", base), source("2", changed))
+    assert not focused_premises("How many times does Atlas open?", bundle).premises
+    assert not focused_premises("When does Atlas open?", fixture(base, "Correction: Friday.")).premises

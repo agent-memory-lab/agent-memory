@@ -136,9 +136,8 @@ def _parts(text, anchors):
     return spans
 
 
-def _alternatives(event, anchors):
-    whole = event.whole
-    spans = _parts(event.text, anchors)
+def _alternatives(whole, text, anchors):
+    spans = _parts(text, anchors)
     if not 0 < len(spans) <= 16 or spans == [whole.span]:
         return ((whole,),)
     return ((whole,), tuple(SourceEvidence(whole.source_id, whole.revision, whole.source_chars, span)
@@ -214,11 +213,11 @@ def discover_premises(question: str, bundle: MemoryBundle, *, allow_semantic=Fal
     if len(required) > 16:
         return Discovery("search_limit")
     anchors.update(map(_term_key, names))
-    return Discovery("discovered", tuple(_alternatives(e, anchors) for e in required))
+    return Discovery("discovered", tuple(_alternatives(e.whole, e.text, anchors) for e in required))
 
 
 _QUALIFIED = re.compile(
-    r"\b(?:not|no longer|never|except|unless|cancelled|canceled|prohibited|instead)\b|更正|取消|禁止|撤销|除外|不再",
+    r"\b(?:not|no longer|never|except|unless|cancelled|canceled|prohibited|instead)\b|[’']t\b|更正|取消|禁止|撤销|除外|不再",
     re.I,
 )
 
@@ -236,46 +235,92 @@ _DEPENDENT = re.compile(
 )
 
 
+def _focus_group(rows, terms):
+    """Keep the primary hit and every detected amendment in the same group."""
+    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
+        return rows, True
+    return tuple(m for i, m in enumerate(rows) if i == 0 or _linked_update(m.text, terms)), False
+
+
+def focused_premises(question, bundle):
+    """A research proposal for direct questions, without a claim of completeness."""
+    _sources(bundle)
+    rows = bundle.relevant_memories
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    if (not terms or _EXPLICIT.search(question) or _COORDINATION.search(question)
+            or any(m.metadata.get("excerpt") for m in rows)):
+        return Discovery("needs_explicit_premises")
+    required, detached = _focus_group(rows, terms)
+    if not required or not terms.intersection(map(_term_key, lexical_terms(required[0].text))):
+        return Discovery("missing_premise")
+    if len(required) > 8:
+        return Discovery("search_limit")
+    if detached:
+        return Discovery("ambiguous_context")
+    return Discovery("discovered", tuple(
+        _alternatives(SourceEvidence.from_quote(m.id, m.text), m.text, terms)
+        for m in required
+    ))
+
+
+def _context_interval(item, terms):
+    """Keep a contiguous original interval including all detected qualifications."""
+    ref = SourceEvidence.from_quote(item.id, item.text)
+    parts = _parts(item.text, terms)
+    if not parts:
+        return ref
+    return replace(ref, span=SourceSpan(parts[0].start, parts[-1].end))
+
+
 def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
-    """Ranked whole-turn material only. Do not assert that sampled history is exhaustive."""
+    """Ranked partial material. Reserve space for changes before optional turns."""
     if type(item_limit) is not int or not 1 <= item_limit <= 16:
         raise ValueError("invalid evidence item limit")
     _sources(bundle)
-    if any(m.metadata.get("excerpt") for m in bundle.relevant_memories):
+    rows = bundle.relevant_memories
+    if not rows:
+        return EvidencePacket("empty_pool")
+    if any(m.metadata.get("excerpt") for m in rows):
         return EvidencePacket("incomplete_source")
     terms = {_term_key(t) for t in query_content_anchors(question)}
     multiple = _EXPLICIT.search(question) or _COORDINATION.search(question)
-    rows = bundle.relevant_memories
-    # A detached amendment has no reliable antecedent. Keep the whole
-    # context together or decline. Never hand out the earlier value alone.
-    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
-        if len(rows) > item_limit:
+
+    def pack(selected):
+        return minimum_evidence(bundle, question, ((tuple(selected.values()),),),
+                                count_input=count_input, input_budget=input_budget,
+                                item_limit=item_limit)
+
+    refs, covered, best = {}, set(), None
+    required, detached = _focus_group(rows, terms)
+    if detached or len(required) > 1 or _linked_update(rows[0].text, terms):
+        if len(required) > item_limit:
             return EvidencePacket("over_budget")
-        refs = tuple(SourceEvidence.from_quote(m.id, m.text) for m in rows)
-        packet = minimum_evidence(bundle, question, ((refs,),), count_input=count_input,
-                                  input_budget=input_budget, item_limit=item_limit)
-        return replace(packet, status="partial") if packet.status == "covered" else packet
-    refs, covered, best = (), set(), None
-    for m in rows:
-        if len(refs) == item_limit:
-            break
+        # A detached amendment has no reliable antecedent. Retain whole
+        # turns in that case. Otherwise reserve the enclosing intervals.
+        refs = {m.id: (SourceEvidence.from_quote(m.id, m.text) if detached
+                       else _context_interval(m, terms)) for m in required}
+        best = pack(refs)
+        if best.status != "covered":
+            return best
+        if detached:
+            return replace(best, status="partial")
+    for rank, m in enumerate(rows):
+        if m.id not in refs and len(refs) == item_limit:
+            continue
         words = set(lexical_terms(m.text))
         hits = terms.intersection(map(_term_key, words))
-        # The first two ranks may be complementary even when the anchors
-        # coincide. Preserve possible changes, dates and explicit sets.
-        if (len(refs) >= 2 and not multiple and not hits - covered
-                and not requires_context(m.text) and not any(c.isdigit() for c in m.text)
-                and not _DATE_WORDS.intersection(words)):
+        if (m.id not in refs and rank >= 2 and len(refs) >= 2 and not multiple
+                and not hits - covered and not requires_context(m.text)
+                and not any(c.isdigit() for c in m.text) and not _DATE_WORDS.intersection(words)):
             continue
-        trial = refs + (SourceEvidence.from_quote(m.id, m.text),)
-        packet = minimum_evidence(bundle, question, ((trial,),), count_input=count_input,
-                                  input_budget=input_budget, item_limit=item_limit)
-        if packet.status == "covered":
-            refs, best = trial, packet
+        whole = SourceEvidence.from_quote(m.id, m.text)
+        if refs.get(m.id) != whole:
+            trial = {**refs, m.id: whole}
+            packet = pack(trial)
+            if packet.status == "covered":
+                refs, best = trial, packet
+        if m.id in refs:
             covered.update(hits)
     if best is None:
-        return EvidencePacket("over_budget" if bundle.relevant_memories else "empty_pool")
-    included = {ref.source_id for ref in refs}
-    if any(m.id not in included and _linked_update(m.text, terms) for m in rows):
         return EvidencePacket("over_budget")
     return replace(best, status="partial")
