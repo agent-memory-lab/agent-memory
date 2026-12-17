@@ -229,6 +229,7 @@ def test_empty_search_bounded_anchor_retry_never_uses_host_evidence_ids():
 
 @pytest.mark.parametrize(("proposal", "status"), [
     ("Friday.", "answered"), ("[]", "abstained"), ("Sunday", "abstained"),
+    ("", "abstained"), ("  \n ", "abstained"),
     ("day", "abstained"), ("12", "abstained"), ("Friday holidays", "abstained"),
 ])
 def test_extractive_reader_keeps_provenance_local_and_only_returns_quotes(tmp_path, proposal, status):
@@ -371,7 +372,7 @@ def test_extractive_numeric_and_final_output_budget_on_real_store(
 
 
 @pytest.mark.parametrize("reply_mode", ["valid", "unknown", "duplicate", "bool", "malformed",
-                                        "duplicate_key", "empty_support", "abstain"])
+                                        "duplicate_key", "empty_support", "abstain", "empty", "blank"])
 def test_generative_proposal_keeps_host_provenance_and_unverified_support(store, reply_mode):
     from agent_memory.retrieval.evidence_research_reader import (
         GenerativeEvidenceReader, ResearchModelReply,
@@ -399,13 +400,16 @@ def test_generative_proposal_keeps_host_provenance_and_unverified_support(store,
                     "duplicate": json.dumps({"answer": answer, "evidence": [ordinal, ordinal]}),
                     "bool": json.dumps({"answer": answer, "evidence": [True]}),
                     "malformed": "not JSON",
+                    "empty": "",
+                    "blank": "  \n ",
                     "duplicate_key": '{"answer":"Friday","answer":"Monday","evidence":[1]}',
                     "empty_support": json.dumps({"answer": answer, "evidence": []}),
                     "abstain": '{"answer":"","evidence":[]}',
                 }
                 raw = replies[reply_mode]
+                # EOS/whitespace-only decoding still consumed generated tokens.
                 return ResearchModelReply(raw, input_tokens=len(prompt.split()),
-                                          output_tokens=len(raw.split()))
+                                          output_tokens=max(1, len(raw.split())))
 
             adapter = GenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()))
             rt, reader = bound(adapter, grant, budget=512,
@@ -414,6 +418,8 @@ def test_generative_proposal_keeps_host_provenance_and_unverified_support(store,
             assert result.model_calls == 1 and len(sent) == 1
             assert result.input_tokens == result.counted_input == len(sent[0].split())
             assert rt.receipts[-1].outcome == "completed"
+            if reply_mode in ("empty", "blank"):
+                assert result.output_tokens == 1
             if reply_mode == "valid":
                 assert result.status == "proposed" and result.answer == answer
                 assert set(result.citations) == set(refs)

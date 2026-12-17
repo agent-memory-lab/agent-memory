@@ -37,7 +37,9 @@ class ResearchModelReply:
     output_tokens: int | None = None
 
     def __post_init__(self):
-        bounded_text(self.text, "model_reply", 32768)
+        # A completed transport can legitimately decode only special tokens.
+        # Semantic/schema validation belongs to each reader, not this envelope.
+        bounded_text(self.text, "model_reply", 32768, empty=True)
         validate_usage(self.input_tokens, self.output_tokens)
 
 
@@ -245,6 +247,8 @@ class GenerativeEvidenceReader:
                      output_tokens=reply.output_tokens)
         # Malformed proposals abstain with usage retained, rather than silently
         # accepting unsupported citations or trying another unbudgeted call.
+        if not reply.text.strip():
+            return ReaderAssessment(**usage)
         tokens = self.count_output(reply.text)
         if type(tokens) is not int or tokens < 0:
             raise ValueError("invalid generative output count")
