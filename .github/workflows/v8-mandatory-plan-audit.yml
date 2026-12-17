@@ -1,0 +1,71 @@
+name: V8 mandatory plan audit
+on:
+  pull_request:
+    branches: [dev/v8]
+    paths:
+      - .github/workflows/v8-mandatory-plan-audit.yml
+      - experiments/public_longmemeval/v8_mandatory_plan_audit.py
+      - tests/test_v8_mandatory_plan_audit.py
+      - experiments/public_longmemeval/v8_reader_delivery.py
+      - src/agent_memory/retrieval/premise_discovery.py
+      - src/agent_memory/retrieval/minimum_evidence.py
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install tokenizer and test dependencies (no model weights)
+        run: |
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1 pytest
+          dir="$RUNNER_TEMP/tokenizer"
+          mkdir -p "$dir"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$dir/revision"
+          for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 20000000 \
+              "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$dir/$f"
+          done
+      - name: Check fixed mandatory plans
+        run: python -m pytest -o addopts='' -q tests/test_v8_mandatory_plan_audit.py
+      - name: Extract and freeze only the pinned development inputs
+        id: freeze
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+          python -m experiments.public_longmemeval.v8_mandatory_plan_audit prepare \
+            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/blind.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/blind.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -rf "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$RUNNER_TEMP/prepared"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Audit fixed plans with real tokenizer and native SQLite
+        env:
+          BLIND_SHA256: ${{ steps.freeze.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_mandatory_plan_audit audit \
+            --blind "$RUNNER_TEMP/blind.json" --blind-sha256 "$BLIND_SHA256" \
+            --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/audit.json"
+          rm -f "$RUNNER_TEMP/blind.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-mandatory-plan-audit
+          path: ${{ runner.temp }}/audit.json
+          if-no-files-found: error
+          retention-days: 14
