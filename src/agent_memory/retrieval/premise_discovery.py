@@ -222,24 +222,31 @@ _QUALIFIED = re.compile(
 )
 
 
-def _linked_update(text, terms):
-    for sentence in _BOUNDARY.split(text):
-        if (_CHANGE.search(sentence) or _QUALIFIED.search(sentence)) and terms.intersection(
-                map(_term_key, lexical_terms(sentence))):
-            return True
-    return False
+def _update_interval(item, terms):
+    """One original interval enclosing linked changes and attached qualifications."""
+    text = item.text
+    ends = [0, *(m.end() for m in _BOUNDARY.finditer(text))]
+    if ends[-1] != len(text):
+        ends.append(len(text))
+    parts = [text[i:j] for i, j in zip(ends, ends[1:])]
+    linked = [i for i, part in enumerate(parts)
+              if (_CHANGE.search(part) or _QUALIFIED.search(part))
+              and terms.intersection(map(_term_key, lexical_terms(part)))]
+    if not linked:
+        return None
+    first, last = linked[0], linked[-1]
+    # A detached change cannot be read without its antecedent.
+    while first and (_DEPENDENT.match(parts[first].strip()) or requires_context(parts[first - 1])):
+        first -= 1
+    while last + 1 < len(parts) and requires_context(parts[last + 1]):
+        last += 1
+    start = ends[first] + len(parts[first]) - len(parts[first].lstrip())
+    return replace(SourceEvidence.from_quote(item.id, text), span=SourceSpan(start, ends[last + 1]))
 
 
 _DEPENDENT = re.compile(
     r"^(?:(?:user|assistant):\s*)?(?:correction\b|except\b|unless\b|instead\b|更正|例外|除非|改为)", re.I,
 )
-
-
-def _focus_group(rows, terms):
-    """Keep the primary hit and every detected amendment in the same group."""
-    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
-        return rows, True
-    return tuple(m for i, m in enumerate(rows) if i == 0 or _linked_update(m.text, terms)), False
 
 
 def focused_premises(question, bundle):
@@ -250,13 +257,13 @@ def focused_premises(question, bundle):
     if (not terms or _EXPLICIT.search(question) or _COORDINATION.search(question)
             or any(m.metadata.get("excerpt") for m in rows)):
         return Discovery("needs_explicit_premises")
-    required, detached = _focus_group(rows, terms)
+    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
+        return Discovery("ambiguous_context")
+    required = tuple(m for i, m in enumerate(rows) if i == 0 or _update_interval(m, terms))
     if not required or not terms.intersection(map(_term_key, lexical_terms(required[0].text))):
         return Discovery("missing_premise")
     if len(required) > 8:
         return Discovery("search_limit")
-    if detached:
-        return Discovery("ambiguous_context")
     return Discovery("discovered", tuple(
         _alternatives(SourceEvidence.from_quote(m.id, m.text), m.text, terms)
         for m in required
@@ -273,7 +280,7 @@ def _context_interval(item, terms):
 
 
 def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
-    """Ranked partial material. Reserve space for changes before optional turns."""
+    """Preserve feasible whole turns. Repair missing changes before returning material."""
     if type(item_limit) is not int or not 1 <= item_limit <= 16:
         raise ValueError("invalid evidence item limit")
     _sources(bundle)
@@ -290,37 +297,50 @@ def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
                                 count_input=count_input, input_budget=input_budget,
                                 item_limit=item_limit)
 
-    refs, covered, best = {}, set(), None
-    required, detached = _focus_group(rows, terms)
-    if detached or len(required) > 1 or _linked_update(rows[0].text, terms):
-        if len(required) > item_limit:
+    def fill(refs, best=None):
+        covered = set()
+        for rank, m in enumerate(rows):
+            if m.id not in refs and len(refs) == item_limit:
+                continue
+            words = set(lexical_terms(m.text))
+            hits = terms.intersection(map(_term_key, words))
+            if (m.id not in refs and rank >= 2 and len(refs) >= 2 and not multiple
+                    and not hits - covered and not requires_context(m.text)
+                    and not any(c.isdigit() for c in m.text) and not _DATE_WORDS.intersection(words)):
+                continue
+            whole = SourceEvidence.from_quote(m.id, m.text)
+            if refs.get(m.id) != whole:
+                trial = {**refs, m.id: whole}
+                packet = pack(trial)
+                if packet.status == "covered":
+                    refs, best = trial, packet
+            if m.id in refs:
+                covered.update(hits)
+        return refs, best
+
+    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
+        if len(rows) > item_limit:
             return EvidencePacket("over_budget")
-        # A detached amendment has no reliable antecedent. Retain whole
-        # turns in that case. Otherwise reserve the enclosing intervals.
-        refs = {m.id: (SourceEvidence.from_quote(m.id, m.text) if detached
-                       else _context_interval(m, terms)) for m in required}
-        best = pack(refs)
+        best = pack({m.id: SourceEvidence.from_quote(m.id, m.text) for m in rows})
+        return replace(best, status="partial") if best.status == "covered" else best
+
+    # Keep the original whole-turn plan whenever no change is missing.
+    full, best = fill({})
+    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    if updates.keys() - full.keys():
+        # Reserve the first admissible hit and every amendment. Replace
+        # optional material only if the entire required group can fit.
+        primary = next((m for m in rows if m.id in full), rows[0])
+        anchor = _context_interval(primary, terms)
+        if primary.id in updates:
+            linked = updates[primary.id].span
+            anchor = replace(anchor, span=SourceSpan(min(anchor.span.start, linked.start),
+                                                     max(anchor.span.end, linked.end)))
+        reserved = {**updates, primary.id: anchor}
+        if len(reserved) > item_limit:
+            return EvidencePacket("over_budget")
+        best = pack(reserved)
         if best.status != "covered":
             return best
-        if detached:
-            return replace(best, status="partial")
-    for rank, m in enumerate(rows):
-        if m.id not in refs and len(refs) == item_limit:
-            continue
-        words = set(lexical_terms(m.text))
-        hits = terms.intersection(map(_term_key, words))
-        if (m.id not in refs and rank >= 2 and len(refs) >= 2 and not multiple
-                and not hits - covered and not requires_context(m.text)
-                and not any(c.isdigit() for c in m.text) and not _DATE_WORDS.intersection(words)):
-            continue
-        whole = SourceEvidence.from_quote(m.id, m.text)
-        if refs.get(m.id) != whole:
-            trial = {**refs, m.id: whole}
-            packet = pack(trial)
-            if packet.status == "covered":
-                refs, best = trial, packet
-        if m.id in refs:
-            covered.update(hits)
-    if best is None:
-        return EvidencePacket("over_budget")
-    return replace(best, status="partial")
+        _, best = fill(reserved, best)
+    return replace(best, status="partial") if best is not None else EvidencePacket("over_budget")

@@ -136,3 +136,27 @@ def test_research_focus_keeps_amendments_and_excludes_aggregate_claims():
     assert solve(bundle, selected.premises).citations == (source("0", base), source("2", changed))
     assert not focused_premises("How many times does Atlas open?", bundle).premises
     assert not focused_premises("When does Atlas open?", fixture(base, "Correction: Friday.")).premises
+
+
+def test_short_budget_keeps_a_feasible_whole_plan_and_never_drops_an_attached_exception():
+    def size(prompt):
+        return sum(len(item["text"]) for item in json.loads(prompt)["evidence"])
+
+    def deliver(bundle, budget):
+        return ranked_evidence("When does Atlas open?", bundle, count_input=size,
+                               input_budget=budget, item_limit=3)
+
+    bulky = "Atlas hours are listed. " + "Very long file notes. " * 12
+    original = "Atlas opens Monday."
+    changed = "Atlas moved to Friday. Except during holidays."
+    limit = len(original) + len(changed)
+    plan = deliver(fixture(bulky, original, changed), limit)
+    assert plan.citations == (source("1", original), source("2", changed))
+    noise = "The records list 1990. "
+    record = noise + changed + " Several stamps arrived in 2000."
+    repaired = deliver(fixture(bulky, original, record), limit)
+    assert repaired.status == "partial"
+    assert [e["text"] for e in json.loads(repaired.prompt)["evidence"]] == [original, changed]
+    assert deliver(fixture(bulky, original, record), limit - 1).status == "over_budget"
+    prior = "The office moved in 1990. " + changed
+    assert deliver(fixture(original, prior), limit).status == "over_budget"
