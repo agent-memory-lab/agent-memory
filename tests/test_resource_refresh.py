@@ -252,11 +252,12 @@ def test_stop_and_source_changes_fence_active_work(store, stop):
                     actor="alice",
                 )
             else:
+                all_in_scope = stop == "scope"
                 await kernel.forget(
                     ForgetRequest(
                         scope,
-                        memory_ids=(sources[0],),
-                        all_in_scope=stop == "scope",
+                        memory_ids=() if all_in_scope else (sources[0],),
+                        all_in_scope=all_in_scope,
                         mode=ForgetMode.ERASE,
                     )
                 )
