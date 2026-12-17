@@ -8,6 +8,7 @@ on:
       - src/agent_memory/retrieval/minimum_evidence.py
       - src/agent_memory/model_execution.py
       - src/agent_memory/retrieval/evidence_research_reader.py
+      - src/agent_memory/retrieval/joint_packing.py
 permissions:
   contents: read
 jobs:
@@ -58,6 +59,10 @@ jobs:
                   assert small['input'] < whole['input'] == whole['counted'] <= 512
               else:
                   assert whole['status'] == 'over_budget'
+          # This fixture tests preservation of a known exception, not benchmark accuracy.
+          qualified = cases[-1]['text']['minimum']
+          assert qualified['status'] == 'answered'
+          assert 'except holidays' in qualified['answer'].lower()
           assert any(row['whole']['calls'] for row in rows)
           assert any(not row['whole']['calls'] for row in rows)
           PY

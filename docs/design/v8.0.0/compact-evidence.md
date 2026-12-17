@@ -92,3 +92,5 @@ result = await memory.answer_from_evidence(
 #### 小模型的原文抽取
 
 [首轮 FLAN 运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50010322193)中，最小片段四题均可发送，但三次只返回空数组。增加可选 ExtractiveEvidenceReader。宿主保留 ID、修订和坐标，仅将问题与已选原文排成文本。计数器必须使用与发送相同的 `binding.adapter.render(packet)`，计入模板。两种模板对照均要求非空且匹配一段引文，记录拒答的消耗。该检查能过滤复制的定位信息或无依据文本，不能证明语义正确、回答完整或已保留所有例外。跨证据综合、日期计算等需要其他适配器。
+
+[同事件复测](https://github.com/agent-memory-lab/agent-memory/actions/runs/50010885439)中短引文四次调用，JSON 模板输入 589 token，文本模板 113 token。后者末题只答 Friday，原文含节假日例外。抽取适配器现要求提供同步本地 `count_output`。命中限定词或有多段必要引文时，宿主按顺序返回原文，保留 `reader_answer` 并用 `answer_source` 区分 reader 与 evidence。若全文超出答案预算或 8192 字节，返回 `incomplete_answer`，不给出残缺答案。实际生成用量只计模型，宿主引用不计作生成。提示词表有遗漏，因此仍须逐题核对限定条件。原文是数据，展示时须按不可信内容处理。

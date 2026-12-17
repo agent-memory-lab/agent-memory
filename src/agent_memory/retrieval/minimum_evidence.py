@@ -38,6 +38,8 @@ class EvidenceAnswer:
     counted_input: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    reader_answer: str | None = None
+    answer_source: str | None = None
 
 
 def _bounded(values, limit):

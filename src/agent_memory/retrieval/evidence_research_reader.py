@@ -7,6 +7,7 @@ never fields emitted by the language model. No provider is bundled or called her
 """
 
 import json
+import re
 from dataclasses import asdict, dataclass
 
 from ..domain import canonical_json
@@ -118,8 +119,9 @@ class ExtractiveEvidenceReader:
     format is deliberately unsuitable for synthesis or computed answers.
     """
 
-    def __init__(self, transport):
+    def __init__(self, transport, *, count_output):
         self.transport = transport
+        self.count_output = count_output
 
     @staticmethod
     def render(packet):
@@ -139,10 +141,24 @@ class ExtractiveEvidenceReader:
         return ReaderAssessment(answer=answer, model_calls=1,
                                 input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
 
+    def complete_answer(self, packet, proposal, output_limit):
+        """Keep mandatory quotes together. Do not pass a partial answer on overflow."""
+        from .joint_packing import has_qualifier
+
+        quotes = [item["text"] for item in json.loads(packet)["evidence"]]
+        if (len(quotes) == 1 and not has_qualifier(quotes[0])
+                and not re.search(r"除外|仅限|禁止|不得|不含|未获|不允许|[’']t\b", quotes[0])):
+            return proposal
+        text = "\n".join(quotes)
+        if len(text.encode()) > 8192:
+            return None
+        tokens = self.count_output(text)
+        if type(tokens) is not int or tokens < 1:
+            raise ValueError("invalid extractive output count")
+        return text if tokens <= output_limit else None
+
     @staticmethod
     def _in_source(answer, evidence):
-        import re
-
         needle = " ".join(answer.casefold().split()).rstrip(".!?。！？")
         if not any(c.isalnum() for c in needle):
             return False

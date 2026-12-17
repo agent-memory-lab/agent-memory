@@ -293,6 +293,7 @@ class BoundReader(_Port):
         """The bound adapter receives (canonical JSON prompt, (), allowance)."""
         from .retrieval.delivery_guard import snapshot_delivery_bundle
         from .retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence, still_available
+        from .retrieval.evidence_research_reader import ExtractiveEvidenceReader
 
         if query.valid_at is not None or query.known_at is not None:
             raise ValueError("requires a current query")
@@ -330,7 +331,14 @@ class BoundReader(_Port):
         if reply.gaps or reply.answer.strip() in ("", "[]", "{}", "null"):
             return EvidenceAnswer("abstained", **usage)
         # Only host-generated references to the selected input are returned.
-        return EvidenceAnswer("answered", reply.answer, packet.citations, **usage)
+        answer = reply.answer
+        if isinstance(self._binding.adapter, ExtractiveEvidenceReader):
+            answer = self._binding.adapter.complete_answer(packet.prompt, answer, route.output_tokens)
+            if answer is None:
+                return EvidenceAnswer("incomplete_answer", **usage)
+        return EvidenceAnswer("answered", answer, packet.citations, reader_answer=reply.answer,
+                              answer_source="reader" if answer == reply.answer else "evidence",
+                              **usage)
 
     @property
     def input_overhead_bytes(self):

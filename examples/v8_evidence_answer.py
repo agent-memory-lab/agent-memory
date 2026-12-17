@@ -69,7 +69,11 @@ def offline_readers(path):
                                count_input=lambda b, args: encode(b.adapter.render(args[0])).shape[1])
         return runtime.bind(route)
 
-    return {"json": bind(JsonControl(read)), "text": bind(ExtractiveEvidenceReader(read))}
+    def count_output(text):
+        return len(tokenizer(text, truncation=False).input_ids)
+
+    return {"json": bind(JsonControl(read, count_output=count_output)),
+            "text": bind(ExtractiveEvidenceReader(read, count_output=count_output))}
 
 
 async def compare(directory, readers):
@@ -88,10 +92,13 @@ async def compare(directory, readers):
                 for arm, options in (("whole", ((whole,),)), ("minimum", ((whole,), (clause,)))):
                     start = perf_counter()
                     result = await memory.answer_from_evidence(question, (options,), reader=reader)
-                    row[template][arm] = dict(status=result.status, calls=result.model_calls,
-                                    counted=result.counted_input, input=result.input_tokens,
-                                    output=result.output_tokens, answer=result.answer,
-                                    elapsed_ms=round(1000 * (perf_counter() - start), 2))
+                    row[template][arm] = dict(
+                        status=result.status, calls=result.model_calls,
+                        counted=result.counted_input, input=result.input_tokens,
+                        output=result.output_tokens, answer=result.answer,
+                        reader_answer=result.reader_answer, answer_source=result.answer_source,
+                        elapsed_ms=round(1000 * (perf_counter() - start), 2),
+                    )
                     if result.status == "answered":
                         assert result.citations == ((whole,) if arm == "whole" else (clause,))
             await memory.forget(memory_ids=[key], erase=True)

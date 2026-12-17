@@ -249,14 +249,52 @@ def test_extractive_reader_keeps_provenance_local_and_only_returns_quotes(tmp_pa
                 sent.append(prompt)
                 return ResearchModelReply(proposal, input_tokens=len(prompt), output_tokens=3)
 
-            adapter = ExtractiveEvidenceReader(transport)
+            adapter = ExtractiveEvidenceReader(transport, count_output=lambda s: len(s.split()))
             rt, reader = bound(adapter, grant, budget=180, count=lambda p: len(adapter.render(p)))
             answer = await memory.answer_from_evidence(QUESTION, (((reference,),),), reader=reader)
             assert answer.status == status and len(sent) == 1
             assert answer.input_tokens == rt.receipts[0].counted_input == len(sent[0])
             if status == "answered":
-                assert answer.citations == (reference,) and answer.answer == proposal
+                assert answer.citations == (reference,) and answer.answer == statement
+                assert answer.reader_answer == proposal and answer.answer_source == "evidence"
             else:
                 assert not answer.answer and not answer.citations and answer.model_calls == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("texts", "proposal", "cap_cost", "expected"), [
+    (("Aster opens Friday, except holidays.",), "Friday", 32, "Aster opens Friday, except holidays."),
+    (("周五开放，节假日除外。",), "周五", 8, "周五开放，节假日除外。"),
+    (("It is not open on Monday.",), "open", 9, "It is not open on Monday."),
+    (("Atlas is green.",), "green", 10, "green"),
+    (("Monday.", "Moved to Friday."), "Monday", 5, "Monday.\nMoved to Friday."),
+    (("Except holidays.",), "holidays", 33, None),
+])
+def test_required_quote_retention_never_truncates(texts, proposal, cap_cost, expected):
+    from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
+
+    packet = json.dumps({"evidence": [{"text": t} for t in texts]})
+    reader = ExtractiveEvidenceReader(None, count_output=lambda _: cap_cost)
+    assert reader.complete_answer(packet, proposal, 32) == expected
+
+
+def test_qualified_output_overflow_has_no_partial_answer(tmp_path):
+    from agent_memory.retrieval.evidence_research_reader import (
+        ExtractiveEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async def transport(*_):
+            return ResearchModelReply("Friday", output_tokens=1)
+
+        async with AgentMemory.local(tmp_path / "output.db", scope=SCOPE) as memory:
+            _, short = await notes(memory)
+            adapter = ExtractiveEvidenceReader(transport, count_output=len)
+            rt, reader = bound(adapter, grant, count=lambda p: len(adapter.render(p)))
+            result = await memory.answer_from_evidence(QUESTION, (((short,),),), reader=reader)
+            assert result.status == "incomplete_answer" and result.output_tokens == 1
+            assert result.answer is result.reader_answer is None and not result.citations
+            assert len(rt.receipts) == result.model_calls == 1
 
     asyncio.run(run())

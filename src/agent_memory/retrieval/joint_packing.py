@@ -23,6 +23,11 @@ _QUALIFIER = re.compile(
 )
 
 
+def has_qualifier(text: str) -> bool:
+    """A retention hint only. Never establishes truth or complete coverage."""
+    return bool(_QUALIFIER.search(text))
+
+
 def _phrase(text):
     term = normalize("NFC", text.strip().casefold())
     # Avoid matching e.g. "car" in "carpet". Do not require spaces around Han.
@@ -108,7 +113,7 @@ class JointFocus:
                     rank == 1 for _, rank in row.method_ranks
                 ):
                     mandatory.add(i)
-                if self._matches(row.item) and _QUALIFIER.search(row.item.text):
+                if self._matches(row.item) and has_qualifier(row.item.text):
                     mandatory.add(i)
             if len(mandatory) > slots or len(mandatory) + len(self.groups) > 16:
                 return original
