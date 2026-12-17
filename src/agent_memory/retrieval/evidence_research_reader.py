@@ -136,6 +136,9 @@ class ExtractiveEvidenceReader:
     def render(packet):
         data = json.loads(packet)
         context = "\n".join(item["text"] for item in data["evidence"])
+        if re.match(r"(?i)^\s*(?:is|are|does|do|did|can|was|were|has|have)\b", data["question"]):
+            return (f"Quote the sentence that answers the question.\n"
+                    f"Context: {context}\nQuestion: {data['question']}")
         return f"Answer the question using the context.\nContext: {context}\nQuestion: {data['question']}"
 
     async def __call__(self, packet, records, allowance):

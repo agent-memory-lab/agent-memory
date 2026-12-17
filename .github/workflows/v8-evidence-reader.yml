@@ -7,6 +7,7 @@ on:
       - examples/v8_evidence_answer.py
       - examples/v8_e5_recall.py
       - examples/v8_reader_probe.py
+      - packages/local-models/src/agent_memory_local_models/e5.py
       - src/agent_memory/runtime.py
       - src/agent_memory/retrieval/premise_discovery.py
       - src/agent_memory/retrieval/minimum_evidence.py
@@ -44,9 +45,17 @@ jobs:
             curl -fsSL --retry 3 --max-time 300 --max-filesize 400000000 \
               "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$reader/$f"
           done
+      - name: Prepare the same pinned E5 model as the retrieval probe
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
       - name: Compare whole, declared and discovered evidence without truncation
         run: |
-          python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" > "$RUNNER_TEMP/reader.json"
+          python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" "$RUNNER_TEMP/e5" > "$RUNNER_TEMP/reader.json"
           cat "$RUNNER_TEMP/reader.json"
           python - "$RUNNER_TEMP/reader.json" <<'PY'
           import json, sys
@@ -55,7 +64,15 @@ jobs:
           assert mixed['questions'] == len(mixed['per_question']) == 16
           assert mixed['pool_complete'] >= mixed['selected_complete'] >= mixed['delivered_complete']
           assert sum(mixed['outcomes'].values()) == 16 and mixed['answer_accuracy'] is None
-          assert 0 < mixed['calls'] <= 16
+          assert 0 < mixed['calls'] <= 16 and mixed['incomplete_proposal'] == 0
+          assert mixed["selected_complete"] >= 12 and mixed["outcomes"].get("supported_anchor_hit", 0) >= 11
+          assert set(report['arms']) == {'lexical', 'dense', 'hybrid', 'joint'}
+          for mode, arm in report['arms'].items():
+              usage = report['embedding'][mode]
+              assert usage['calls'] == (0 if mode == 'lexical' else 16) and not usage['failures']
+              assert arm['questions'] == len(arm['per_question']) == sum(arm['outcomes'].values()) == 16
+              assert arm['pool_complete'] >= arm['selected_complete'] >= arm['delivered_complete']
+              assert 0 < arm['calls'] <= 16 and arm['answer_accuracy'] is None
           assert len(cases) == 4
           rows = [case[template] for case in cases for template in ('json', 'text')]
           for case in cases:

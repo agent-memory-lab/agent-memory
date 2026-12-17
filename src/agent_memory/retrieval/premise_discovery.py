@@ -26,7 +26,7 @@ _DATE_WORDS = frozenset((
     "monday tuesday wednesday thursday friday saturday sunday january february march april may "
     "june july august september october november december today yesterday tomorrow"
 ).split())
-_COMMON = _DATE_WORDS.union((d+"s" for d in _DATE_WORDS), (
+_COMMON = _DATE_WORDS.union((d + "s" for d in _DATE_WORDS), (
     "compare tell show please original initial revised corrected correction previously only except "
     "however starting the an this that it she he they we our his her its their my"
 ).split())
@@ -50,6 +50,28 @@ class _Event:
 
 def _names(text):
     return frozenset(w.casefold() for w in re.findall(r"\b[A-Z][A-Za-z0-9]+\b", text)) - _COMMON
+
+
+def _attribute_request(question):
+    """A terse noun query needs a stated value, not just a matching noun modifier."""
+    terms = lexical_terms(question)
+    if (not question.isascii() or not 2 <= len(terms) <= 5
+            or not question.rstrip().endswith("?") or _COORDINATION.search(question)
+            or set(terms) - {"s"} != set(query_content_anchors(question))):
+        return None
+    return re.compile(r"\b" + re.escape(terms[-1]) +
+                      r"\s*(?:[:=]|\b(?:is|are|was|were|includes?|contains?|equals?)\b)\s*\w", re.I)
+
+
+def _ordered_change(events, anchors):
+    prior = False
+    for event in events:
+        for sentence in _BOUNDARY.split(event.text):
+            change = _CHANGE.search(sentence)
+            if change:
+                return prior and bool(sentence[change.end():].strip(" .:。！"))
+            prior |= bool(anchors.intersection(map(_term_key, lexical_terms(sentence))))
+    return False
 
 
 def _parts(text, anchors):
@@ -104,6 +126,16 @@ def discover_premises(question: str, bundle: MemoryBundle) -> Discovery:
         matched = event.subjects if names else event.groups
         (direct if matched else others).append(event)
 
+    field = _attribute_request(question)
+    if field:
+        asserted = [event for event in direct if any(
+            field.search(part) and anchors.issubset(map(_term_key, lexical_terms(part)))
+            for part in _BOUNDARY.split(event.text)
+        )]
+        if not asserted:
+            return Discovery("missing_premise")
+        direct = [e for e in direct if e in asserted or requires_context(e.text)]
+
     if len(names) == 1 and not _COORDINATION.search(question) and len(plan.groups) == 1:
         # Prefer the more specific facet only for a single topic. Retain ties,
         # qualifications and changes, even if the older assertion ranks higher.
@@ -127,22 +159,8 @@ def discover_premises(question: str, bundle: MemoryBundle) -> Discovery:
     if (not required or names != set().union(*(e.subjects for e in direct))
             or remaining - set().union(*(e.groups for e in linked))):
         return Discovery("missing_premise")
-    if versions:
-        # Evidence of both the prior assertion and its change is obligatory.
-        prior = False
-        for event in required:
-            for sentence in _BOUNDARY.split(event.text):
-                change = _CHANGE.search(sentence)
-                if change:
-                    if not prior or not sentence[change.end():].strip(" .:。！"):
-                        return Discovery("missing_premise")
-                    break
-                prior |= bool(anchors.intersection(map(_term_key, lexical_terms(sentence))))
-            else:
-                continue
-            break
-        else:
-            return Discovery("missing_premise")
+    if versions and not _ordered_change(required, anchors):
+        return Discovery("missing_premise")
     if len(required) > 16:
         return Discovery("search_limit")
     anchors.update(map(_term_key, names))

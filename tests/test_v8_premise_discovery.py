@@ -154,3 +154,22 @@ def test_qualified_single_clause_survives_host_delivery_and_output_limit():
     reader = ExtractiveEvidenceReader(None, count_output=len)
     assert reader.complete_answer(packet, "travel", 64) == sentence
     assert reader.complete_answer(packet, "travel", 12) is None
+
+
+@pytest.mark.parametrize(("question", "distractor", "statement"), [
+    ("Train fare?", "The train fare chart is outdated.", "The train fare is 18 euros."),
+    ("Puppy food ingredients?", "Puppy food prices rose.", "Puppy food ingredients: oats and beef."),
+    ("Rover's name?", "Rover's name badge was lost.", "Rover's name is Rex."),
+])
+def test_terse_attribute_requires_an_asserted_value(question, distractor, statement):
+    assert discover(question, distractor)[0] == "missing_premise"
+    assert discover(question, statement) == ("covered", (statement,))
+    assert discover(question, distractor, statement) == ("covered", (statement,))
+
+
+def test_polar_question_asks_for_source_words_and_keeps_extraction_checks():
+    packet = json.dumps({"question": "Can I return the ticket?", "evidence": [
+        {"text": "Returns are prohibited."},
+    ]})
+    assert "Quote the sentence" in ExtractiveEvidenceReader.render(packet)
+    assert not ExtractiveEvidenceReader._in_source("No", json.loads(packet)["evidence"])

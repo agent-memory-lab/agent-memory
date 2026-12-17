@@ -118,35 +118,36 @@ async def compare(directory, readers):
     return rows
 
 
-async def mixed(directory, reader, sent):
-    """Observe actual native candidates and Reader inputs without providing labels."""
-    from v8_e5_recall import DOCUMENTS, QUESTIONS, SCOPE
+async def collect_answers(memory, ids, reader, sent):
+    """Instrument the authorized candidate boundary and the actual Reader dispatch."""
+    from agent_memory.retrieval import premise_discovery
+    from v8_e5_recall import QUESTIONS
 
+    original = premise_discovery.discover_premises
     frozen = []
-    async with AgentMemory.local(directory / "shared.db", scope=SCOPE) as memory:
-        ids = {(await memory.observe(text)).event_id: i for i, text in enumerate(DOCUMENTS)}
-        retrieve = memory.provider.retrieve_event_candidates
 
-        async def record(query):
-            bundle = await retrieve(query)
-            pool.update(ids[m.id] for m in bundle.relevant_memories)
-            return bundle
+    def record(question, bundle):
+        pool.update(ids[m.id] for m in bundle.relevant_memories)
+        return original(question, bundle)
 
-        with patch.object(memory.provider, "retrieve_event_candidates", record):
-            for question in QUESTIONS:
-                pool = set()
-                sent.clear()
-                result = await memory.answer_from_evidence(question, reader=reader, discover=True)
-                assert result.premise_source == "discovered"
-                assert result.model_calls == len(sent)
-                selected = {ids[e["id"]] for packet in sent for e in packet["evidence"]}
-                delivered = {ids[s.source_id] for s in result.citations}
-                assert delivered <= selected <= pool
-                if result.model_calls:
-                    assert 0 < result.input_tokens == result.counted_input <= 512
-                    assert 0 <= result.output_tokens <= 48
-                frozen.append((pool, selected, delivered, result))
+    with patch.object(premise_discovery, "discover_premises", record):
+        for question in QUESTIONS:
+            pool = set()
+            sent.clear()
+            result = await memory.answer_from_evidence(question, reader=reader, discover=True)
+            assert result.premise_source == "discovered"
+            assert result.model_calls == len(sent)
+            selected = {ids[e["id"]] for packet in sent for e in packet["evidence"]}
+            delivered = {ids[s.source_id] for s in result.citations}
+            assert delivered <= selected <= pool
+            if result.model_calls:
+                assert 0 < result.input_tokens == result.counted_input <= 512
+                assert 0 <= result.output_tokens <= 48
+            frozen.append((pool, selected, delivered, result))
+    return frozen
 
+
+def score_answers(frozen):
     # Join scorer-side labels only after all answers and source sets are frozen.
     from v8_e5_recall import REQUIRED
     from v8_reader_probe import ANCHORS, classify
@@ -162,26 +163,52 @@ async def mixed(directory, reader, sent):
             pool=sorted(pool), selected=sorted(selected), delivered=sorted(delivered),
             pool_complete=needed <= pool, selected_complete=needed <= selected,
             delivered_complete=needed <= delivered, status=result.status,
+            incomplete_proposal=bool(result.answer) and not needed <= delivered,
             reader_answer=result.reader_answer, answer=result.answer, answer_source=result.answer_source,
             calls=result.model_calls, input=result.input_tokens or 0, output=result.output_tokens or 0,
             outcome=outcome,
         ))
     totals = {k: sum(row[k] for row in rows) for k in (
-        "pool_complete", "selected_complete", "delivered_complete", "calls", "input", "output",
+        "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal", "calls", "input", "output",
     )}
     return dict(questions=len(rows), **totals, outcomes=dict(Counter(r["outcome"] for r in rows)),
                 answer_accuracy=None, per_question=rows)
 
 
-async def main(directory, path):
+async def mixed(directory, reader, sent, model_dir=None):
+    from v8_e5_recall import DOCUMENTS, SCOPE, indexed_corpus, recall_pipeline
+
+    async with AgentMemory.local(directory / "shared.db", scope=SCOPE) as memory:
+        ids = {(await memory.observe(text)).event_id: i for i, text in enumerate(DOCUMENTS)}
+        native = await collect_answers(memory, ids, reader, sent)
+
+    frozen, usage = {}, {}
+    if model_dir:
+        db = directory / "indexed.db"
+        async with indexed_corpus(db, model_dir) as (adaptive, corpus, runtime, encoder, build_calls):
+            ids = {key: i for i, key in enumerate(corpus.documents)}
+            for mode in ("lexical", "dense", "hybrid", "joint"):
+                pipeline = recall_pipeline(adaptive, mode)
+                before = len(runtime.receipts)
+                async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                    frozen[mode] = await collect_answers(memory, ids, reader, sent)
+                receipts = runtime.receipts[before:]
+                usage[mode] = dict(calls=len(receipts), inputs=sum(r.counted_input or 0 for r in receipts),
+                                   failures=sum(r.outcome != "completed" for r in receipts))
+            usage["build"] = dict(calls=build_calls, version=encoder.vector_spec().embedding_version)
+    return dict(mixed=score_answers(native), arms={k: score_answers(v) for k, v in frozen.items()},
+                embedding=usage)
+
+
+async def main(directory, path, model_dir=None):
     sent = []
     readers = offline_readers(path, sent)
     cases = await compare(directory, readers)
-    diagnostic = await mixed(directory, readers["text"], sent)
-    return dict(revision=REVISION, synthetic=True, cases=cases, mixed=diagnostic)
+    diagnostic = await mixed(directory, readers["text"], sent, model_dir)
+    return dict(revision=REVISION, synthetic=True, cases=cases, **diagnostic)
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
-        results = asyncio.run(main(Path(root), Path(sys.argv[1])))
+        results = asyncio.run(main(Path(root), *map(Path, sys.argv[1:])))
     print(json.dumps(results, indent=2))
