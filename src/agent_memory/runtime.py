@@ -368,16 +368,20 @@ class AgentMemory:
         return bundle
 
     async def answer_from_evidence(
-        self, text: str, premises, *, reader, item_limit: int = 8, search_limit: int = 1024,
+        self, text: str, premises=None, *, reader, discover: bool = False,
+        item_limit: int = 8, search_limit: int = 1024,
     ):
         """Answer a current event question with a ModelRuntime-bound reader.
 
         MemoryLimits bounds candidate recall independently of the reader route.
-        The trusted host supplies complete alternatives, including qualifications.
+        Pass trusted alternatives or opt into question-driven discovery. A
+        discovered answer is only a proposal over the current candidate pool.
         """
         from .model_execution import BoundReader
 
         self._require_initialized()
+        if type(discover) is not bool or discover != (premises is None):
+            raise ValueError("provide premises or use discover=True, exclusively")
         if type(reader) is not BoundReader:
             raise TypeError("reader must be bound by ModelRuntime")
         guard = getattr(self._provider, "guard_native_delivery", None)
@@ -393,9 +397,21 @@ class AgentMemory:
             bundle = await retrieve(query)
         else:
             bundle = await self._recall_query(query)
-        return await reader.read_evidence(
+        if discover:
+            from .retrieval.minimum_evidence import EvidenceAnswer
+            from .retrieval.premise_discovery import discover_premises
+
+            discovery = discover_premises(text, bundle)
+            if not discovery.premises:
+                return EvidenceAnswer(discovery.status, premise_source="discovered")
+            premises = discovery.premises
+        result = await reader.read_evidence(
             query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
         )
+        if not discover:
+            return result
+        return replace(result, premise_source="discovered",
+                       status="proposed" if result.status == "answered" else result.status)
 
     async def recall_fact(
         self, text: str, *, token_budget: int | None = None,

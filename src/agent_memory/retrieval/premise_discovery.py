@@ -1,0 +1,149 @@
+"""Conservative event proposals. Word overlap does not prove semantic sufficiency."""
+
+import re
+from dataclasses import dataclass
+from hashlib import sha256
+
+from ..domain import MemoryBundle
+from .analyzer import lexical_terms, query_content_anchors
+from .coverage_plan import _term_key, coverage_plan, explicit_endpoints
+from .evidence import SourceEvidence, SourceSpan
+from .joint_packing import requires_context
+from .minimum_evidence import Premise, _sources
+
+# These questions need a different source of authority than a ranked event pool.
+_EXPLICIT = re.compile(
+    r"\b(?:how many|how much time|how long|total|count|all|every|ever|never|none|"
+    r"no|without|absence|as of|previously|between|earliest|latest|last time)\b"
+    r"|多少次|几次|多久|总共|合计|一共|全部|所有|截至|从未|有没有|是否存在|最后一次|最早|最新",
+    re.I,
+)
+_BOUNDARY = re.compile(r"[。！？]+|[.!?]+(?=\s|$)")
+_COORDINATION = re.compile(r"\b(?:and|versus|or)\b|以及|和|与|、", re.I)
+_ORIGINAL = re.compile(r"\b(?:original|initial)\b|最初|原定", re.I)
+_CHANGE = re.compile(r"\b(?:correct(?:ed|ion)|revised|changed|moved|rescheduled)\b|更正|改为|变更", re.I)
+_DATE_WORDS = frozenset((
+    "monday tuesday wednesday thursday friday saturday sunday january february march april may "
+    "june july august september october november december today yesterday tomorrow"
+).split())
+_COMMON = _DATE_WORDS.union((d+"s" for d in _DATE_WORDS), (
+    "compare tell show please original initial revised corrected correction previously only except "
+    "however starting the an this that it she he they we our his her its their my"
+).split())
+
+
+@dataclass(frozen=True, slots=True)
+class Discovery:
+    status: str
+    premises: tuple[Premise, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Event:
+    whole: SourceEvidence
+    text: str
+    hits: frozenset[str]
+    subjects: frozenset[str]
+    groups: frozenset[str]
+    names: frozenset[str]
+
+
+def _names(text):
+    return frozenset(w.casefold() for w in re.findall(r"\b[A-Z][A-Za-z0-9]+\b", text)) - _COMMON
+
+
+def _parts(text, anchors):
+    """Keep original offsets. Never split decimals or join over gaps."""
+    spans = []
+    start = 0
+    for end in (*[m.end() for m in _BOUNDARY.finditer(text)], len(text)):
+        part = text[start:end]
+        left = start + len(part) - len(part.lstrip())
+        if (requires_context(part) or any(c.isdigit() for c in part)
+                or any(_term_key(t) in anchors or t in _DATE_WORDS for t in lexical_terms(part))):
+            if spans and not text[spans[-1].end:left].strip():
+                left = spans.pop().start
+            spans.append(SourceSpan(left, end))
+        start = end
+    return spans
+
+
+def _alternatives(event, anchors):
+    whole = event.whole
+    spans = _parts(event.text, anchors)
+    if not 0 < len(spans) <= 16 or spans == [whole.span]:
+        return ((whole,),)
+    return ((whole,), tuple(SourceEvidence(whole.source_id, whole.revision, whole.source_chars, span)
+                            for span in spans))
+
+
+def discover_premises(question: str, bundle: MemoryBundle) -> Discovery:
+    """Use only the question and authorized events. Never substitute required sources."""
+    if not question.strip() or len(question) > 4096 or _EXPLICIT.search(question):
+        return Discovery("needs_explicit_premises")
+    versions = bool(_ORIGINAL.search(question) and _CHANGE.search(question))
+    topic = _CHANGE.sub("", _ORIGINAL.sub("", question)) if versions else question
+    plan = coverage_plan(topic, (), (topic,) if versions else explicit_endpoints(topic))
+    if not plan.groups:
+        plan = coverage_plan(topic, (), (topic,))
+    anchors = set().union(*(group.anchors for group in plan.groups))
+    if not anchors or any(not group.anchors for group in plan.groups):
+        return Discovery("needs_explicit_premises")
+
+    names = _names(topic).intersection(query_content_anchors(topic))
+    sources, events = _sources(bundle)
+    direct, others = [], []
+    for key, revision, offset, text in events:
+        size = sources[key][1]
+        if offset or size != len(text) or sha256(text.encode()).hexdigest() != revision:
+            return Discovery("incomplete_source")
+        words = set(lexical_terms(text))
+        whole = SourceEvidence(key, revision, size, SourceSpan(0, size))
+        hits = frozenset(_term_key(t) for t in words) & anchors
+        event = _Event(whole, text, hits, names & words, plan.matches(words), _names(text))
+        matched = event.subjects if names else event.groups
+        (direct if matched else others).append(event)
+
+    if len(names) == 1 and not _COORDINATION.search(question) and len(plan.groups) == 1:
+        # Prefer the more specific facet only for a single topic. Retain ties,
+        # qualifications and changes, even if the older assertion ranks higher.
+        direct = [e for e in direct if requires_context(e.text) or not any(
+            e.subjects == other.subjects and e.hits < other.hits and other.groups
+            for other in direct
+        )]
+    covered = set().union(*(e.groups for e in direct))
+    remaining = {g.id for g in plan.groups} - covered
+    links = set().union(*(e.names for e in direct)) - names
+    # One named hop only. Never bridge through a day, month or a newly added event.
+    linked = []
+    for e in others:
+        shared = links & e.names
+        if remaining & e.groups and len(shared) == 1:
+            linked.append(e)
+            anchors.update(map(_term_key, shared))
+        elif requires_context(e.text) and (not e.names or shared or _CHANGE.match(e.text)):
+            return Discovery("ambiguous_context")
+    required = direct + linked
+    if (not required or names != set().union(*(e.subjects for e in direct))
+            or remaining - set().union(*(e.groups for e in linked))):
+        return Discovery("missing_premise")
+    if versions:
+        # Evidence of both the prior assertion and its change is obligatory.
+        prior = False
+        for event in required:
+            for sentence in _BOUNDARY.split(event.text):
+                change = _CHANGE.search(sentence)
+                if change:
+                    if not prior or not sentence[change.end():].strip(" .:。！"):
+                        return Discovery("missing_premise")
+                    break
+                prior |= bool(anchors.intersection(map(_term_key, lexical_terms(sentence))))
+            else:
+                continue
+            break
+        else:
+            return Discovery("missing_premise")
+    if len(required) > 16:
+        return Discovery("search_limit")
+    anchors.update(map(_term_key, names))
+    return Discovery("discovered", tuple(_alternatives(e, anchors) for e in required))

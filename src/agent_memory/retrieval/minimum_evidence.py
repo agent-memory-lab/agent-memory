@@ -40,6 +40,7 @@ class EvidenceAnswer:
     output_tokens: int | None = None
     reader_answer: str | None = None
     answer_source: str | None = None
+    premise_source: str = "declared"
 
 
 def _bounded(values, limit):

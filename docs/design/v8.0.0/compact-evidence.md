@@ -94,3 +94,17 @@ result = await memory.answer_from_evidence(
 [首轮 FLAN 运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50010322193)中，最小片段四题均可发送，但三次只返回空数组。增加可选 ExtractiveEvidenceReader。宿主保留 ID、修订和坐标，仅将问题与已选原文排成文本。计数器必须使用与发送相同的 `binding.adapter.render(packet)`，计入模板。两种模板对照均要求非空且匹配一段引文，记录拒答的消耗。该检查能过滤复制的定位信息或无依据文本，不能证明语义正确、回答完整或已保留所有例外。跨证据综合、日期计算等需要其他适配器。
 
 [同事件复测](https://github.com/agent-memory-lab/agent-memory/actions/runs/50010885439)中短引文四次调用，JSON 模板输入 589 token，文本模板 113 token。后者末题只答 Friday，原文含节假日例外。抽取适配器现要求提供同步本地 `count_output`。命中限定词或有多段必要引文时，宿主按顺序返回原文，保留 `reader_answer` 并用 `answer_source` 区分 reader 与 evidence。若全文超出答案预算或 8192 字节，返回 `incomplete_answer`，不给出残缺答案。实际生成用量只计模型，宿主引用不计作生成。提示词表有遗漏，因此仍须逐题核对限定条件。原文是数据，展示时须按不可信内容处理。
+
+### 从问题和候选事件生成证据提案
+
+```python
+result = await memory.answer_from_evidence(question, reader=reader, discover=True)
+if result.status == "proposed":
+    review(result.answer, result.citations, result.reader_answer)
+```
+
+自动模式与手工前提互斥。它只看当前问题和授权后的事件，要求完整原文或无缺口的同版本窗口。先检查问题中的主体和分项，再保留同一主体下更具体的单项匹配、并列候选和带修订或限制条件的记录。跨事件补齐分项只允许沿共同专名关联一次。原值和修订值同时被问到时，需要先有原始陈述，再有变更。每条入选事件都必须交付，整条原文和带定位的句组可互相替换。搜索使用实际 Reader 模板计数，超预算、命中搜索上限或证据缺失都不会调用模型。
+
+`proposed` 只说明提出了带引用的候选答案。专名与日期识别主要依赖英文词形，词项重合可能误配，省略、指代、未召回的更正与隐含关系可能漏检。计数、全称、缺失或历史类问题遇到已识别的提示词时返回 `needs_explicit_premises`。这些规则不能证明语义完整性，正式核验仍需宿主给出可信前提。默认召回策略不变。
+
+[离线示例](../../../examples/v8_evidence_answer.py)对同一记录比较整条、声明句组和自动选证，再在 28 条混合事件上独立执行 16 个问题，冻结结果后才用标签评分。分列候选、实际送入 Reader 和最终带引用答案三个环节的来源齐全数。答案词面命中仅用于排障。原始模型输出与宿主补全的原文分列，这组数据不用于对外报告准确率。

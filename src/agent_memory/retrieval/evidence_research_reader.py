@@ -152,11 +152,10 @@ class ExtractiveEvidenceReader:
 
     def complete_answer(self, packet, proposal, output_limit):
         """Keep mandatory quotes together. Do not pass a partial answer on overflow."""
-        from .joint_packing import has_qualifier
+        from .joint_packing import requires_context
 
         quotes = [item["text"] for item in json.loads(packet)["evidence"]]
-        if (len(quotes) == 1 and not has_qualifier(quotes[0])
-                and not re.search(r"除外|仅限|禁止|不得|不含|未获|不允许|[’']t\b", quotes[0])):
+        if len(quotes) == 1 and not requires_context(quotes[0]):
             text = proposal
         else:
             text = "\n".join(quotes)

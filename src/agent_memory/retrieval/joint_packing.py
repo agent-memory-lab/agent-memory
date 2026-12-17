@@ -28,6 +28,19 @@ def has_qualifier(text: str) -> bool:
     return bool(_QUALIFIER.search(text))
 
 
+_CONTEXT = re.compile(
+    r"\b(?:effective|starting|expires?|during|excluding|excluded|but|however|"
+    r"exception|updated?|revised|rescheduled|now|otherwise|valid|corrected|"
+    r"cancel(?:ed|s)?|required|denied|prohibited|invalid)\b|[’']t\b|"
+    r"除外|仅限|不含|不得|禁止|生效|有效期|但|调整|变更|修订|撤销|延期|未获|不允许|自.+起", re.I,
+)
+
+
+def requires_context(text: str) -> bool:
+    """Preserve qualified extracts at both packing and answer delivery."""
+    return has_qualifier(text) or bool(_CONTEXT.search(text))
+
+
 def _phrase(text):
     term = normalize("NFC", text.strip().casefold())
     # Avoid matching e.g. "car" in "carpet". Do not require spaces around Han.

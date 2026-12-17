@@ -5,6 +5,10 @@ on:
     paths:
       - .github/workflows/v8-evidence-reader.yml
       - examples/v8_evidence_answer.py
+      - examples/v8_e5_recall.py
+      - examples/v8_reader_probe.py
+      - src/agent_memory/runtime.py
+      - src/agent_memory/retrieval/premise_discovery.py
       - src/agent_memory/retrieval/minimum_evidence.py
       - src/agent_memory/model_execution.py
       - src/agent_memory/retrieval/evidence_research_reader.py
@@ -17,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      PYTHONPATH: src
+      PYTHONPATH: src:packages/local-models/src
       HF_HUB_OFFLINE: '1'
       TOKENIZERS_PARALLELISM: 'false'
     steps:
@@ -40,19 +44,29 @@ jobs:
             curl -fsSL --retry 3 --max-time 300 --max-filesize 400000000 \
               "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$reader/$f"
           done
-      - name: Compare whole events and declared clauses without truncation
+      - name: Compare whole, declared and discovered evidence without truncation
         run: |
           python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" > "$RUNNER_TEMP/reader.json"
           cat "$RUNNER_TEMP/reader.json"
           python - "$RUNNER_TEMP/reader.json" <<'PY'
           import json, sys
-          cases = json.load(open(sys.argv[1]))['cases']
+          report = json.load(open(sys.argv[1]))
+          cases, mixed = report['cases'], report['mixed']
+          assert mixed['questions'] == len(mixed['per_question']) == 16
+          assert mixed['pool_complete'] >= mixed['selected_complete'] >= mixed['delivered_complete']
+          assert sum(mixed['outcomes'].values()) == 16 and mixed['answer_accuracy'] is None
+          assert 0 < mixed['calls'] <= 16
           assert len(cases) == 4
           rows = [case[template] for case in cases for template in ('json', 'text')]
           for case in cases:
               assert case['text']['minimum']['input'] < case['json']['minimum']['input']
+              assert case['text']['discovered']['status'] == 'proposed'
+              assert case['text']['discovered']['answer'] == case['text']['minimum']['answer']
           for row in rows:
               small, whole = row['minimum'], row['whole']
+              auto = row['discovered']
+              assert auto['calls'] == 1 and auto['input'] == auto['counted'] == small['input']
+              assert 0 <= auto['output'] <= 48
               assert small['calls'] == 1 and 0 < small['input'] == small['counted'] <= 512
               assert 0 <= small['output'] <= 48
               if whole['calls']:
