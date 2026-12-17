@@ -14,7 +14,8 @@ from time import perf_counter
 
 from agent_memory import AgentMemory, MemoryScope
 from agent_memory.domain import MemoryEvent, MemoryItem, MemoryKind
-from agent_memory.retrieval.bundle import pack_memory_bundle
+from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
+from agent_memory.runtime import MemoryLimits
 from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
 from agent_memory.retrieval.fusion import FusedCandidate
@@ -27,11 +28,16 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/3"
+PROTOCOL = "v8-development-turn-reader/4"
 BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
 INPUT = 512
+# Independent bounded candidate stage; the Reader still uses its own exact cap.
+CANDIDATE_CAP = DEPTH * MAX_SOURCE_WINDOW_CHARS
+CANDIDATE_BUDGET = BundleBudget(max_items=DEPTH, max_characters=CANDIDATE_CAP,
+                                max_tokens=CANDIDATE_CAP)
+CANDIDATE_LIMITS = MemoryLimits(max_recall_items=DEPTH, max_context_tokens=CANDIDATE_CAP)
 
 
 def turns(record):
@@ -62,7 +68,8 @@ class FrozenPool:
     async def retrieve(self, query, current_state):
         if query.scope != self.scope or query.text != self.question or current_state:
             raise ValueError("unexpected fixture query")
-        return pack_memory_bundle(self.scope, self.candidates, request_id=query.request_id).bundle
+        return pack_memory_bundle(self.scope, self.candidates, budget=CANDIDATE_BUDGET,
+                                  request_id=query.request_id).bundle
 
 
 async def seed(db, scope, question, rows):
@@ -108,9 +115,13 @@ async def replay(db, query, record, reader, sent, count):
     rows = ranked(question, record)
     scope = MemoryScope("development", session_id=query["case_id"])
     pipeline = await seed(db, scope, question, rows)
-    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline) as memory:
+    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline,
+                                 limits=CANDIDATE_LIMITS) as memory:
         bundle = await memory.recall(question)
         pool = {m.id: m.text for m in bundle.relevant_memories}
+        expected = {r.source_id: r.text for r in rows if len(r.text) <= MAX_SOURCE_WINDOW_CHARS}
+        if pool != expected:
+            raise ValueError("frozen eligible candidates changed before Reader selection")
         result = dict(case_id=query["case_id"], ranking=[r.source_id for r in rows], pool=list(pool),
                       oversized=sum(len(r.text) > MAX_SOURCE_WINDOW_CHARS for r in rows), arms={})
         for arm in ARMS:
