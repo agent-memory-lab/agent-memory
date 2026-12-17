@@ -26,7 +26,8 @@ _DATE_WORDS = frozenset((
     "monday tuesday wednesday thursday friday saturday sunday january february march april may "
     "june july august september october november december today yesterday tomorrow"
 ).split())
-_COMMON = _DATE_WORDS.union((d + "s" for d in _DATE_WORDS), (
+_DATE_TERMS = _DATE_WORDS.union(d + "s" for d in _DATE_WORDS)
+_COMMON = _DATE_TERMS.union((
     "compare tell show please original initial revised corrected correction previously only except "
     "however starting the an this that it she he they we our his her its their my"
 ).split())
@@ -69,8 +70,8 @@ _COVERAGE = re.compile(
     r"(?:covers|includes) (?:[a-z]+ ){1,4}only[.]?", re.I,
 )
 _TIME_OR_ACCESS = re.compile(
-    r"\b(?:hours?|time|dates?|days?|week\w*|month\w*|years?|morning|afternoon|evening|"
-    r"night|noon|holidays?|appointments?|access|entry|visits?|bookings?|admission|"
+    r"\b(?:hours?|time|dates?|days?|week\w*|month\w*|years?|mornings?|afternoons?|evenings?|"
+    r"nights?|noons?|holidays?|appointments?|access|entry|visits?|bookings?|admission|"
     r"reservations?|scheduling|and|or|it|them|these|those)\b", re.I,
 )
 
@@ -81,7 +82,7 @@ def _separate_coverage(event, terms):
             or not _COVERAGE.fullmatch(event.text.strip()) or _TIME_OR_ACCESS.search(event.text)):
         return False
     words = lexical_terms(event.text)
-    return (not set(words).intersection(_DATE_WORDS)
+    return (not set(words).intersection(_DATE_TERMS)
             and not requires_context(re.sub(r"\bonly\b", "", event.text, flags=re.I))
             and not event.hits.intersection(map(_term_key, terms[-2:])))
 
@@ -279,23 +280,45 @@ def _context_interval(item, terms):
     return replace(ref, span=SourceSpan(parts[0].start, parts[-1].end))
 
 
-def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
-    """Preserve feasible whole turns. Repair missing changes before returning material."""
+def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit, diagnostics=None):
+    """Preserve feasible whole turns; optional diagnostics contain only IDs and counts.
+
+    Diagnostics do not change selection, authorize delivery or establish sufficiency.
+    """
+    def record(**values):
+        if diagnostics is not None:
+            diagnostics.update(values)
+
+    record(branch="ordinary_fill", dependent_ids=[], initial_ids=[], update_ids=[],
+           mandatory_ids=[], mandatory_status=None, mandatory_tokens=None)
     if type(item_limit) is not int or not 1 <= item_limit <= 16:
         raise ValueError("invalid evidence item limit")
     _sources(bundle)
     rows = bundle.relevant_memories
     if not rows:
+        record(branch="empty_pool")
         return EvidencePacket("empty_pool")
     if any(m.metadata.get("excerpt") for m in rows):
+        record(branch="incomplete_source")
         return EvidencePacket("incomplete_source")
     terms = {_term_key(t) for t in query_content_anchors(question)}
     multiple = _EXPLICIT.search(question) or _COORDINATION.search(question)
 
-    def pack(selected):
-        return minimum_evidence(bundle, question, ((tuple(selected.values()),),),
-                                count_input=count_input, input_budget=input_budget,
-                                item_limit=item_limit)
+    def pack(selected, *, mandatory=False):
+        measured = None
+
+        def count(prompt):
+            nonlocal measured
+            measured = count_input(prompt)
+            return measured
+
+        packet = minimum_evidence(bundle, question, ((tuple(selected.values()),),),
+                                  count_input=count if mandatory and diagnostics is not None else count_input,
+                                  input_budget=input_budget, item_limit=item_limit)
+        if mandatory:
+            record(mandatory_ids=list(selected), mandatory_status=packet.status,
+                   mandatory_tokens=measured)
+        return packet
 
     def fill(refs, best=None):
         covered = set()
@@ -318,16 +341,22 @@ def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
                 covered.update(hits)
         return refs, best
 
-    if any(_DEPENDENT.match(m.text.strip()) for m in rows):
+    dependent = [m.id for m in rows if _DEPENDENT.match(m.text.strip())]
+    if dependent:
+        record(branch="dependent_all", dependent_ids=dependent,
+               mandatory_ids=[m.id for m in rows])
         if len(rows) > item_limit:
+            record(mandatory_status="item_limit")
             return EvidencePacket("over_budget")
-        best = pack({m.id: SourceEvidence.from_quote(m.id, m.text) for m in rows})
+        best = pack({m.id: SourceEvidence.from_quote(m.id, m.text) for m in rows}, mandatory=True)
         return replace(best, status="partial") if best.status == "covered" else best
 
     # Keep the original whole-turn plan whenever no change is missing.
     full, best = fill({})
     updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    record(initial_ids=list(full), update_ids=list(updates))
     if updates.keys() - full.keys():
+        record(branch="mandatory_update")
         # Reserve the first admissible hit and every amendment. Replace
         # optional material only if the entire required group can fit.
         primary = next((m for m in rows if m.id in full), rows[0])
@@ -337,9 +366,11 @@ def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit):
             anchor = replace(anchor, span=SourceSpan(min(anchor.span.start, linked.start),
                                                      max(anchor.span.end, linked.end)))
         reserved = {**updates, primary.id: anchor}
+        record(mandatory_ids=list(reserved))
         if len(reserved) > item_limit:
+            record(mandatory_status="item_limit")
             return EvidencePacket("over_budget")
-        best = pack(reserved)
+        best = pack(reserved, mandatory=True)
         if best.status != "covered":
             return best
         _, best = fill(reserved, best)

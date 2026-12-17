@@ -20,7 +20,7 @@ from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvide
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
 from agent_memory.retrieval.fusion import FusedCandidate
 from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence
-from agent_memory.retrieval.premise_discovery import focused_premises
+from agent_memory.retrieval.premise_discovery import focused_premises, ranked_evidence
 from agent_memory.sqlite import SQLiteMemoryRepository
 from examples.v8_evidence_answer import REVISION, offline_readers
 
@@ -28,7 +28,7 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/4"
+PROTOCOL = "v8-development-turn-reader/5"
 BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
@@ -162,6 +162,11 @@ async def replay(db, query, record, reader, sent, count):
         result["handoff"] = {}
         for limit in BUDGETS:
             packet = await memory.prepare_evidence(question, reader=reader, input_budget=limit)
+            diagnostics = {}
+            traced = ranked_evidence(question, bundle, count_input=count,
+                                     input_budget=limit, item_limit=DEPTH, diagnostics=diagnostics)
+            if traced != packet:
+                raise ValueError("diagnostic replay differs from native handoff")
             spans = [[r.source_id, r.span.start, r.span.end] for r in packet.citations]
             if sent or bool(spans) != (packet.status == "partial"):
                 raise ValueError("unexpected handoff or Reader dispatch")
@@ -172,7 +177,8 @@ async def replay(db, query, record, reader, sent, count):
                         or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)):
                     raise ValueError("unbound handoff evidence")
             result["handoff"][str(limit)] = dict(status=packet.status, spans=spans,
-                                                 rendered_tokens=packet.input_tokens or 0)
+                                                 rendered_tokens=packet.input_tokens or 0,
+                                                 diagnostics=diagnostics)
         return result
 
 
@@ -218,7 +224,9 @@ def coverage(spans, gold):
     return dict(any_turns=hit, full_turns=full, all_full=int(bool(gold) and full == len(gold)))
 
 
-def score(prepared, frozen, data, output):
+def score(prepared, frozen, data, output, expected_sha):
+    if sha(frozen) != expected_sha:
+        raise ValueError("frozen Reader trace digest mismatch")
     verify_protocol(PROTOCOL_DIR)
     selected, _ = dev.pinned_inputs(prepared)
     trace = json.loads(frozen.read_text(encoding="utf-8"))
@@ -232,6 +240,8 @@ def score(prepared, frozen, data, output):
     totals, per_case = Counter(), []
     arms = {a: {k: Counter() for k in ("sent", "delivered", "status", "usage", "literal")} for a in ARMS}
     handoff = {str(b): Counter() for b in BUDGETS}
+    branches = {str(b): Counter() for b in BUDGETS}
+    budget_failures = []
     for row in trace["rows"]:
         key = row["case_id"]
         truth = raw[key]
@@ -240,7 +250,9 @@ def score(prepared, frozen, data, output):
         order = ranked(queries[key]["question"], records[key])
         sizes = {r.source_id: len(r.text) for r in order}
         pool = set(row["pool"])
-        if row["ranking"] != list(sizes) or not pool <= sizes.keys() or set(row["arms"]) != set(ARMS):
+        eligible = {key for key, size in sizes.items() if size <= MAX_SOURCE_WINDOW_CHARS}
+        if (row["ranking"] != list(sizes) or pool != eligible or len(row["pool"]) != len(pool)
+                or set(row["arms"]) != set(ARMS)):
             raise ValueError("unexpected candidate identity")
         totals.update(cases=1, scored_cases=int(bool(gold)), labelled_turns=len(gold),
                       abstention_cases=int(abstain), oversized=row["oversized"],
@@ -258,6 +270,24 @@ def score(prepared, frozen, data, output):
                     or not 0 <= packet["rendered_tokens"] <= int(limit)
                     or len({s[0] for s in spans}) != len(spans)):
                 raise ValueError("invalid handoff")
+            diagnostic = packet["diagnostics"]
+            id_fields = ("dependent_ids", "initial_ids", "update_ids", "mandatory_ids")
+            if (set(diagnostic) != {"branch", "mandatory_status", "mandatory_tokens", *id_fields}
+                    or diagnostic["branch"] not in {"ordinary_fill", "dependent_all", "mandatory_update",
+                                                   "empty_pool", "incomplete_source"}
+                    or any(not isinstance(diagnostic[field], list)
+                           or not set(diagnostic[field]) <= pool
+                           or len(set(diagnostic[field])) != len(diagnostic[field]) for field in id_fields)
+                    or diagnostic["mandatory_status"] not in {None, "covered", "over_budget",
+                                                             "item_limit", "missing_premise", "search_limit"}
+                    or (diagnostic["mandatory_tokens"] is not None
+                        and (type(diagnostic["mandatory_tokens"]) is not int or diagnostic["mandatory_tokens"] <= 0))):
+                raise ValueError("invalid diagnostic coordinates or budget")
+            branches[limit][diagnostic["branch"] + ":" + packet["status"]] += 1
+            if packet["status"] == "over_budget" and gold:
+                budget_failures.append(dict(case_id=key, budget=int(limit),
+                                            **diagnostic))
+            detail["diagnostics_" + limit] = diagnostic
             values = coverage(spans, gold)
             handoff[limit].update(values)
             handoff[limit].update(packets=int(bool(spans)), rendered_tokens=packet["rendered_tokens"])
@@ -286,7 +316,8 @@ def score(prepared, frozen, data, output):
                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))
         per_case.append(detail)
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
-                  arms=arms, evidence_only=handoff, answer_accuracy=None, official_score_equivalent=False)
+                  arms=arms, evidence_only=handoff, selection_branches=branches,
+                  budget_failures=budget_failures, answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))
     dev.write_new(output, {**report, "cases": per_case})
 
@@ -296,8 +327,11 @@ if __name__ == "__main__":
     parser.add_argument("stage", choices=["run", "score"])
     for name in ("prepared", "output", "model", "frozen", "data"):
         parser.add_argument("--" + name, type=Path, required=name in ("prepared", "output"))
+    parser.add_argument("--frozen-sha256")
     args = parser.parse_args()
     if args.stage == "run":
         asyncio.run(run(args.prepared, args.model, args.output))
     else:
-        score(args.prepared, args.frozen, args.data, args.output)
+        if not args.frozen_sha256:
+            parser.error("score requires a digest frozen before label access")
+        score(args.prepared, args.frozen, args.data, args.output, args.frozen_sha256)

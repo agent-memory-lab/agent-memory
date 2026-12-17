@@ -129,14 +129,19 @@ jobs:
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
             --output "$RUNNER_TEMP/prepared"
       - name: Freeze development-only Reader inputs and delivery spans
+        id: freeze_development
         run: |
           python -m experiments.public_longmemeval.v8_reader_delivery run \
             --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/reader" \
             --output "$RUNNER_TEMP/trace.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Score the frozen spans by labelled turn occurrence
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
         run: |
           python -m experiments.public_longmemeval.v8_reader_delivery score \
             --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" \
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
             --output "$RUNNER_TEMP/coverage.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

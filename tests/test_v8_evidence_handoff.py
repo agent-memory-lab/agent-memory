@@ -160,3 +160,40 @@ def test_short_budget_keeps_a_feasible_whole_plan_and_never_drops_an_attached_ex
     assert deliver(fixture(bulky, original, record), limit - 1).status == "over_budget"
     prior = "The office moved in 1990. " + changed
     assert deliver(fixture(original, prior), limit).status == "over_budget"
+
+
+def test_ranked_diagnostics_distinguish_dependent_pool_from_mandatory_update_without_changing_result():
+    original = "Atlas opens Monday."
+    correction = "Correction: Friday."
+    q = "When does Atlas open?"
+
+    def size(prompt):
+        return sum(len(e["text"]) for e in json.loads(prompt)["evidence"])
+
+    def check(bundle, budget, slots):
+        trace = {}
+        args = dict(count_input=size, input_budget=budget, item_limit=slots)
+        packet = ranked_evidence(q, bundle, diagnostics=trace, **args)
+        assert packet == ranked_evidence(q, bundle, **args)
+        assert original not in json.dumps(trace) and correction not in json.dumps(trace)
+        return packet, trace
+
+    packet, trace = check(fixture(original, correction), len(original), 2)
+    assert packet.status == "over_budget" and not packet.citations
+    assert trace["branch"] == "dependent_all" and trace["dependent_ids"] == ["1"]
+    assert trace["mandatory_ids"] == ["0", "1"]
+    assert trace["mandatory_status"] == "over_budget"
+    assert trace["mandatory_tokens"] == len(original) + len(correction)
+    packet, trace = check(fixture(original, correction), 2048, 1)
+    assert packet.status == "over_budget" and trace["mandatory_status"] == "item_limit"
+    assert trace["mandatory_tokens"] is None
+
+    change = "Atlas moved to Friday, except holidays."
+    noise = "Atlas school has a library and a large parking lot."
+    packet, trace = check(fixture(original, noise, change), len(original) + len(change) - 1, 2)
+    assert packet.status == "over_budget" and trace["branch"] == "mandatory_update"
+    assert trace["mandatory_ids"] == ["2", "0"] and trace["update_ids"] == ["2"]
+    assert trace["mandatory_tokens"] == len(original) + len(change)
+    packet, trace = check(fixture(original, noise), len(original), 2)
+    assert packet.status == "partial" and trace["branch"] == "ordinary_fill"
+    assert trace["mandatory_tokens"] is None
