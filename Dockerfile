@@ -3,13 +3,12 @@ FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a0
 # These Alpine security updates apply to both builds and the shipped runtime.
 # Alpine publishes packaging revisions separately by architecture.
 RUN apk add --no-cache \
-    busybox=1.37.0-r32 \
-    busybox-binsh=1.37.0-r32 \
-    ssl_client=1.37.0-r32 \
+    busybox=1.37.0-r33 \
+    busybox-binsh=1.37.0-r33 \
+    ssl_client=1.37.0-r33 \
     libcrypto3=3.5.10-r0 \
     libssl3=3.5.10-r0 \
-    'sqlite-libs~3.54.1' && \
-    apk info -v | grep -Eq '^sqlite-libs-3[.]54[.]1-r[0-9]+$'
+    sqlite-libs=3.54.1-r1
 
 FROM base AS builder
 
