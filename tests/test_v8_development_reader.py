@@ -74,3 +74,24 @@ def test_sqlite_replay_freezes_coordinates_and_never_exports_text(tmp_path):
     assert proposal["literal"] == proposal["reader_literal"] == literal_digest("  MONDAY  ")
     assert literal_digest("1.5") != literal_digest("15")
     assert literal_digest(None) is None
+
+
+def test_candidate_pool_not_prepacked_by_reader_limit(tmp_path):
+    from agent_memory import AgentMemory, MemoryScope
+    from experiments.public_longmemeval.v8_reader_delivery import CANDIDATE_LIMITS, ranked, seed
+
+    async def check():
+        question = "Atlas"
+        record = dict(case_id="case-a", sessions=[session("session-0000", *[
+            "Atlas " + "padding " * 120 + str(i) for i in range(8)])])
+        rows = ranked(question, record)
+        scope = MemoryScope("development", session_id="case-a")
+        db = tmp_path / "wide.db"
+        pipeline = await seed(db, scope, question, rows)
+        async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline,
+                                     limits=CANDIDATE_LIMITS) as memory:
+            bundle = await memory.recall(question)
+            assert len(bundle.relevant_memories) == 8
+            assert bundle.token_estimate > 1200
+            assert {m.id: m.text for m in bundle.relevant_memories} == {r.source_id: r.text for r in rows}
+    asyncio.run(check())
