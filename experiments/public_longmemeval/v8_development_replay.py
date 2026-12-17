@@ -22,9 +22,9 @@ from .v8_selection import ControlDrift, expected_control
 
 SOURCE = "source.tmp"
 IDS = "development.case-ids.json"
-OPTIONS = dict(prefix_fill=True, turn_groups=True, han_turns=True, ordered_turns=True)
+OPTIONS = dict(prefix_fill=True, turn_groups=True, han_turns=True, ordered_turns=True, replace_turns=True)
 ARMS = {"turn_refill", "turn_prefix", "rank", "turn", "user_turn", "guarded", "excerpts", "turn_han", "turn_ordered",
-        "turn_han_ordered", "complete_turn", "complete_turn_first"}
+        "turn_han_ordered", "complete_turn", "complete_turn_first", "turn_replace"}
 
 
 def selected_records(raw, ids):
@@ -185,7 +185,7 @@ def score(root, *, control_profile=None):
     metrics["vs_turn_deltas"] = {
         arm: {row["case_id"]: row["scores"][arm]["full"] - row["scores"]["turn"]["full"]
               for row in report["per_case"]}
-        for arm in ("turn_refill", "turn_prefix")
+        for arm in ("turn_refill", "turn_prefix", "turn_replace")
     }
     dev.write_new(out / "metrics.json", metrics)
     dev.write_new(out / "loss.json", loss)

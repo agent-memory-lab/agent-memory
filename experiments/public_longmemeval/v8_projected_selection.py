@@ -10,11 +10,15 @@ from pathlib import Path
 from . import v8_blind_projection as projection
 from . import v8_selection as selection
 from . import v8_turn_groups as groups
+from . import v8_replacement as replacement
 
 
 def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=False,
-                     ordered_turns=False, turn_groups=False, prefix_fill=False, control_profile=None):
+                     ordered_turns=False, turn_groups=False, prefix_fill=False, control_profile=None,
+                     replace_turns=False):
     """Freeze controls and explicitly selected extensions against one blind projection."""
+    if type(replace_turns) is not bool or (replace_turns and not ordered_turns):
+        raise ValueError("replacement requires ordered turns")
     if type(turn_groups) is not bool:
         raise ValueError("turn_groups must be boolean")
     if selection.sha(selection.PROTOCOL_DIR / "manifest.json") != selection.MANIFEST_SHA256:
@@ -42,6 +46,10 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
         rows[cid] = selection.select(queries[cid]["question"], record["sessions"], windows,
                                      stages["reranked_exact"], stages["delivered_exact"],
                                      han_turns=han_turns, ordered_turns=ordered_turns, prefix_fill=prefix_fill)
+        if replace_turns:
+            rows[cid]["turn_replace"] = replacement.select(
+                queries[cid]["question"], record["sessions"], windows,
+                stages["reranked_exact"], rows[cid]["turn_ordered"])
         if turn_groups:
             extra = groups.select(queries[cid]["question"], record["sessions"], windows,
                                   stages["reranked_exact"])
@@ -66,6 +74,10 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
                       bm25_sha256=selection.sha(selection.public_retrieval.__file__))
     if prefix_fill:
         frozen.update(prefix_fill=True, bm25_sha256=selection.sha(selection.public_retrieval.__file__))
+    if replace_turns:
+        frozen.update(replace_turns=True, replacement_sha256=selection.sha(replacement.__file__),
+                      analyzer_sha256=selection.sha(selection.analyzer.__file__),
+                      group_selector_sha256=selection.sha(groups.__file__))
     return frozen, traced, paired
 
 
@@ -73,6 +85,7 @@ def add_options(parser):
     selection.add_turn_options(parser)
     parser.add_argument("--prefix-fill", action="store_true", help="Compare role-aware prefix packing")
     parser.add_argument("--turn-groups", action="store_true", help="Add complete turn groups")
+    parser.add_argument("--replace-turns", action="store_true", help="Compare bounded evidence replacement")
     parser.add_argument("--control-profile", choices=("r11-v2",), help="Explicit R11 development pin")
 
 
@@ -86,7 +99,8 @@ def main():
     frozen, _, _ = freeze_projected(args.projection, args.candidates, args.matched,
                                     manifest_sha256=args.manifest_sha256, han_turns=args.han_turns,
                                     ordered_turns=args.ordered_turns, turn_groups=args.turn_groups,
-                                    prefix_fill=args.prefix_fill, control_profile=args.control_profile)
+                                    prefix_fill=args.prefix_fill, control_profile=args.control_profile,
+                                    replace_turns=args.replace_turns)
     selection.dev.write_new(args.output, frozen)
 
 

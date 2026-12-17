@@ -170,7 +170,8 @@ def summarize(cases, clusters):
         stats = dict(turns=sum(r["full"] for r in values), case_macro=sum(full) / len(cases),
                      mean_estimated_tokens=sum(r["tokens"] for r in values) / len(cases),
                      all_full_cases=full.count(1), session_recall=sum(r["recall"] for r in values) / len(cases))
-        bases = ("native", "bm25", "turn") if name in ("turn_refill", "turn_prefix") else ("native", "bm25")
+        bases = ("native", "bm25", "turn_ordered") if name == "turn_replace" else (
+            ("native", "bm25", "turn") if name in ("turn_refill", "turn_prefix") else ("native", "bm25"))
         for base in bases:
             if name == base:
                 continue
