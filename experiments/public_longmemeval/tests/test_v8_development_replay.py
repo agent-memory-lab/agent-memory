@@ -107,6 +107,16 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
     assert trace["rows"] == frozen["replacement_traces"]
     assert trace["selections_sha256"] == sha256(saved).hexdigest()
     assert len(trace["rows"]) == 50
+    metrics = json.loads((root / "export" / "metrics.json").read_bytes())
+    attribution = metrics["replacement_step_attribution"]
+    assert len(attribution) == 44
+    for cid, row in attribution.items():
+        assert len(row["steps"]) == len(trace["rows"][cid]["steps"])
+        assert row["initially_full_finally_lost"] == (
+            metrics["replacement_transitions"][cid]["lost_full_to_partial"]
+            + metrics["replacement_transitions"][cid]["lost_full_to_absent"])
+        assert row["initially_full_ever_lost"] == (
+            row["initially_full_lost_then_restored"] + row["initially_full_finally_lost"])
     for path in (root / "export").iterdir():
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))

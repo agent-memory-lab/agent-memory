@@ -190,6 +190,9 @@ def score(root, *, control_profile=None):
     metrics["replacement_transitions"] = {
         row["case_id"]: row["replacement_transition"] for row in report["per_case"]
     }
+    metrics["replacement_step_attribution"] = {
+        row["case_id"]: row["replacement_step_attribution"] for row in report["per_case"]
+    }
     dev.write_new(out / "metrics.json", metrics)
     # The oracle replays and verifies the complete blind freeze before scoring.
     # Export only candidate ordinals and integer surrogate scores, never raw IDs.

@@ -134,6 +134,64 @@ def turn_transitions(before, after):
     return counts
 
 
+def replacement_step_attribution(trace, pool, windows, labels, before, after):
+    """Evaluator-only replay of accepted moves on the verified frozen pool.
+
+    Export counts, never label coordinates or source identities. Distinguish
+    transient loss from net initial-to-final loss.
+    """
+    eligible(windows, pool)
+    keys = tuple(pool)
+    if trace["pool_size"] != len(keys):
+        raise ValueError("replacement pool size changed")
+
+    def ids(values):
+        if (type(values) is not list
+                or any(type(i) is not int or not 0 <= i < len(keys) for i in values)
+                or len(set(values)) != len(values)):
+            raise ValueError("invalid replacement ordinal")
+        return set(values)
+
+    def coverage(chosen):
+        spans = {keys[i]: [(0, len(windows[keys[i]]["text"]))] for i in sorted(chosen)}
+        if (len(chosen) > trace["limit"]
+                or sum(token_estimate(windows[keys[i]]["text"]) for i in chosen) > trace["budget"]):
+            raise ValueError("replacement step exceeds budget")
+        return ca.original_turn_hits(spans, windows, labels)
+
+    def endpoint(spans):
+        if any(k not in pool or list(map(tuple, v)) != [(0, len(windows[k]["text"]))]
+               for k, v in spans.items()):
+            raise ValueError("replacement endpoint is not a whole window")
+        return {i for i, k in enumerate(keys) if k in spans}
+
+    chosen = ids(trace["initial"])
+    if chosen != endpoint(before):
+        raise ValueError("replacement initial delivery changed")
+    hits = coverage(chosen)
+    initial = {i for i, (h, n) in enumerate(hits) if h == n}
+    ever_lost = set()
+    steps = []
+    for step in trace["steps"]:
+        removed, added = ids(step["removed"]), ids(step["added"])
+        if not removed <= chosen or added & chosen or not added:
+            raise ValueError("invalid replacement move")
+        chosen = (chosen - removed) | added
+        next_hits = coverage(chosen)
+        full_before = {i for i, (h, n) in enumerate(hits) if h == n}
+        full_after = {i for i, (h, n) in enumerate(next_hits) if h == n}
+        ever_lost.update(initial & (full_before - full_after))
+        steps.append(dict(full_before=len(full_before), full_after=len(full_after),
+                          **turn_transitions(hits, next_hits)))
+        hits = next_hits
+    if chosen != ids(trace["final"]) or chosen != endpoint(after):
+        raise ValueError("replacement final delivery changed")
+    final = {i for i, (h, n) in enumerate(hits) if h == n}
+    return dict(steps=steps, initially_full_ever_lost=len(ever_lost),
+                initially_full_lost_then_restored=len(ever_lost & final),
+                initially_full_finally_lost=len(initial - final))
+
+
 def score_cases(frozen, traced, paired, records, labels, gold, clusters):
     """Shared evaluator-only metric core for legacy and projected data."""
     selected = set(frozen["rows"])
@@ -179,6 +237,10 @@ def score_cases(frozen, traced, paired, records, labels, gold, clusters):
             transition.update(windows_removed=len(before - after), windows_added=len(after - before),
                               windows_retained=len(before & after))
             cases[-1]["replacement_transition"] = transition
+            if frozen.get("replace_turns"):
+                cases[-1]["replacement_step_attribution"] = replacement_step_attribution(
+                    frozen["replacement_traces"][cid], stages["reranked_exact"], windows, turns,
+                    arms["turn_ordered"]["window_spans"], arms["turn_replace"]["window_spans"])
         if frozen.get("ordered_turns"):
             order = order_diagnostics(frozen["rows"][cid], windows, turns)
             for arm, counts in order.items():
