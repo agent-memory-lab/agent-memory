@@ -17,3 +17,9 @@ python -m unittest experiments.public_longmemeval.tests.test_v8_candidate_depth 
 ```
 
 回退：删除本批专用诊断、工作流及台账摘要，不影响线上数据或运行时。下一批将真实深度对照与 #63 的独立 Dense/RRF 实验对接，固定候选后再测实际 Reader。
+
+## 真实数据与原生回放追加
+
+[5ab6dde1 的专用工作流](https://github.com/agent-memory-lab/agent-memory/actions/runs/50062611460) 成功，44/50 可答、79 标注轮次、6 拒答。Top 8/16/32/64 标注轮次依次 60/65/71/76，整题 30/34/39/41。4096 字符静态过滤与补位均未改变标注命中。1000 组随机排名 × 4 档与独立补位参考一致。
+
+源代码复核 #71 FrozenPool 在 SQLite 终验之前隐式执行 `BundleBudget()`（8 项、8000 字符、1200 估算 token）。新增 `v8_native_candidate_audit.py` 实际写入原生 SQLite，同一冻结排名分别使用历史默认 8 档和显式宽候选 cap（每轮最多 4096 字符，8/16/32/64 档）。独立统计排名、已提交、组包、终验位置的损失。宽候选包仅供离线诊断，不能直接发给 Reader；源文字复核和原生授权终验保持开启。不改变默认预算、无线上代码改动或模型调用。新增真实 SQLite 专项，局部 py_compile 通过，待云端 3.13 执行真实数据与全部 CI。
