@@ -67,6 +67,7 @@
 | V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
 | V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
 | V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，待核对授权与回执 |
+| V8-25b1 | 01 删除选择器 | 已同步 e2b86fb9，当前提交 CI 待验 | [删除选择器及目标快照](phase-01-forget-selector.md)要求两类选择器互斥、严格布尔和不可变 ID 快照。双库真实路径、旧待办保护和调用方迁移须按新提交验收；跨范围块授权和回执见 [PR #62](https://github.com/agent-memory-lab/agent-memory/pull/62)。 |
 
 ## 02—04　质量、成本与迁移
 
@@ -92,3 +93,6 @@
 ### R11-D / V8-02：候选读取预算隔离（实验入口，待验）
 
 `RetrievalNeeds(candidate_token_budget=...)` 显式启用固定候选波次。`AdaptiveRetriever(max_candidates=...)` 约束全局原始候选数；每路仍受插件自身容量、截止时间和授权限制，融合结果另有上限。候选查询的 `limit` 与 `token_budget` 不随最终组包的 `limit/token_budget` 改变。候选 token 值是传给插件的查询提示，不是测得的读取工作量或实际 Reader 计费；历史与注册问题保持独立路径，不自动切换。旧默认行为不变。专项测试覆盖固定双路查询、非法预算、真实 SQLite 召回和擦除；当前提交的 CI、真实 Reader 与固定候选消融尚待验收。停用显式参数即可回到旧策略。
+
+
+2026-12-18：同步 #61 合入基线 `0940a475`，保留删除目标互斥与本批候选预算隔离。旧 head `9e5c0162` 的检查不作为新提交验收。真实 #75 回放说明前置组包可丢 3 个标注轮次；#71 扩大候选后发生 4 道整题交付退化。候选解耦仅为显式能力，真实同池 Reader、质量和成本仍待验，不切换默认策略。

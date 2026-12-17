@@ -376,11 +376,12 @@ def test_erasure_or_revision_after_partial_commit_fences_remainder(store, monkey
                     new, session, 2, base_event_id=row["event_id"], expected_revision=1
                 )
             else:
+                all_in_scope = action == "scope"
                 await kernel.forget(
                     ForgetRequest(
                         scope,
-                        memory_ids=(row["event_id"],),
-                        all_in_scope=action == "scope",
+                        memory_ids=() if all_in_scope else (row["event_id"],),
+                        all_in_scope=all_in_scope,
                         mode=ForgetMode.ERASE,
                     )
                 )
@@ -693,7 +694,7 @@ def test_old_backup_of_open_request_cannot_resume_deleted_batches(
                 await kernel.forget(
                     ForgetRequest(
                         scope,
-                        memory_ids=(row["event_id"],),
+                        memory_ids=() if all_in_scope else (row["event_id"],),
                         all_in_scope=all_in_scope,
                         mode=ForgetMode.ERASE,
                     )
