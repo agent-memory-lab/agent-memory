@@ -289,7 +289,15 @@ class _DeliveryChanged(Exception):
 class BoundReader(_Port):
     """Reader returned by ModelRuntime.bind for one route and deployment."""
 
-    async def read_evidence(self, query, bundle, premises, *, guard, item_limit, search_limit):
+    @property
+    def exact_input_budget(self):
+        """Combined selection and reading require exact per-deployment counters."""
+        if self._binding.count_mode != "exact" or not self._request.output_tokens:
+            raise ValueError("shared evidence budget requires exact counting and reserved output")
+        return self._request.input_tokens
+
+    async def read_evidence(self, query, bundle, premises, *, guard, item_limit, search_limit,
+                            input_budget=None):
         """The bound adapter receives (canonical JSON prompt, (), allowance)."""
         from .retrieval.delivery_guard import snapshot_delivery_bundle
         from .retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence, still_available
@@ -300,14 +308,21 @@ class BoundReader(_Port):
         route = self._request
         if not route.output_tokens:
             raise ValueError("reader output reservation required")
+        budget = route.input_tokens
+        if input_budget is not None:
+            if type(input_budget) is not int or input_budget < 0:
+                raise ValueError("invalid remaining input budget")
+            budget = min(budget, input_budget)
+            if not budget:
+                return EvidenceAnswer("over_budget")
         allowance = CallAllowance(
-            query.request_id, route.input_tokens, route.output_tokens + route.reasoning_tokens, 1,
+            query.request_id, budget, route.output_tokens + route.reasoning_tokens, 1,
             route.max_latency_ms if route.max_latency_ms is not None else 30000,
         )
         snapshot = snapshot_delivery_bundle(bundle)
         packet = minimum_evidence(
             snapshot, query.text, premises, item_limit=item_limit, search_limit=search_limit,
-            input_budget=route.input_tokens,
+            input_budget=budget,
             count_input=lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance)),
         )
         if packet.status != "covered":

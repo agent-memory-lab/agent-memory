@@ -229,6 +229,17 @@ def test_optional_selector_is_separately_budgeted_and_cannot_supply_citations(st
             assert result.answer == "blue" and result.citations[0].source_id == keys[0]
             assert result.selector_input_tokens == selector_model.receipts[0].counted_input
             assert result.total_model_calls == 2 and result.selector_calls == result.model_calls == 1
+            # Exact shared boundary and one below it. Only the successful
+            # selector call is charged when the final input cannot fit.
+            total = result.selector_counted_input + result.counted_input
+            for budget, status, calls in ((total, "proposed", 2), (total - 1, "over_budget", 1),
+                                          (result.selector_counted_input, "over_budget", 0)):
+                _, capped = bound(read, grant, budget=budget)
+                limited = await memory.answer_from_evidence(question, reader=capped, discover=True,
+                                                            selector=selector)
+                assert (limited.status, limited.total_model_calls) == (status, calls)
+                if calls < 2:
+                    assert not limited.answer and not limited.citations
             for decision in ("0", "3", "01", keys[0], "1 extra"):
                 invalid = await ask(selector)
                 assert invalid.status == "invalid_selection" and not invalid.answer and not invalid.citations
@@ -241,3 +252,36 @@ def test_optional_selector_is_separately_budgeted_and_cannot_supply_citations(st
             assert len(model.receipts) == 1
 
     asyncio.run(run())
+
+
+def test_disconnected_temporal_change_is_retained_even_without_repeated_subject():
+    start = "Atlas is open now."
+    change = "The next day it closed permanently."
+    between = " The archivist filed a paper copy of the notice." * 18
+    assert discover("When does Atlas open?", start + between + " " + change) == (
+        "covered", (start, change))
+    assert discover("云杉价格是多少？", "云杉价格18元。" + "已归档。" * 80 + "次日失效。") == (
+        "covered", ("云杉价格18元。", "次日失效。"))
+
+
+def test_semantic_fallback_requires_whole_unqualified_events_and_a_healthy_route():
+    from dataclasses import replace
+
+    def candidates(question, *texts, degraded=False):
+        bundle = fixture(*texts)
+        items = tuple(replace(m, metadata={**m.metadata, "retrieval_methods": (("semantic", i),)})
+                      for i, m in enumerate(bundle.relevant_memories, 1))
+        metadata = {**bundle.retrieval_metadata, "degraded": degraded, "adaptive_primary": "dense"}
+        bundle = replace(bundle, relevant_memories=items, retrieval_metadata=metadata)
+        assert not discover_premises(question, bundle).nominees
+        return discover_premises(question, bundle, allow_semantic=True).nominees
+
+    record = "Our bicycle was painted blue."
+    question = "Bike color?"
+    assert len(candidates(question, record)) == 1
+    assert not candidates(question, record, degraded=True)
+    assert not candidates(question, record, "Correction: red.")
+    assert not candidates(question, record, "The bike is for weekends only.")
+    assert not candidates(question, record + " It is red now.")
+    assert not candidates("Bike Atlas color?", record)
+    assert not candidates("Bike 42 color?", record)

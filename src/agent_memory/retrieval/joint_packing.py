@@ -29,10 +29,11 @@ def has_qualifier(text: str) -> bool:
 
 
 _CONTEXT = re.compile(
-    r"\b(?:effective|starting|expires?|during|excluding|excluded|but|however|"
+    r"\b(?:effective|starting|expire[sd]?|during|excluding|excluded|but|however|"
     r"exception|updated?|revised|rescheduled|now|otherwise|valid|corrected|"
+    r"closed permanently|suspended|reopened|(?:next|following|previous) (?:day|week|month)|"
     r"cancel(?:ed|s)?|required|denied|prohibited|invalid)\b|[’']t\b|"
-    r"除外|仅限|不含|不得|禁止|生效|有效期|但|调整|变更|修订|撤销|延期|未获|不允许|自.+起", re.I,
+    r"除外|仅限|不含|不得|禁止|生效|有效期|过期|失效|次日|翌日|暂停|停用|但|调整|变更|修订|撤销|延期|未获|不允许|自.+起", re.I,
 )
 
 

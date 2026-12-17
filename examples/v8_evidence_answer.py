@@ -139,7 +139,8 @@ async def collect_answers(memory, ids, reader, sent, selector=None):
             assert result.premise_source in ("discovered", "selector")
             assert result.total_model_calls <= (2 if selector is not None else 1)
             if result.selector_calls:
-                assert selector is not None and 0 < result.selector_input_tokens <= 512
+                assert selector is not None and 0 < result.selector_input_tokens == result.selector_counted_input
+            assert (result.selector_input_tokens or 0) + (result.input_tokens or 0) <= 512
             assert result.model_calls == len(sent)
             selected = {ids[e["id"]] for packet in sent for e in packet["evidence"]}
             delivered = {ids[s.source_id] for s in result.citations}
@@ -177,7 +178,9 @@ def score_answers(frozen):
         "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal",
         "selector_calls", "selector_input", "calls", "input", "output",
     )}
-    return dict(questions=len(rows), **totals, outcomes=dict(Counter(r["outcome"] for r in rows)),
+    return dict(questions=len(rows), **totals,
+                peak_input=max(row["selector_input"] + row["input"] for row in rows),
+                outcomes=dict(Counter(r["outcome"] for r in rows)),
                 answer_accuracy=None, per_question=rows)
 
 

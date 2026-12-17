@@ -85,8 +85,10 @@ jobs:
               assert arm['questions'] == len(arm['per_question']) == sum(arm['outcomes'].values()) == 16
               assert arm['pool_complete'] >= arm['selected_complete'] >= arm['delivered_complete']
               assert 0 < arm['calls'] <= 16 and arm['answer_accuracy'] is None
+              assert arm['peak_input'] <= 512
               if mode == 'hybrid_selector':
-                  assert 0 < arm['selector_calls'] <= 16
+                  assert 0 < arm['selector_calls'] <= 16 and arm['incomplete_proposal'] == 0
+                  assert arm['outcomes'].get('supported_anchor_hit', 0) >= 15
               else:
                   assert arm['selector_calls'] == 0
           assert len(cases) == 4

@@ -115,6 +115,6 @@ if result.status == "proposed":
 
 ### 可选语义选证实验
 
-`answer_from_evidence(question, reader=reader, discover=True, selector=selector)` 为额外的一次选择调用显式授权。仅在未降级的 Dense 或 Hybrid 返回完整事件、英文短属性问句无法按字面取值时尝试。只允许语义排名前四的短单句，遇到相关更正、限定、缺口或复杂问题时保守停止。选择器与 Reader 各自通过 ModelRuntime 计数、授权和复核。选择器只能返回当前包中从 1 开始的十进制序号或拒选。宿主用序号取原文引用，重新按 Reader 模板预算选证，模型生成的内容不会成为来源。两阶段各自有输入上限，不能把第二次的开销当成免费。结果中 `selector_calls` 和 `selector_input_tokens` 单列，`model_calls` 与 `input_tokens` 仍指最终 Reader；`total_model_calls` 计入两阶段，不含检索编码。
+`answer_from_evidence(question, reader=reader, discover=True, selector=selector)` 为额外的一次选择调用显式授权。仅在未降级的 Dense 或 Hybrid 返回完整事件、英文短属性问句无法按字面取值时尝试。只允许语义排名前四的短单句，遇到相关更正、限定、缺口或复杂问题时保守停止。选择器与 Reader 各自通过 ModelRuntime 计数、授权和复核。选择器只能返回当前包中从 1 开始的十进制序号或拒选。宿主用序号取原文引用，重新按 Reader 模板预算选证，模型生成的内容不会成为来源。选证与回答共用最终 Reader 的逐题输入上限，选证还受自身路由限制，均要求精确计数。选证后按本地计数与已报告输入量的较大值扣减，剩余额度不足时不发送回答请求。结果中 `selector_calls` 和 `selector_input_tokens` 单列，`model_calls` 与 `input_tokens` 仍指最终 Reader；`total_model_calls` 计入两阶段，不含检索编码。
 
 [MiniLM 对照](../../../examples/v8_span_selector.py)按来源分别比较可抽取片段与无答案的模型分数，只允许唯一正分来源。混合语料中 `hybrid_selector` 与 `hybrid` 逐题校验候选集合相同，额外开销单列。词面近似、别名错配和模型误选仍可能发生。默认关闭，结果仍为待复核提案。模型来源为 [deepset/minilm-uncased-squad2](https://huggingface.co/deepset/minilm-uncased-squad2)，CC BY 4.0，实验不修改权重或将其打包发布。

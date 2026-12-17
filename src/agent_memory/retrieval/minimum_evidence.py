@@ -43,6 +43,7 @@ class EvidenceAnswer:
     premise_source: str = "declared"
     # Existing usage fields describe the final Reader. The selector has its own route.
     selector_calls: int = 0
+    selector_counted_input: int | None = None
     selector_input_tokens: int | None = None
     selector_output_tokens: int | None = None
 

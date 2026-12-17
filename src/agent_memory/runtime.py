@@ -376,8 +376,8 @@ class AgentMemory:
         MemoryLimits bounds candidate recall independently of the reader route.
         Pass trusted alternatives or opt into question-driven discovery. A
         discovered answer is only a proposal over the current candidate pool.
-        An optional separately budgeted selector returns a one-based ordinal
-        or abstains. It cannot provide new text, locators or permissions.
+        An optional selector returns a one-based ordinal or abstains. It
+        uses its own route within the final Reader's total input budget.
         """
         from .model_execution import BoundReader
 
@@ -402,6 +402,7 @@ class AgentMemory:
         else:
             bundle = await self._recall_query(query)
         usage = {}
+        remaining = None
         if discover:
             from .retrieval.delivery_guard import snapshot_delivery_bundle
             from .retrieval.minimum_evidence import EvidenceAnswer
@@ -412,14 +413,19 @@ class AgentMemory:
             discovery = discover_premises(text, bundle, allow_semantic=selector is not None)
             premises = discovery.premises
             if selector is not None and discovery.nominees:
+                remaining = reader.exact_input_budget
+                # Reserve at least one input token for the final answer request.
+                cap = min(selector.exact_input_budget, max(0, remaining - 1))
                 choice = await selector.read_evidence(
                     query, bundle, ((discovery.nominees,),), guard=guard,
-                    item_limit=item_limit, search_limit=search_limit,
+                    item_limit=item_limit, search_limit=search_limit, input_budget=cap,
                 )
-                usage = dict(selector_calls=choice.model_calls, selector_input_tokens=choice.input_tokens,
+                usage = dict(selector_calls=choice.model_calls, selector_counted_input=choice.counted_input,
+                             selector_input_tokens=choice.input_tokens,
                              selector_output_tokens=choice.output_tokens)
                 if choice.status != "answered":
                     return EvidenceAnswer(choice.status, premise_source="selector", **usage)
+                remaining -= max(choice.counted_input, choice.input_tokens or 0)
                 allowed = {str(i): ref for i, ref in enumerate(choice.citations, 1)}
                 if choice.answer not in allowed:
                     return EvidenceAnswer("invalid_selection", premise_source="selector", **usage)
@@ -428,6 +434,7 @@ class AgentMemory:
                 return EvidenceAnswer(discovery.status, premise_source="discovered")
         result = await reader.read_evidence(
             query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
+            input_budget=remaining,
         )
         if not discover:
             return result
