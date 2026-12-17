@@ -122,7 +122,8 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
         return ResearchModelReply(raw, input_tokens=len(prompt.split()), output_tokens=1)
 
     extractive = Extractive(extract, count_output=lambda s: len(s.split()))
-    generative = Generative(generate, count_output=lambda s: len(s.split()))
+    audit = []
+    generative = Generative(generate, count_output=lambda s: len(s.split()), audit=audit.append)
     count = lambda s: len(extractive.render(s).split())
     _, reader = bound(extractive, grant, budget=512, count=count)
     _, generator = bound(generative, grant, budget=512,
@@ -132,7 +133,7 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
         session("session-0000", "Atlas opens Monday."),
     ])
     result = asyncio.run(replay(tmp_path / "paired.db", query, record, reader, sent,
-                                count, generative=generator))
+                                count, generative=generator, generative_audit=audit))
     pair = result["paired"]
     assert pair["planned"] == result["handoff"]["256"]["spans"]
     for arm in pair["arms"].values():
@@ -140,4 +141,21 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     assert pair["arms"]["extractive"]["declared"] == []
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
+    assert pair["arms"]["generative"]["generation_audit"]["reason"] == "accepted"
+    assert pair["arms"]["extractive"]["generation_audit"] is None
     assert "Monday" not in json.dumps(result)
+
+
+def test_generation_audit_cap_is_not_a_failure_class():
+    from experiments.public_longmemeval.v8_reader_delivery import validate_generation_audit
+
+    record = dict(reason="accepted", rendered_tokens=47, output_cap_reached=True)
+    validate_generation_audit(record, 1, 48, [[1, 2, 3]])
+    with pytest.raises(ValueError):
+        validate_generation_audit(record, 1, 47, [])
+    with pytest.raises(ValueError):
+        validate_generation_audit(record, 0, 0, [])
+    with pytest.raises(ValueError):
+        validate_generation_audit({**record, "text": "private"}, 1, 48, [])
+    validate_generation_audit(dict(reason="empty_decoded", rendered_tokens=None,
+                                   output_cap_reached=False), 1, 1, [])

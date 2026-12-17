@@ -411,14 +411,27 @@ def test_generative_proposal_keeps_host_provenance_and_unverified_support(store,
                 return ResearchModelReply(raw, input_tokens=len(prompt.split()),
                                           output_tokens=max(1, len(raw.split())))
 
-            adapter = GenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()))
+            audit = []
+            adapter = GenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()),
+                                               audit=audit.append)
             rt, reader = bound(adapter, grant, budget=512,
                                count=lambda s: len(adapter.render(s).split()))
             result = await memory.answer_from_evidence(QUESTION, ((refs,),), reader=reader)
             assert result.model_calls == 1 and len(sent) == 1
             assert result.input_tokens == result.counted_input == len(sent[0].split())
             assert rt.receipts[-1].outcome == "completed"
+            reasons = {
+                "valid": "accepted", "unknown": "ordinal_invalid",
+                "duplicate": "ordinal_duplicate", "bool": "ordinal_invalid",
+                "malformed": "invalid_json", "duplicate_key": "invalid_json",
+                "empty": "empty_decoded", "blank": "empty_decoded",
+                "empty_support": "ordinal_missing", "abstain": "explicit_abstain",
+            }
+            assert len(audit) == 1 and audit[0]["reason"] == reasons[reply_mode]
+            assert set(audit[0]) == {"reason", "rendered_tokens", "output_cap_reached"}
+            assert not audit[0]["output_cap_reached"]
             if reply_mode in ("empty", "blank"):
+                assert audit[0]["rendered_tokens"] is None
                 assert result.output_tokens == 1
             if reply_mode == "valid":
                 assert result.status == "proposed" and result.answer == answer

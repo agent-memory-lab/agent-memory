@@ -17,7 +17,9 @@ from agent_memory.domain import MemoryEvent, MemoryItem, MemoryKind
 from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
 from agent_memory.runtime import MemoryLimits
 from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
-from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
+from agent_memory.retrieval.evidence_research_reader import (
+    GENERATION_OUTCOMES, ExtractiveEvidenceReader,
+)
 from agent_memory.retrieval.fusion import FusedCandidate
 from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence
 from agent_memory.retrieval.premise_discovery import focused_premises, ranked_evidence
@@ -28,7 +30,7 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/6"
+PROTOCOL = "v8-development-turn-reader/7"
 PAIR_BUDGET = 256
 PAIR_ARMS = ("extractive", "generative")
 BUDGETS = (128, 256, 512)
@@ -114,7 +116,24 @@ def coordinates(refs):
     return [[r.source_id, r.span.start, r.span.end] for r in refs]
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, sent):
+def validate_generation_audit(audit, calls, output, delivered):
+    if not calls:
+        if audit is not None:
+            raise ValueError("generation audit without dispatch")
+        return
+    if (type(audit) is not dict
+            or set(audit) != {"reason", "rendered_tokens", "output_cap_reached"}
+            or audit["reason"] not in GENERATION_OUTCOMES
+            or type(audit["output_cap_reached"]) is not bool
+            or audit["output_cap_reached"] != (output == 48)
+            or (audit["reason"] == "empty_decoded") != (audit["rendered_tokens"] is None)
+            or (audit["rendered_tokens"] is not None
+                and (type(audit["rendered_tokens"]) is not int or audit["rendered_tokens"] < 0))
+            or (delivered and audit["reason"] != "accepted")):
+        raise ValueError("invalid generation audit")
+
+
+async def paired_read(memory, question, packet, pool, reader, generative, sent, audit):
     """Same frozen spans, model revision and limits; measure adapter differences only.
 
     The evidence-only 256-token plan is fixed before either answer dispatch.
@@ -125,6 +144,7 @@ async def paired_read(memory, question, packet, pool, reader, generative, sent):
     result = dict(plan_status=packet.status, planned=planned, arms={})
     for name, bound_reader in zip(PAIR_ARMS, (reader, generative), strict=True):
         sent.clear()
+        audit.clear()
         start = perf_counter()
         answer = (await memory.answer_from_evidence(
             question, ((packet.citations,),), reader=bound_reader
@@ -145,8 +165,14 @@ async def paired_read(memory, question, packet, pool, reader, generative, sent):
                 or (sent and not (0 < answer.input_tokens == answer.counted_input <= INPUT
                                   and 0 <= answer.output_tokens <= 48))):
             raise ValueError("paired Reader trace mismatch")
+        if len(audit) != (len(sent) if name == "generative" else 0):
+            raise ValueError("generation audit count mismatch")
+        observation = audit[0] if audit else None
+        if name == "generative":
+            validate_generation_audit(observation, len(sent), answer.output_tokens or 0, delivered)
         result["arms"][name] = dict(
             status=answer.status, sent=actual, delivered=delivered, declared=declared,
+            generation_audit=observation,
             literal=literal_digest(answer.answer), reader_literal=literal_digest(answer.reader_answer),
             calls=len(sent), input=answer.input_tokens or 0, output=answer.output_tokens or 0,
             ms=round(1000 * (perf_counter() - start), 2),
@@ -154,7 +180,9 @@ async def paired_read(memory, question, packet, pool, reader, generative, sent):
     return result
 
 
-async def replay(db, query, record, reader, sent, count, generative=None):
+async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None):
+    if generative is not None and generative_audit is None:
+        raise ValueError("paired generation requires a host audit")
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
     question = query["question"]
@@ -230,7 +258,7 @@ async def replay(db, query, record, reader, sent, count, generative=None):
                                                  diagnostics=diagnostics)
         if generative is not None:
             result["paired"] = await paired_read(memory, question, pair_packet, pool,
-                                                  reader, generative, sent)
+                                                  reader, generative, sent, generative_audit)
         return result
 
 
@@ -243,7 +271,9 @@ async def run(prepared, model_dir, output):
     records = dev.read_selected(prepared / "corpus.jsonl", selected)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     sent = []
-    readers = offline_readers(model_dir, sent, include_generative=True)
+    audit = []
+    readers = offline_readers(model_dir, sent, include_generative=True,
+                              generative_audit=audit.append)
     reader = readers["text"]
 
     def count(prompt):
@@ -251,7 +281,7 @@ async def run(prepared, model_dir, output):
 
     with tempfile.TemporaryDirectory() as root:
         rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
-                             generative=readers["generative"])
+                             generative=readers["generative"], generative_audit=audit)
                 for cid in sorted(selected)]
     dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
 
@@ -299,6 +329,7 @@ def score(prepared, frozen, data, output, expected_sha):
     paired = {a: {k: Counter() for k in ("sent", "delivered", "declared", "status", "usage", "literal")}
               for a in PAIR_ARMS}
     pair_counts = Counter()
+    generation_reasons, generation_caps = Counter(), Counter()
     for row in trace["rows"]:
         key = row["case_id"]
         truth = raw[key]
@@ -392,6 +423,14 @@ def score(prepared, frozen, data, output, expected_sha):
                     or (rec["calls"] and not (0 < rec["input"] <= INPUT and 0 <= rec["output"] <= 48))
                     or (not rec["calls"] and (rec["input"] or rec["output"]))):
                 raise ValueError("invalid paired Reader trace")
+            observation = rec["generation_audit"]
+            if arm == "generative":
+                validate_generation_audit(observation, rec["calls"], rec["output"], rec["delivered"])
+                if observation is not None:
+                    generation_reasons[observation["reason"]] += 1
+                    generation_caps[observation["reason"]] += int(observation["output_cap_reached"])
+            elif observation is not None:
+                raise ValueError("unexpected extractive generation audit")
             for stage in ("sent", "delivered", "declared"):
                 values = coverage(rec[stage], gold)
                 paired[arm][stage].update(values)
@@ -405,13 +444,17 @@ def score(prepared, frozen, data, output, expected_sha):
             paired[arm]["status"][rec["status"]] += 1
             paired[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
                                        returns_on_abstention=int(abstain and bool(rec["delivered"])))
-            detail["paired_" + arm] = {k: rec[k] for k in ("status", "calls", "input", "output", "ms")}
+            detail["paired_" + arm] = {k: rec[k] for k in (
+                "status", "calls", "input", "output", "ms", "generation_audit"
+            )}
         per_case.append(detail)
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
                   arms=arms, evidence_only=handoff, selection_branches=branches,
                   budget_failures=budget_failures,
                   paired_reader=dict(plan_budget=PAIR_BUDGET, input_cap=INPUT, output_cap=48,
                                      counts=pair_counts, arms=paired, answer_accuracy=None,
+                                     generation_outcomes=generation_reasons,
+                                     output_cap_by_outcome=generation_caps,
                                      citation_entailment=None),
                   answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))

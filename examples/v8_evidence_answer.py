@@ -26,7 +26,7 @@ CASES = (
 )
 
 
-def offline_readers(path, sent, *, include_generative=False):
+def offline_readers(path, sent, *, include_generative=False, generative_audit=None):
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -87,7 +87,9 @@ def offline_readers(path, sent, *, include_generative=False):
     readers = {"json": bind(JsonControl(read, count_output=count_output)),
                "text": bind(ObservedReader(read, count_output=count_output))}
     if include_generative:
-        readers["generative"] = bind(ObservedGenerative(read, count_output=count_output))
+        readers["generative"] = bind(ObservedGenerative(
+            read, count_output=count_output, audit=generative_audit
+        ))
     return readers
 
 

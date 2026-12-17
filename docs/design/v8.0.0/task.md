@@ -145,3 +145,7 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 真实生成式 Reader 空解码边界修复（待验）
 
 [固定证据 /6 首次实际运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50161591567) 在生成式传输返回阶段因 `invalid_model_reply` 中断，尚无完整 50 题结果。旧 transport envelope 将空白文本视为非法；模型仅生成特殊 token 或空白时，应允许有界的空文本进入 Reader，由生成式/抽取式适配器保留真实用量并拒答，而非中断整批。严格 JSON research 路径仍拒绝空文本，不重试。新增空/空白输出、实际生成 token 非零、无引用及严格 JSON 回归。保持 512/48 预算、冻结候选、授权与终验不变；不填充伪造答复。验收：`python -m pytest -q tests/test_v8_evidence_answer.py tests/test_evidence_research_reader.py`、同一 /6 云端重跑、core/postgres-live。当前修复未经运行，不能声称质量改善；无付费调用或留出评分。
+
+### V8-26 · 生成式 Reader 分类诊断（待验）
+
+真实 /6 [运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50177443106) 50题完成、生成31次但0有效提案，13次触及输出上限。/7 保留原模型、冻结256-token 计划、512/48限额与原 JSON 解析验收，增加单一解析路径的仅类别审计（空解码、输出重计超限、JSON、schema、答案、显式拒答、序号缺失/无效/重复、提案通过）。达到输出上限是独立观测，不等价于截断；解析通过不等价于蕴含或终验通过。逐题冻结并在评分端重新校验调用/计量绑定，不导出生成正文，不改变默认策略。回归现有双库生成式 Reader、SQLite 配对及分类一致性；实际 CI 与真实 /7 尚未运行，不能宣称质量提升。下一批在分类证据基础上同证据比较紧凑格式，不使用450留出或付费调用。回退仅还原本批代码、测试及清单。

@@ -212,14 +212,29 @@ counts or absence from a ranked candidate pool. Do not copy all source text.
 INPUT_JSON="""
 
 
-class GenerativeEvidenceReader:
-    """Opt-in proposal adapter; ordinal citations are not verified support."""
+GENERATION_OUTCOMES = frozenset({
+    "empty_decoded", "rendered_count_over_budget", "invalid_json",
+    "invalid_schema", "invalid_answer", "explicit_abstain", "ordinal_missing",
+    "ordinal_invalid", "ordinal_duplicate", "accepted",
+})
 
-    def __init__(self, transport, *, count_output):
+
+class GenerativeEvidenceReader:
+    """Opt-in proposal adapter; ordinal citations are not verified support.
+
+    The optional host audit receives only a category and token metadata, never
+    the generated text or a source identifier. Accepted means parsed proposal,
+    not verified entailment or final authorized delivery.
+    """
+
+    def __init__(self, transport, *, count_output, audit=None):
         if not callable(transport) or not callable(count_output):
             raise ValueError("generative reader requires transport and local counter")
+        if audit is not None and not callable(audit):
+            raise ValueError("generative reader audit must be callable")
         self.transport = transport
         self.count_output = count_output
+        self.audit = audit
 
     @staticmethod
     def render(packet):
@@ -245,36 +260,49 @@ class GenerativeEvidenceReader:
             raise ValueError("typed_host_model_reply_required")
         usage = dict(model_calls=1, input_tokens=reply.input_tokens,
                      output_tokens=reply.output_tokens)
-        # Malformed proposals abstain with usage retained, rather than silently
-        # accepting unsupported citations or trying another unbudgeted call.
+        # Keep one typed outcome per completed transport. Reaching the generation
+        # cap is an observation, not proof of truncation or a parse failure.
+        tokens = None
+
+        def finish(reason, assessment=None):
+            if self.audit is not None:
+                self.audit(dict(reason=reason, rendered_tokens=tokens,
+                                output_cap_reached=reply.output_tokens == allowance.max_output_tokens))
+            return assessment if assessment is not None else ReaderAssessment(**usage)
+
         if not reply.text.strip():
-            return ReaderAssessment(**usage)
+            return finish("empty_decoded")
         tokens = self.count_output(reply.text)
         if type(tokens) is not int or tokens < 0:
             raise ValueError("invalid generative output count")
         if tokens > allowance.max_output_tokens or len(reply.text.encode()) > 32768:
-            return ReaderAssessment(**usage)
+            return finish("rendered_count_over_budget")
         try:
             value = json.loads(reply.text, object_pairs_hook=_object, parse_constant=_constant)
         except (ValueError, RecursionError):
-            return ReaderAssessment(**usage)
+            return finish("invalid_json")
         if type(value) is not dict or set(value) != {"answer", "evidence"}:
-            return ReaderAssessment(**usage)
+            return finish("invalid_schema")
         answer, indices = value["answer"], value["evidence"]
-        if (type(answer) is not str or type(indices) is not list
-                or len(answer.encode("utf-8", errors="replace")) > 8192
-                or not 1 <= len(indices) <= 16
-                or any(type(i) is not int or not 1 <= i <= len(json.loads(packet)["evidence"])
-                       for i in indices)
-                or len(set(indices)) != len(indices) or not answer.strip()):
-            return ReaderAssessment(**usage)
-        # Reject unpaired Unicode surrogates before downstream serialization.
+        if type(answer) is not str or type(indices) is not list:
+            return finish("invalid_schema")
+        if not answer.strip():
+            return finish("explicit_abstain" if not indices else "invalid_answer")
         try:
-            answer.encode()
+            if len(answer.encode()) > 8192:
+                return finish("invalid_answer")
         except UnicodeEncodeError:
-            return ReaderAssessment(**usage)
-        return ReaderAssessment(
+            return finish("invalid_answer")
+        if not indices:
+            return finish("ordinal_missing")
+        if (len(indices) > 16
+                or any(type(i) is not int or not 1 <= i <= len(json.loads(packet)["evidence"])
+                       for i in indices)):
+            return finish("ordinal_invalid")
+        if len(set(indices)) != len(indices):
+            return finish("ordinal_duplicate")
+        return finish("accepted", ReaderAssessment(
             answer=answer.strip(),
             supports=(EvidenceUse("answer", tuple(str(i) for i in indices)),),
             **usage,
-        )
+        ))
