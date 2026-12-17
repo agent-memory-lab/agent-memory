@@ -1,14 +1,16 @@
 FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8 AS base
 
 # These Alpine security updates apply to both builds and the shipped runtime.
-# Alpine publishes packaging revisions separately by architecture.
-RUN apk add --no-cache \
-    busybox=1.37.0-r33 \
-    busybox-binsh=1.37.0-r33 \
-    ssl_client=1.37.0-r33 \
-    libcrypto3=3.5.10-r0 \
-    libssl3=3.5.10-r0 \
-    sqlite-libs=3.54.1-r1
+# Allow newer packaging revisions within the pinned upstream versions. Both
+# signed v3.24 indexes may be at different revisions during mirror propagation.
+RUN set -eu; \
+    mirror=https://mirrors.edge.kernel.org/alpine/v3.24/main; \
+    apk add --no-cache -X "$mirror" \
+        'busybox>=1.37.0-r33' 'busybox-binsh>=1.37.0-r33' 'ssl_client>=1.37.0-r33' \
+        libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 'sqlite-libs>=3.54.1-r1' || \
+        { apk policy --no-cache -X "$mirror" busybox sqlite-libs libcrypto3; exit 1; }; \
+    apk info -v | grep -Eq '^busybox-1[.]37[.]0-r[0-9]+$'; \
+    apk info -v | grep -Eq '^sqlite-libs-3[.]54[.]1-r[0-9]+$'
 
 FROM base AS builder
 
