@@ -41,6 +41,14 @@ class EvidenceAnswer:
     reader_answer: str | None = None
     answer_source: str | None = None
     premise_source: str = "declared"
+    # Existing usage fields describe the final Reader. The selector has its own route.
+    selector_calls: int = 0
+    selector_input_tokens: int | None = None
+    selector_output_tokens: int | None = None
+
+    @property
+    def total_model_calls(self):
+        return self.model_calls + self.selector_calls
 
 
 def _bounded(values, limit):

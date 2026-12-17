@@ -368,7 +368,7 @@ class AgentMemory:
         return bundle
 
     async def answer_from_evidence(
-        self, text: str, premises=None, *, reader, discover: bool = False,
+        self, text: str, premises=None, *, reader, discover: bool = False, selector=None,
         item_limit: int = 8, search_limit: int = 1024,
     ):
         """Answer a current event question with a ModelRuntime-bound reader.
@@ -376,6 +376,8 @@ class AgentMemory:
         MemoryLimits bounds candidate recall independently of the reader route.
         Pass trusted alternatives or opt into question-driven discovery. A
         discovered answer is only a proposal over the current candidate pool.
+        An optional separately budgeted selector returns a one-based ordinal
+        or abstains. It cannot provide new text, locators or permissions.
         """
         from .model_execution import BoundReader
 
@@ -384,6 +386,8 @@ class AgentMemory:
             raise ValueError("provide premises or use discover=True, exclusively")
         if type(reader) is not BoundReader:
             raise TypeError("reader must be bound by ModelRuntime")
+        if selector is not None and (not discover or type(selector) is not BoundReader):
+            raise TypeError("selector requires discovery and a ModelRuntime binding")
         guard = getattr(self._provider, "guard_native_delivery", None)
         if not callable(guard):
             raise NotImplementedError("native evidence revalidation required")
@@ -397,20 +401,37 @@ class AgentMemory:
             bundle = await retrieve(query)
         else:
             bundle = await self._recall_query(query)
+        usage = {}
         if discover:
+            from .retrieval.delivery_guard import snapshot_delivery_bundle
             from .retrieval.minimum_evidence import EvidenceAnswer
             from .retrieval.premise_discovery import discover_premises
 
-            discovery = discover_premises(text, bundle)
-            if not discovery.premises:
-                return EvidenceAnswer(discovery.status, premise_source="discovered")
+            if selector is not None:
+                bundle = snapshot_delivery_bundle(bundle)
+            discovery = discover_premises(text, bundle, allow_semantic=selector is not None)
             premises = discovery.premises
+            if selector is not None and discovery.nominees:
+                choice = await selector.read_evidence(
+                    query, bundle, ((discovery.nominees,),), guard=guard,
+                    item_limit=item_limit, search_limit=search_limit,
+                )
+                usage = dict(selector_calls=choice.model_calls, selector_input_tokens=choice.input_tokens,
+                             selector_output_tokens=choice.output_tokens)
+                if choice.status != "answered":
+                    return EvidenceAnswer(choice.status, premise_source="selector", **usage)
+                allowed = {str(i): ref for i, ref in enumerate(choice.citations, 1)}
+                if choice.answer not in allowed:
+                    return EvidenceAnswer("invalid_selection", premise_source="selector", **usage)
+                premises = (((allowed[choice.answer],),),)
+            if not premises:
+                return EvidenceAnswer(discovery.status, premise_source="discovered")
         result = await reader.read_evidence(
             query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
         )
         if not discover:
             return result
-        return replace(result, premise_source="discovered",
+        return replace(result, premise_source="selector" if usage else "discovered", **usage,
                        status="proposed" if result.status == "answered" else result.status)
 
     async def recall_fact(

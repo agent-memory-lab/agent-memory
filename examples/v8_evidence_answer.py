@@ -118,7 +118,7 @@ async def compare(directory, readers):
     return rows
 
 
-async def collect_answers(memory, ids, reader, sent):
+async def collect_answers(memory, ids, reader, sent, selector=None):
     """Instrument the authorized candidate boundary and the actual Reader dispatch."""
     from agent_memory.retrieval import premise_discovery
     from v8_e5_recall import QUESTIONS
@@ -126,16 +126,20 @@ async def collect_answers(memory, ids, reader, sent):
     original = premise_discovery.discover_premises
     frozen = []
 
-    def record(question, bundle):
+    def record(question, bundle, **options):
         pool.update(ids[m.id] for m in bundle.relevant_memories)
-        return original(question, bundle)
+        return original(question, bundle, **options)
 
     with patch.object(premise_discovery, "discover_premises", record):
         for question in QUESTIONS:
             pool = set()
             sent.clear()
-            result = await memory.answer_from_evidence(question, reader=reader, discover=True)
-            assert result.premise_source == "discovered"
+            result = await memory.answer_from_evidence(question, reader=reader, discover=True,
+                                                       selector=selector)
+            assert result.premise_source in ("discovered", "selector")
+            assert result.total_model_calls <= (2 if selector is not None else 1)
+            if result.selector_calls:
+                assert selector is not None and 0 < result.selector_input_tokens <= 512
             assert result.model_calls == len(sent)
             selected = {ids[e["id"]] for packet in sent for e in packet["evidence"]}
             delivered = {ids[s.source_id] for s in result.citations}
@@ -165,46 +169,59 @@ def score_answers(frozen):
             delivered_complete=needed <= delivered, status=result.status,
             incomplete_proposal=bool(result.answer) and not needed <= delivered,
             reader_answer=result.reader_answer, answer=result.answer, answer_source=result.answer_source,
+            selector_calls=result.selector_calls, selector_input=result.selector_input_tokens or 0,
             calls=result.model_calls, input=result.input_tokens or 0, output=result.output_tokens or 0,
             outcome=outcome,
         ))
     totals = {k: sum(row[k] for row in rows) for k in (
-        "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal", "calls", "input", "output",
+        "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal",
+        "selector_calls", "selector_input", "calls", "input", "output",
     )}
     return dict(questions=len(rows), **totals, outcomes=dict(Counter(r["outcome"] for r in rows)),
                 answer_accuracy=None, per_question=rows)
 
 
-async def mixed(directory, reader, sent, model_dir=None):
+async def mixed(directory, reader, sent, model_dir=None, selector_dir=None):
     from v8_e5_recall import DOCUMENTS, SCOPE, indexed_corpus, recall_pipeline
 
     async with AgentMemory.local(directory / "shared.db", scope=SCOPE) as memory:
         ids = {(await memory.observe(text)).event_id: i for i, text in enumerate(DOCUMENTS)}
         native = await collect_answers(memory, ids, reader, sent)
 
-    frozen, usage = {}, {}
+    frozen, usage, selector_version = {}, {}, None
     if model_dir:
+        from v8_span_selector import REVISION as selector_version, offline_selector
+        selector = offline_selector(selector_dir) if selector_dir else None
         db = directory / "indexed.db"
         async with indexed_corpus(db, model_dir) as (adaptive, corpus, runtime, encoder, build_calls):
             ids = {key: i for i, key in enumerate(corpus.documents)}
-            for mode in ("lexical", "dense", "hybrid", "joint"):
-                pipeline = recall_pipeline(adaptive, mode)
+            modes = ["lexical", "dense", "hybrid", "joint"]
+            if selector:
+                modes.append("hybrid_selector")
+            for mode in modes:
+                assisted = mode == "hybrid_selector"
+                pipeline = recall_pipeline(adaptive, "hybrid" if assisted else mode)
                 before = len(runtime.receipts)
                 async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
-                    frozen[mode] = await collect_answers(memory, ids, reader, sent)
+                    frozen[mode] = await collect_answers(
+                        memory, ids, reader, sent, selector if assisted else None,
+                    )
                 receipts = runtime.receipts[before:]
                 usage[mode] = dict(calls=len(receipts), inputs=sum(r.counted_input or 0 for r in receipts),
                                    failures=sum(r.outcome != "completed" for r in receipts))
             usage["build"] = dict(calls=build_calls, version=encoder.vector_spec().embedding_version)
-    return dict(mixed=score_answers(native), arms={k: score_answers(v) for k, v in frozen.items()},
+            if selector:
+                assert [q[0] for q in frozen["hybrid"]] == [q[0] for q in frozen["hybrid_selector"]]
+    return dict(selector_version=selector_version if selector_dir else None,
+                mixed=score_answers(native), arms={k: score_answers(v) for k, v in frozen.items()},
                 embedding=usage)
 
 
-async def main(directory, path, model_dir=None):
+async def main(directory, path, model_dir=None, selector_dir=None):
     sent = []
     readers = offline_readers(path, sent)
     cases = await compare(directory, readers)
-    diagnostic = await mixed(directory, readers["text"], sent, model_dir)
+    diagnostic = await mixed(directory, readers["text"], sent, model_dir, selector_dir)
     return dict(revision=REVISION, synthetic=True, cases=cases, **diagnostic)
 
 

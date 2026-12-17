@@ -7,6 +7,7 @@ on:
       - examples/v8_evidence_answer.py
       - examples/v8_e5_recall.py
       - examples/v8_reader_probe.py
+      - examples/v8_span_selector.py
       - packages/local-models/src/agent_memory_local_models/e5.py
       - src/agent_memory/runtime.py
       - src/agent_memory/retrieval/premise_discovery.py
@@ -53,9 +54,20 @@ jobs:
           base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
           curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
           curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+      - name: Prepare the pinned extractive selector for the separate assisted arm
+        run: |
+          dir="$RUNNER_TEMP/selector"
+          mkdir -p "$dir"
+          rev=8a0111575f579698cae155af069d4b4db6fbe6a7
+          echo "$rev" > "$dir/revision"
+          for f in config.json model.safetensors tokenizer_config.json special_tokens_map.json vocab.txt
+          do
+            curl -fsSL --retry 3 --max-time 240 --max-filesize 160000000 \
+              "https://huggingface.co/deepset/minilm-uncased-squad2/resolve/$rev/$f" -o "$dir/$f"
+          done
       - name: Compare whole, declared and discovered evidence without truncation
         run: |
-          python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" "$RUNNER_TEMP/e5" > "$RUNNER_TEMP/reader.json"
+          python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" "$RUNNER_TEMP/e5" "$RUNNER_TEMP/selector" > "$RUNNER_TEMP/reader.json"
           cat "$RUNNER_TEMP/reader.json"
           python - "$RUNNER_TEMP/reader.json" <<'PY'
           import json, sys
@@ -66,13 +78,17 @@ jobs:
           assert sum(mixed['outcomes'].values()) == 16 and mixed['answer_accuracy'] is None
           assert 0 < mixed['calls'] <= 16 and mixed['incomplete_proposal'] == 0
           assert mixed["selected_complete"] >= 12 and mixed["outcomes"].get("supported_anchor_hit", 0) >= 11
-          assert set(report['arms']) == {'lexical', 'dense', 'hybrid', 'joint'}
+          assert set(report['arms']) == {'lexical', 'dense', 'hybrid', 'joint', 'hybrid_selector'}
           for mode, arm in report['arms'].items():
               usage = report['embedding'][mode]
               assert usage['calls'] == (0 if mode == 'lexical' else 16) and not usage['failures']
               assert arm['questions'] == len(arm['per_question']) == sum(arm['outcomes'].values()) == 16
               assert arm['pool_complete'] >= arm['selected_complete'] >= arm['delivered_complete']
               assert 0 < arm['calls'] <= 16 and arm['answer_accuracy'] is None
+              if mode == 'hybrid_selector':
+                  assert 0 < arm['selector_calls'] <= 16
+              else:
+                  assert arm['selector_calls'] == 0
           assert len(cases) == 4
           rows = [case[template] for case in cases for template in ('json', 'text')]
           for case in cases:

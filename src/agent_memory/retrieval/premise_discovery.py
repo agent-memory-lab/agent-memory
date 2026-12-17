@@ -36,6 +36,7 @@ _COMMON = _DATE_WORDS.union((d + "s" for d in _DATE_WORDS), (
 class Discovery:
     status: str
     premises: tuple[Premise, ...] = ()
+    nominees: tuple[SourceEvidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,28 @@ def _attribute_request(question):
         return None
     return re.compile(r"\b" + re.escape(terms[-1]) +
                       r"\s*(?:[:=]|\b(?:is|are|was|were|includes?|contains?|equals?)\b)\s*\w", re.I)
+
+
+def _nominees(bundle, events):
+    """Offer short, single-sentence semantic hits to an optional abstaining selector."""
+    meta = bundle.retrieval_metadata
+    if meta.get("adaptive_primary") not in ("dense", "hybrid") or meta.get("degraded") is not False:
+        return ()
+    # Never resolve a change, disconnected qualifier or ambiguous reference by ranking.
+    if any(_CHANGE.match(e.text) or (requires_context(e.text) and (e.hits or not e.names))
+           for e in events):
+        return ()
+    ranked = set()
+    for item in bundle.relevant_memories:
+        if item.metadata.get("excerpt"):
+            continue
+        for method, rank in item.metadata.get("retrieval_methods", ()):
+            if method == "semantic" and type(rank) is int and 1 <= rank <= 4:
+                ranked.add(item.id)
+    candidates = tuple(e.whole for e in events if e.whole.source_id in ranked
+                       and len(e.text) <= 512 and not _BOUNDARY.search(e.text.rstrip(".!?。！？ "))
+                       and not requires_context(e.text))
+    return candidates if 0 < len(candidates) <= 4 else ()
 
 
 def _ordered_change(events, anchors):
@@ -99,7 +122,7 @@ def _alternatives(event, anchors):
                             for span in spans))
 
 
-def discover_premises(question: str, bundle: MemoryBundle) -> Discovery:
+def discover_premises(question: str, bundle: MemoryBundle, *, allow_semantic=False) -> Discovery:
     """Use only the question and authorized events. Never substitute required sources."""
     if not question.strip() or len(question) > 4096 or _EXPLICIT.search(question):
         return Discovery("needs_explicit_premises")
@@ -133,7 +156,10 @@ def discover_premises(question: str, bundle: MemoryBundle) -> Discovery:
             for part in _BOUNDARY.split(event.text)
         )]
         if not asserted:
-            return Discovery("missing_premise")
+            # Never relax additional named subjects or quoted literals to similarity.
+            simple = not _names(question[1:]) and not re.search(r'["“”]|\d', question)
+            nominees = _nominees(bundle, direct + others) if allow_semantic and simple else ()
+            return Discovery("missing_premise", nominees=nominees)
         direct = [e for e in direct if e in asserted or requires_context(e.text)]
 
     if len(names) == 1 and not _COORDINATION.search(question) and len(plan.groups) == 1:

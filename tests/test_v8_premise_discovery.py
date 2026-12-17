@@ -173,3 +173,71 @@ def test_polar_question_asks_for_source_words_and_keeps_extraction_checks():
     ]})
     assert "Quote the sentence" in ExtractiveEvidenceReader.render(packet)
     assert not ExtractiveEvidenceReader._in_source("No", json.loads(packet)["evidence"])
+
+
+def test_optional_selector_is_separately_budgeted_and_cannot_supply_citations(store):
+    from dataclasses import replace
+    from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
+
+    class Pipeline:
+        requires_delivery_guard = True
+
+        async def retrieve(self, query, state):
+            return self.bundle
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            pipeline = Pipeline()
+            memory = await AgentMemory(kernel, scope, recall_pipeline=pipeline).initialize()
+            texts = ("Our vehicle is painted blue.", "The vehicle belongs to Sam.")
+            keys = [(await memory.observe(text)).event_id for text in texts]
+            pool = fixture(*texts)
+            items = tuple(replace(m, id=keys[i], metadata={
+                "source_event_ids": (keys[i],), "retrieval_methods": (("semantic", i + 1),),
+            }) for i, m in enumerate(pool.relevant_memories))
+            citations = tuple(replace(c, memory_id=key, source_event_ids=(key,))
+                              for c, key in zip(pool.citations, keys, strict=True))
+            pipeline.bundle = replace(pool, relevant_memories=items, citations=citations,
+                                      retrieval_metadata={"adaptive_primary": "hybrid", "degraded": False})
+            question = "Auto color?"
+            decision = "1"
+            erase = False
+
+            async def select(prompt, *_):
+                assert [e["text"] for e in json.loads(prompt)["evidence"]] == list(texts)
+                if erase:
+                    await memory.forget(memory_ids=[keys[0]], erase=True)
+                return ReaderAssessment(decision, model_calls=1, input_tokens=len(prompt), output_tokens=1)
+
+            async def read(prompt, *_):
+                assert [e["text"] for e in json.loads(prompt)["evidence"]] == [texts[0]]
+                return ReaderAssessment("blue", model_calls=1, input_tokens=len(prompt), output_tokens=1)
+
+            model, reader = bound(read, grant, budget=2048)
+            selector_model, selector = bound(select, grant, budget=2048)
+            _, tiny = bound(select, grant, budget=8)
+
+            async def ask(port=None, text=question):
+                return await memory.answer_from_evidence(text, reader=reader, discover=True, selector=port)
+
+            assert (await ask()).status == "missing_premise"
+            assert (await ask(tiny)).status == "over_budget"
+            assert (await ask(selector, "How many vehicles?")).total_model_calls == 0
+            assert not selector_model.receipts and not model.receipts
+            result = await ask(selector)
+            assert result.status == "proposed" and result.premise_source == "selector"
+            assert result.answer == "blue" and result.citations[0].source_id == keys[0]
+            assert result.selector_input_tokens == selector_model.receipts[0].counted_input
+            assert result.total_model_calls == 2 and result.selector_calls == result.model_calls == 1
+            for decision in ("0", "3", "01", keys[0], "1 extra"):
+                invalid = await ask(selector)
+                assert invalid.status == "invalid_selection" and not invalid.answer and not invalid.citations
+            decision = ""
+            assert (await ask(selector)).status == "abstained"
+            decision, erase = "1", True
+            stale = await ask(selector)
+            assert stale.status == "delivery_changed" and not stale.answer and not stale.citations
+            assert stale.selector_calls == 1 and stale.model_calls == 0
+            assert len(model.receipts) == 1
+
+    asyncio.run(run())

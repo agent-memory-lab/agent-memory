@@ -112,3 +112,9 @@ if result.status == "proposed":
 首轮混合语料中，模型把属性图表和另一项价格误当作答案。自动模式对简短的英文名词式属性问句要求同句出现主题、属性及赋值表达，提示不完整时停止调用。这个保守判断会漏掉同义改写。是非问句提示 Reader 抽取来源句，仍校验是否存在于原文。合成诊断额外统计缺少标注来源却给出提案的题数 `incomplete_proposal`。
 
 可向 CPU 示例追加第二个目录参数（固定版本 E5 模型），使用同一份索引、候选上限、问答入口和 Reader 比较 lexical、dense、hybrid、joint。候选统计点在权限校验后、自动发现前。joint 仅在第一阶段打包时联合分配空间。和只测 3 条 / 1,024 token 的召回示例分开报告，问答入口保留默认 8 条 / 1,200 token 的候选上限，Reader 输入 512、输出 48。报告中 `mixed` 是原生路径，`arms` 是四组插件路径，`embedding` 单列编码用量。
+
+### 可选语义选证实验
+
+`answer_from_evidence(question, reader=reader, discover=True, selector=selector)` 为额外的一次选择调用显式授权。仅在未降级的 Dense 或 Hybrid 返回完整事件、英文短属性问句无法按字面取值时尝试。只允许语义排名前四的短单句，遇到相关更正、限定、缺口或复杂问题时保守停止。选择器与 Reader 各自通过 ModelRuntime 计数、授权和复核。选择器只能返回当前包中从 1 开始的十进制序号或拒选。宿主用序号取原文引用，重新按 Reader 模板预算选证，模型生成的内容不会成为来源。两阶段各自有输入上限，不能把第二次的开销当成免费。结果中 `selector_calls` 和 `selector_input_tokens` 单列，`model_calls` 与 `input_tokens` 仍指最终 Reader；`total_model_calls` 计入两阶段，不含检索编码。
+
+[MiniLM 对照](../../../examples/v8_span_selector.py)按来源分别比较可抽取片段与无答案的模型分数，只允许唯一正分来源。混合语料中 `hybrid_selector` 与 `hybrid` 逐题校验候选集合相同，额外开销单列。词面近似、别名错配和模型误选仍可能发生。默认关闭，结果仍为待复核提案。模型来源为 [deepset/minilm-uncased-squad2](https://huggingface.co/deepset/minilm-uncased-squad2)，CC BY 4.0，实验不修改权重或将其打包发布。
