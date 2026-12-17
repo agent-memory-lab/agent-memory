@@ -33,6 +33,14 @@ class StaleSemanticSource(ValueError):
     """The event or the indexing reservation is no longer eligible."""
 
 
+class IndexingFailed(RuntimeError):
+    """The raw observation committed. Retry indexing only, using this receipt."""
+
+    def __init__(self, receipt):
+        super().__init__("event committed but semantic indexing failed")
+        self.receipt = receipt
+
+
 _DDL = (
     """CREATE TABLE IF NOT EXISTS semantic_event_vectors_v1(
         partition_key TEXT NOT NULL, generation TEXT NOT NULL,
@@ -137,6 +145,25 @@ class SQLiteSemanticIndex:
 
     def _source(self, db, identity, protected):
         return events_io.read_event(db, self.scope, identity, protected, whole=self.whole_events)
+
+    async def observe(self, memory, content, encoder, *, idempotency_key):
+        """Opt-in synchronous maintenance for ordinary host-approved observations.
+
+        Encoding is outside the write transaction. Reusing the same idempotency
+        key after cancellation cannot introduce a second original event.
+        """
+        if (memory.scope != self.scope or encoder.vector_spec() != self.spec
+                or type(idempotency_key) is not str or not idempotency_key.strip()):
+            raise ValueError("expected matching scope, encoder and idempotency key")
+        maximum = MAX_SOURCE_WINDOW_CHARS if self.whole_events else spans.CHUNK_CHARS
+        if type(content) is not str or not 1 <= len(content) <= maximum:
+            raise ValueError("unsupported event length")
+        receipt = await memory.observe(content, idempotency_key=idempotency_key)
+        try:
+            await self.index_events({receipt.event_id: content}, encoder)
+        except Exception as error:
+            raise IndexingFailed(receipt) from error
+        return receipt
 
     async def index_events(self, events: Mapping[str, str], encoder) -> int:
         """Encode one bounded {event_id: original_text} batch outside SQLite.

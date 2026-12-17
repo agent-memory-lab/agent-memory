@@ -140,6 +140,7 @@ def pack_memory_bundle(
         if diversity_budget is not None:
             slots = min(slots, diversity_budget.max_items,
                         diversity_budget.max_per_kind.get(MemoryKind.EVENT, 0))
+        before_focus = len(ranked)
         ranked = joint_focus.prioritize(
             ranked, tokens=limits.max_tokens - state_tokens,
             characters=limits.max_characters - state_chars, slots=slots, estimate=_token_estimate,
@@ -221,6 +222,7 @@ def pack_memory_bundle(
         citations = [cite for _, cite in pairs]
         joint_metadata = {
             "joint_packing": "event-focus/1",
+            "joint_pruned": before_focus - len(ranked),
             "citation_spans": tuple(citation_proof(item, cite.source_event_ids)
                                     for item, cite in pairs),
         }

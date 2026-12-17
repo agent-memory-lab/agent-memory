@@ -6,6 +6,8 @@ on:
       - .github/workflows/v8-e5-runtime.yml
       - packages/local-models/src/agent_memory_local_models/e5.py
       - examples/v8_e5_recall.py
+      - src/agent_memory/retrieval/joint_packing.py
+      - src/agent_memory/retrieval/bundle.py
       - src/agent_memory/retrieval/sqlite_event_windows.py
       - src/agent_memory/retrieval/sqlite_semantic.py
 permissions:
@@ -43,7 +45,11 @@ jobs:
           python - "$RUNNER_TEMP/report.json" <<'PYTHON'
           import json, sys
           r = json.load(open(sys.argv[1]))
-          assert r['query_calls'] == r['questions'] == 16 and r['failed_calls'] == 0
+          assert r['query_calls'] == 3 * r['questions'] == 48 and r['failed_calls'] == 0
+          assert set(r['arms']) == {'lexical', 'dense', 'hybrid', 'joint'}
+          assert r['arms']['hybrid']['complete_questions']['delivered'] == 16
+          assert r["joint_losses"] == 0
+          assert r["arms"]["joint"]["content_tokens_estimated"] <= r["arms"]["hybrid"]["content_tokens_estimated"]
           assert not any(a['degraded'] for a in r['arms'].values())
           PYTHON
       - uses: actions/upload-artifact@v4
