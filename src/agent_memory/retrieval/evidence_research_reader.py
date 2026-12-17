@@ -109,3 +109,43 @@ class BoundedJsonResearchReader:
             reply.input_tokens,
             reply.output_tokens,
         )
+
+
+class ExtractiveEvidenceReader:
+    """Text-only adapter for answer_from_evidence. Host retains all source locators.
+
+    A matching substring is a grounding check, not a test of entailment. This
+    format is deliberately unsuitable for synthesis or computed answers.
+    """
+
+    def __init__(self, transport):
+        self.transport = transport
+
+    @staticmethod
+    def render(packet):
+        data = json.loads(packet)
+        context = "\n".join(item["text"] for item in data["evidence"])
+        return f"Answer the question using the context.\nContext: {context}\nQuestion: {data['question']}"
+
+    async def __call__(self, packet, records, allowance):
+        if records or allowance.max_model_calls != 1:
+            raise ValueError("one evidence packet required")
+        reply = await self.transport(self.render(packet), allowance)
+        if type(reply) is not ResearchModelReply:
+            raise ValueError("typed_host_model_reply_required")
+        answer = reply.text.strip()
+        if not self._in_source(answer, json.loads(packet)["evidence"]):
+            answer = ""
+        return ReaderAssessment(answer=answer, model_calls=1,
+                                input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
+
+    @staticmethod
+    def _in_source(answer, evidence):
+        import re
+
+        needle = " ".join(answer.casefold().split()).rstrip(".!?。！？")
+        if not any(c.isalnum() for c in needle):
+            return False
+        # Do not accept a partial number or a fragment of an ASCII word.
+        pattern = r"(?<![a-z0-9])" + re.escape(needle) + r"(?![a-z0-9])"
+        return any(re.search(pattern, " ".join(row["text"].casefold().split())) for row in evidence)

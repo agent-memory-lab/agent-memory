@@ -225,3 +225,38 @@ def test_empty_search_bounded_anchor_retry_never_uses_host_evidence_ids():
         assert len(store.queries) == 4
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("proposal", "status"), [
+    ("Friday.", "answered"), ("[]", "abstained"), ("Sunday", "abstained"),
+    ("day", "abstained"), ("12", "abstained"), ("Friday holidays", "abstained"),
+])
+def test_extractive_reader_keeps_provenance_local_and_only_returns_quotes(tmp_path, proposal, status):
+    from agent_memory.retrieval.evidence_research_reader import (
+        ExtractiveEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with AgentMemory.local(tmp_path / "text.db", scope=SCOPE) as memory:
+            statement = PHRASE + " Ticket number 123."
+            key = (await memory.observe(statement)).event_id
+            reference = SourceEvidence.from_quote(key, statement)
+            sent = []
+
+            async def transport(prompt, allowance):
+                assert key not in prompt and reference.revision not in prompt
+                assert QUESTION in prompt and statement in prompt
+                sent.append(prompt)
+                return ResearchModelReply(proposal, input_tokens=len(prompt), output_tokens=3)
+
+            adapter = ExtractiveEvidenceReader(transport)
+            rt, reader = bound(adapter, grant, budget=180, count=lambda p: len(adapter.render(p)))
+            answer = await memory.answer_from_evidence(QUESTION, (((reference,),),), reader=reader)
+            assert answer.status == status and len(sent) == 1
+            assert answer.input_tokens == rt.receipts[0].counted_input == len(sent[0])
+            if status == "answered":
+                assert answer.citations == (reference,) and answer.answer == proposal
+            else:
+                assert not answer.answer and not answer.citations and answer.model_calls == 1
+
+    asyncio.run(run())

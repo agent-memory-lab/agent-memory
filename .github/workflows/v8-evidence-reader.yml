@@ -7,6 +7,7 @@ on:
       - examples/v8_evidence_answer.py
       - src/agent_memory/retrieval/minimum_evidence.py
       - src/agent_memory/model_execution.py
+      - src/agent_memory/retrieval/evidence_research_reader.py
 permissions:
   contents: read
 jobs:
@@ -44,8 +45,11 @@ jobs:
           cat "$RUNNER_TEMP/reader.json"
           python - "$RUNNER_TEMP/reader.json" <<'PY'
           import json, sys
-          rows = json.load(open(sys.argv[1]))['cases']
-          assert len(rows) == 4
+          cases = json.load(open(sys.argv[1]))['cases']
+          assert len(cases) == 4
+          rows = [case[template] for case in cases for template in ('json', 'text')]
+          for case in cases:
+              assert case['text']['minimum']['input'] < case['json']['minimum']['input']
           for row in rows:
               small, whole = row['minimum'], row['whole']
               assert small['calls'] == 1 and 0 < small['input'] == small['counted'] <= 512

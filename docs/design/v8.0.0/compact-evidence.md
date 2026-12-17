@@ -88,3 +88,7 @@ result = await memory.answer_from_evidence(
 - 此接口仅用于当前独立事件。历史、注册事实、集合穷尽及状态冲突沿用原有专用路径。默认 recall 不变。停止使用新入口即可回退。
 
 运行 `PYTHONPATH=src python examples/v8_evidence_answer.py "$FLAN_DIR"`。四个合成场景分别只允许整条事件，或允许整条与完整短引文二选一。两路使用相同 SQLite 事件及本地 FLAN，预算 512 输入和 48 输出。不截断、不作正确率推断。示例输出仅适用于合成内容。
+
+#### 小模型的原文抽取
+
+[首轮 FLAN 运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50010322193)中，最小片段四题均可发送，但三次只返回空数组。增加可选 ExtractiveEvidenceReader。宿主保留 ID、修订和坐标，仅将问题与已选原文排成文本。计数器必须使用与发送相同的 `binding.adapter.render(packet)`，计入模板。两种模板对照均要求非空且匹配一段引文，记录拒答的消耗。该检查能过滤复制的定位信息或无依据文本，不能证明语义正确、回答完整或已保留所有例外。跨证据综合、日期计算等需要其他适配器。

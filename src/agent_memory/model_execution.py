@@ -327,7 +327,7 @@ class BoundReader(_Port):
                      input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
         if not await still_available(guard, query, snapshot):
             return EvidenceAnswer("delivery_changed", **usage)
-        if reply.gaps or not reply.answer.strip():
+        if reply.gaps or reply.answer.strip() in ("", "[]", "{}", "null"):
             return EvidenceAnswer("abstained", **usage)
         # Only host-generated references to the selected input are returned.
         return EvidenceAnswer("answered", reply.answer, packet.citations, **usage)
