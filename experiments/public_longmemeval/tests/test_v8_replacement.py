@@ -26,3 +26,18 @@ def test_no_improvement_preserves_set():
     units = [unit("a", ["x"], "s", 3), unit("b", ["x"], "s", 2)]
     assert optimize("a", dict(a=5,b=5), units, dict(x=1),
                     budget=5, limit=1, anchor="a") == frozenset("a")
+
+
+def test_trace_is_opt_in_and_uses_only_pool_ordinals():
+    costs = {"private-a": 5, "private-b": 5, "private-c": 5}
+    units = [unit(["private-a"], ["x"], "secret-session", 3),
+             unit(["private-b"], ["x"], "secret-session", 2),
+             unit(["private-c"], ["y"], "other-session", 1)]
+    args = (["private-a", "private-b"], costs, units, dict(x=1, y=1))
+    trace = {}
+    assert optimize(*args, budget=10, limit=2, anchor="private-a", trace=trace) == optimize(
+        *args, budget=10, limit=2, anchor="private-a")
+    assert trace == dict(pool_size=3, budget=10, limit=2, anchor=0, initial=[0, 1],
+                         initial_score=[1, 3, -10],
+                         steps=[dict(removed=[1], added=[2], score=[2, 4, -10])],
+                         final=[0, 2], stop="no_strict_improvement")

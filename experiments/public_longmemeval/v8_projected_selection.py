@@ -38,7 +38,7 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
     if (trace["runner_sha256"] != selection.sha(Path(selection.ca.__file__))
             or run["runner_sha256"] != selection.sha(Path(selection.dev.__file__))):
         raise ValueError("retrieval runner changed")
-    rows = {}
+    rows, replacement_traces = {}, {}
     for cid in sorted(selected):
         record = records.pop(cid)
         windows = selection.dev.make_windows(record, window_mode="turn-aligned")
@@ -47,9 +47,10 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
                                      stages["reranked_exact"], stages["delivered_exact"],
                                      han_turns=han_turns, ordered_turns=ordered_turns, prefix_fill=prefix_fill)
         if replace_turns:
+            replacement_traces[cid] = {}
             rows[cid]["turn_replace"] = replacement.select(
                 queries[cid]["question"], record["sessions"], windows,
-                stages["reranked_exact"], rows[cid]["turn_ordered"])
+                stages["reranked_exact"], rows[cid]["turn_ordered"], trace=replacement_traces[cid])
         if turn_groups:
             extra = groups.select(queries[cid]["question"], record["sessions"], windows,
                                   stages["reranked_exact"])
@@ -75,7 +76,8 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
     if prefix_fill:
         frozen.update(prefix_fill=True, bm25_sha256=selection.sha(selection.public_retrieval.__file__))
     if replace_turns:
-        frozen.update(replace_turns=True, replacement_sha256=selection.sha(replacement.__file__),
+        frozen.update(replace_turns=True, replacement_traces=replacement_traces,
+                      replacement_sha256=selection.sha(replacement.__file__),
                       analyzer_sha256=selection.sha(selection.analyzer.__file__),
                       group_selector_sha256=selection.sha(groups.__file__))
     return frozen, traced, paired

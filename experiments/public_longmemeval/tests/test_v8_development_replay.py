@@ -102,7 +102,11 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
     frozen_file.write_bytes(saved)
     runner.score(root, control_profile=profile)
     assert not source.exists()
-    assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json", "loss-v2.json"}
+    assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json", "loss-v2.json", "replacement-trace.json"}
+    trace = json.loads((root / "export" / "replacement-trace.json").read_bytes())
+    assert trace["rows"] == frozen["replacement_traces"]
+    assert trace["selections_sha256"] == sha256(saved).hexdigest()
+    assert len(trace["rows"]) == 50
     for path in (root / "export").iterdir():
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))

@@ -191,6 +191,18 @@ def score(root, *, control_profile=None):
         row["case_id"]: row["replacement_transition"] for row in report["per_case"]
     }
     dev.write_new(out / "metrics.json", metrics)
+    # The oracle replays and verifies the complete blind freeze before scoring.
+    # Export only candidate ordinals and integer surrogate scores, never raw IDs.
+    trace_report = dict(schema="v8-replacement-trace/1", model_calls=0,
+                        control_sha256=frozen["control_sha256"],
+                        candidate_sha256=frozen["candidate_sha256"],
+                        projection_manifest_sha256=digest,
+                        selections_sha256=report["selections_sha256"],
+                        replacement_sha256=frozen["replacement_sha256"],
+                        rows=frozen["replacement_traces"])
+    if control_profile is not None:
+        trace_report["control_profile"] = control_profile
+    dev.write_new(out / "replacement-trace.json", trace_report)
     dev.write_new(out / "loss.json", loss)
     dev.write_new(out / "loss-v2.json", reclassify_selection_only(loss))
     print(json.dumps({"cases": loss["cases"], "first_failure": loss["first_failure"]}))
