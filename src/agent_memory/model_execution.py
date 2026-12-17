@@ -313,7 +313,7 @@ class BoundReader(_Port):
         """The bound adapter receives (canonical JSON prompt, (), allowance)."""
         from .retrieval.delivery_guard import snapshot_delivery_bundle
         from .retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence, still_available
-        from .retrieval.evidence_research_reader import ExtractiveEvidenceReader
+        from .retrieval.evidence_research_reader import ExtractiveEvidenceReader, GenerativeEvidenceReader
 
         if query.valid_at is not None or query.known_at is not None:
             raise ValueError("requires a current query")
@@ -365,6 +365,21 @@ class BoundReader(_Port):
             answer = self._binding.adapter.complete_answer(packet.prompt, answer, route.output_tokens)
             if answer is None:
                 return EvidenceAnswer("incomplete_answer", **usage)
+        if isinstance(adapter, GenerativeEvidenceReader):
+            # Preserve the complete host input provenance. Model-selected
+            # citations are a separate, unverified proposal over those spans.
+            if (len(reply.supports) != 1 or reply.supports[0].requirement_id != "answer"
+                    or not reply.supports[0].evidence_keys):
+                return EvidenceAnswer("abstained", **usage)
+            keys = reply.supports[0].evidence_keys
+            allowed = {str(i): ref for i, ref in enumerate(packet.citations, 1)}
+            if len(set(keys)) != len(keys) or any(key not in allowed for key in keys):
+                return EvidenceAnswer("abstained", **usage)
+            if not adapter.answer_fits(answer, route.output_tokens):
+                return EvidenceAnswer("incomplete_answer", **usage)
+            return EvidenceAnswer("proposed", answer, packet.citations,
+                                  reader_answer=answer, answer_source="reader",
+                                  reader_citations=tuple(allowed[key] for key in keys), **usage)
         return EvidenceAnswer("answered", answer, packet.citations, reader_answer=reply.answer,
                               answer_source="reader" if answer == reply.answer else "evidence",
                               **usage)

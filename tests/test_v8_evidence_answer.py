@@ -368,3 +368,92 @@ def test_extractive_numeric_and_final_output_budget_on_real_store(
                 assert result.answer is result.reader_answer is None and not result.citations
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply_mode", ["valid", "unknown", "duplicate", "bool", "malformed",
+                                        "duplicate_key", "empty_support", "abstain"])
+def test_generative_proposal_keeps_host_provenance_and_unverified_support(store, reply_mode):
+    from agent_memory.retrieval.evidence_research_reader import (
+        GenerativeEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            texts = ("Atlas opens Monday.", "Atlas correction: Friday, except holidays.")
+            items = []
+            for t in texts:
+                items.append(SourceEvidence.from_quote((await memory.observe(t)).event_id, t))
+            refs = tuple(items)
+            sent = []
+            answer = "Friday, but closed on holidays."
+
+            async def transport(prompt, allowance):
+                sent.append(prompt)
+                data = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+                assert {r["text"] for r in data["evidence"]} == set(texts)
+                ordinal = next(r["number"] for r in data["evidence"] if r["text"] == texts[1])
+                replies = {
+                    "valid": json.dumps({"answer": answer, "evidence": [ordinal]}),
+                    "unknown": json.dumps({"answer": answer, "evidence": [999]}),
+                    "duplicate": json.dumps({"answer": answer, "evidence": [ordinal, ordinal]}),
+                    "bool": json.dumps({"answer": answer, "evidence": [True]}),
+                    "malformed": "not JSON",
+                    "duplicate_key": '{"answer":"Friday","answer":"Monday","evidence":[1]}',
+                    "empty_support": json.dumps({"answer": answer, "evidence": []}),
+                    "abstain": '{"answer":"","evidence":[]}',
+                }
+                raw = replies[reply_mode]
+                return ResearchModelReply(raw, input_tokens=len(prompt.split()),
+                                          output_tokens=len(raw.split()))
+
+            adapter = GenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()))
+            rt, reader = bound(adapter, grant, budget=512,
+                               count=lambda s: len(adapter.render(s).split()))
+            result = await memory.answer_from_evidence(QUESTION, ((refs,),), reader=reader)
+            assert result.model_calls == 1 and len(sent) == 1
+            assert result.input_tokens == result.counted_input == len(sent[0].split())
+            assert rt.receipts[-1].outcome == "completed"
+            if reply_mode == "valid":
+                assert result.status == "proposed" and result.answer == answer
+                assert set(result.citations) == set(refs)
+                assert result.reader_citations == (refs[1],)
+            else:
+                assert result.status == "abstained" and result.answer is None
+                assert not result.citations and not result.reader_citations
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("erase_at", ["grant", "transport"])
+def test_generative_proposal_cannot_escape_source_revocation(tmp_path, erase_at):
+    from agent_memory.retrieval.evidence_research_reader import (
+        GenerativeEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with AgentMemory.local(tmp_path / "generative.db", scope=SCOPE) as memory:
+            _, ref = await notes(memory)
+            calls = []
+
+            async def authorize(*_):
+                if erase_at == "grant":
+                    await memory.forget(memory_ids=[ref.source_id], erase=True)
+                return True
+
+            async def transport(prompt, allowance):
+                calls.append(prompt)
+                await memory.forget(memory_ids=[ref.source_id], erase=True)
+                raw = '{"answer":"Friday, excluding holidays.","evidence":[1]}'
+                return ResearchModelReply(raw, input_tokens=len(prompt.split()),
+                                          output_tokens=len(raw.split()))
+
+            adapter = GenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()))
+            _, reader = bound(adapter, authorize, budget=512,
+                              count=lambda s: len(adapter.render(s).split()))
+            result = await memory.answer_from_evidence(QUESTION, (((ref,),),), reader=reader)
+            assert result.status == "delivery_changed" and not result.answer
+            assert not result.citations and not result.reader_citations
+            assert len(calls) == result.model_calls == int(erase_at == "transport")
+
+    asyncio.run(run())

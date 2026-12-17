@@ -46,6 +46,8 @@ class EvidenceAnswer:
     selector_counted_input: int | None = None
     selector_input_tokens: int | None = None
     selector_output_tokens: int | None = None
+    # Unverified model-declared support; citations still records every input span.
+    reader_citations: tuple[SourceEvidence, ...] = ()
 
     @property
     def total_model_calls(self):
