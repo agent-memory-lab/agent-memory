@@ -3,6 +3,7 @@ on:
   push:
     branches: [codex/v8-development-loss-replay]
     paths:
+      - '.github/workflows/v8-development-loss-replay.yml'
       - 'src/**'
       - 'experiments/public_longmemeval/**'
       - '!experiments/public_longmemeval/v8_e5*.py'
@@ -50,6 +51,12 @@ jobs:
           python -m experiments.public_longmemeval.download_full
           mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8/source.tmp"
           python -m experiments.public_longmemeval.v8_development_replay score "$RUNNER_TEMP/v8" --control-profile r11-v2
+      - name: Require every sanitized evaluation export
+        run: |
+          set -eu
+          for name in metrics.json loss.json loss-v2.json replacement-trace.json; do
+            test -s "$RUNNER_TEMP/v8/export/$name"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: v8-r11-v2-development-loss-${{ github.sha }}
@@ -57,6 +64,7 @@ jobs:
             ${{ runner.temp }}/v8/export/metrics.json
             ${{ runner.temp }}/v8/export/loss.json
             ${{ runner.temp }}/v8/export/loss-v2.json
+            ${{ runner.temp }}/v8/export/replacement-trace.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
