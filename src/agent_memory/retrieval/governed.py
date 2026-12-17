@@ -218,6 +218,10 @@ class GovernedRecallPipeline:
         )
         if self._candidate_token_budget is not None:
             metadata["candidate_token_budget"] = self._candidate_token_budget
+            metadata["effective_candidate_limits"] = {
+                plugin.manifest.name: min(candidate_limit, plugin.context.resource_limits.max_candidates)
+                for plugin in self._plugins
+            }
         if rank_trace is not None:
             metadata["pair_rerank"] = asdict(rank_trace)
         return replace(packed.bundle, retrieval_metadata=metadata)

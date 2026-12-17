@@ -94,3 +94,75 @@ def test_native_sqlite_candidate_wave_stays_fixed_and_delivery_rechecks(tmp_path
             await loader.close()
 
     asyncio.run(run())
+
+
+
+@pytest.mark.parametrize(("configured", "host_limit", "expected"), [
+    (8, 32, 8), (16, 32, 16), (16, 12, 12),
+])
+def test_native_hybrid_saturated_plugin_limits(tmp_path, configured, host_limit, expected):
+    """The native loader must honor both advertised and host capacity."""
+    from test_v8_sqlite_semantic import Encoder, SPEC
+    from agent_memory.retrieval.sqlite_semantic import SQLiteSemanticIndex
+
+    class UniformEncoder(Encoder):
+        async def embed(self, texts):
+            return [(1, 0)] * len(texts)
+
+    async def run():
+        db = tmp_path / "saturated.db"
+        repo = SQLiteMemoryRepository(db)
+        async with AgentMemory.local(db, scope=SCOPE) as memory:
+            docs = {}
+            for i in range(24):
+                content = f"Atlas schedule note {i}."
+                docs[(await memory.remember(content)).event_id] = content
+        index = SQLiteSemanticIndex(repo, SCOPE, SPEC, "candidate-audit")
+        await index.initialize()
+        encoder = UniformEncoder()
+        assert await index.index_events(docs, encoder) == 24
+        loader = PluginLoader(core_version="0.1.0")
+        index.register_retrievers(loader, encoder, max_candidates=configured)
+        try:
+            for name in ("scoped-lexical", "semantic-vector"):
+                await loader.load(name, PluginKind.RETRIEVER, PluginContext(
+                    scope=SCOPE, resource_limits=PluginResourceLimits(max_candidates=host_limit),
+                    request_id=name,
+                ))
+            adaptive = AdaptiveRetriever(loader.loaded, TrustedResolver(), max_candidates=64)
+            pipeline = adaptive.as_recall_pipeline(
+                needs=RetrievalNeeds(primary="hybrid", candidate_token_budget=2048))
+            async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                for limit, budget in ((1, 64), (8, 1024)):
+                    bundle = await memory.recall("Atlas", limit=limit, token_budget=budget)
+                    meta = bundle.retrieval_metadata
+                    assert meta["delivery_guard"]["status"] == "validated"
+                    assert meta["candidate_limit"] == 32
+                    assert meta["effective_candidate_limits"] == {
+                        "scoped-lexical": expected, "semantic-vector": expected,
+                    }
+                    assert {r["name"]: r["candidate_count"] for r in meta["retrievers"]} == {
+                        "scoped-lexical": expected, "semantic-vector": expected,
+                    }
+                    assert len(bundle.relevant_memories) <= limit
+                    assert bundle.token_estimate <= budget
+                victim = bundle.relevant_memories[0].id
+                await memory.forget(memory_ids=[victim], erase=True)
+                fresh = await memory.recall("Atlas", limit=8, token_budget=1024)
+                assert victim not in {m.id for m in fresh.relevant_memories}
+                assert all(victim not in c.source_event_ids for c in fresh.citations)
+        finally:
+            await loader.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("value", [True, 0, 101, 16.0])
+def test_builtin_retriever_candidate_capacity_is_bounded(value):
+    from agent_memory.retrieval.retriever_plugin import ScopedLexicalRetrieverPlugin
+    from agent_memory.retrieval.semantic import SemanticRetrieverPlugin
+
+    with pytest.raises(ValueError, match="max_candidates"):
+        ScopedLexicalRetrieverPlugin(None, max_candidates=value)
+    with pytest.raises(ValueError, match="max_candidates"):
+        SemanticRetrieverPlugin(None, None, max_candidates=value)
