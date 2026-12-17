@@ -298,3 +298,68 @@ def test_qualified_output_overflow_has_no_partial_answer(tmp_path):
             assert len(rt.receipts) == result.model_calls == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("proposal", "source", "expected"), [
+    ("12", "12.5", False), ("12", "-12", False),
+    ("3", "1e-3", False), ("25", "25%", False),
+    ("3", "3:30", False), ("50", "50/100", False),
+    ("234", "1,234", False), ("12", "读数为12.5。", False),
+    ("１２", "１２．５", False), ("12", "−12", False),
+    ("2026-12", "2026-12-17", False), ("12", "€12", False),
+    ("25", "25 %", False), ("5", ".5", False),
+    ("234", "1 234", False), ("٢٥", "٢٥٪", False),
+    ("12", "12kg", False), ("12.5", "Atlas is 12.5.", True),
+    ("-12", "Atlas is -12.", True), ("1e-3", "Atlas is 1e-3.", True),
+    ("25%", "Atlas is 25%.", True), ("3:30", "Atlas opens at 3:30.", True),
+    ("12.", "Atlas is 12.", True), ("Friday.", "Atlas opens Friday.", True),
+    ("周五", "周五开放。", True), ("day", "Friday", False),
+    ("12", "12.5 or 12.", True), ("2026-12-17", "2026-12-17.", True),
+    ("12 kg", "12 kg", True), ("12", "12, 13", True),
+    ("٢٥٪", "٢٥٪", True), ("12 kg", "12 kg or 12.5 kg", True),
+])
+def test_extractive_numeric_literal_boundaries(proposal, source, expected):
+    from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
+
+    assert ExtractiveEvidenceReader._in_source(proposal, [{"text": source}]) is expected
+
+
+@pytest.mark.parametrize(("source", "proposal", "cost", "expected"), [
+    ("Atlas value is 12.5.", "12", 1, "abstained"),
+    ("Atlas value is 12.5.", "12.5", 3, "answered"),
+    ("Atlas value is -12.", "12", 1, "abstained"),
+    ("Atlas value is 25%.", "25", 1, "abstained"),
+    ("Atlas value is green.", "green", 32, "answered"),
+    ("Atlas value is green.", "green", 33, "incomplete_answer"),
+])
+def test_extractive_numeric_and_final_output_budget_on_real_store(
+    store, source, proposal, cost, expected,
+):
+    from agent_memory.retrieval.evidence_research_reader import (
+        ExtractiveEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            key = (await memory.observe(source)).event_id
+            ref = SourceEvidence.from_quote(key, source)
+
+            async def transport(prompt, allowance):
+                assert source in prompt and allowance.max_output_tokens == 32
+                # Unknown provider usage must not bypass the local output cap.
+                return ResearchModelReply(proposal, input_tokens=len(prompt))
+
+            adapter = ExtractiveEvidenceReader(transport, count_output=lambda _: cost)
+            rt, reader = bound(adapter, grant, count=lambda p: len(adapter.render(p)))
+            result = await memory.answer_from_evidence("Atlas", (((ref,),),), reader=reader)
+            assert result.status == expected
+            assert result.model_calls == len(rt.receipts) == 1
+            assert result.output_tokens is None
+            if expected == "answered":
+                assert result.answer == proposal and result.citations == (ref,)
+            else:
+                assert result.answer is result.reader_answer is None and not result.citations
+
+    asyncio.run(run())
+

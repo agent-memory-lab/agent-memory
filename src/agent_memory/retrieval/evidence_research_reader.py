@@ -112,6 +112,15 @@ class BoundedJsonResearchReader:
         )
 
 
+# Unicode decimal digits; conservative, locale-independent literal boundaries.
+# A standalone number followed by sentence punctuation is not a decimal.
+_NUMERIC_LITERAL = re.compile(
+    r"(?:[+\-−＋－±$€£¥￥]\s*)?(?:[.,．٫]\d+|\d+)"
+    r"(?:(?:[.,．，٫٬:/：／\-−–—]\d+)|(?:e[+\-−＋－]?\d+)|(?: \d{3}(?!\d)))*"
+    r"(?:\s?[%％٪‰])?"
+)
+
+
 class ExtractiveEvidenceReader:
     """Text-only adapter for answer_from_evidence. Host retains all source locators.
 
@@ -148,8 +157,9 @@ class ExtractiveEvidenceReader:
         quotes = [item["text"] for item in json.loads(packet)["evidence"]]
         if (len(quotes) == 1 and not has_qualifier(quotes[0])
                 and not re.search(r"除外|仅限|禁止|不得|不含|未获|不允许|[’']t\b", quotes[0])):
-            return proposal
-        text = "\n".join(quotes)
+            text = proposal
+        else:
+            text = "\n".join(quotes)
         if len(text.encode()) > 8192:
             return None
         tokens = self.count_output(text)
@@ -162,6 +172,16 @@ class ExtractiveEvidenceReader:
         needle = " ".join(answer.casefold().split()).rstrip(".!?。！？")
         if not any(c.isalnum() for c in needle):
             return False
-        # Do not accept a partial number or a fragment of an ASCII word.
-        pattern = r"(?<![a-z0-9])" + re.escape(needle) + r"(?![a-z0-9])"
-        return any(re.search(pattern, " ".join(row["text"].casefold().split())) for row in evidence)
+        # A match must contain every numeric lexeme that it overlaps. This
+        # rejects partial decimals, signs, ratios, times, dates and percentages;
+        # it does not infer the meaning or required units of a value.
+        pattern = re.compile(r"(?<![a-z0-9])" + re.escape(needle) + r"(?![a-z0-9])")
+        for row in evidence:
+            source = " ".join(row["text"].casefold().split())
+            spans = tuple(match.span() for match in _NUMERIC_LITERAL.finditer(source))
+            for match in pattern.finditer(source):
+                start, end = match.span()
+                if all(right <= start or left >= end or (start <= left and right <= end)
+                       for left, right in spans):
+                    return True
+        return False
