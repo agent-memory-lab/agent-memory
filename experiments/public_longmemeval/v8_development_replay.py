@@ -24,7 +24,7 @@ SOURCE = "source.tmp"
 IDS = "development.case-ids.json"
 OPTIONS = dict(prefix_fill=True, turn_groups=True, han_turns=True, ordered_turns=True, replace_turns=True)
 ARMS = {"turn_refill", "turn_prefix", "rank", "turn", "user_turn", "guarded", "excerpts", "turn_han", "turn_ordered",
-        "turn_han_ordered", "complete_turn", "complete_turn_first", "turn_replace"}
+        "turn_han_ordered", "complete_turn", "complete_turn_first", "turn_replace", "turn_replace_guarded"}
 
 
 def selected_records(raw, ids):
@@ -185,7 +185,7 @@ def score(root, *, control_profile=None):
     metrics["vs_turn_deltas"] = {
         arm: {row["case_id"]: row["scores"][arm]["full"] - row["scores"]["turn"]["full"]
               for row in report["per_case"]}
-        for arm in ("turn_refill", "turn_prefix", "turn_replace")
+        for arm in ("turn_refill", "turn_prefix", "turn_replace", "turn_replace_guarded")
     }
     metrics["replacement_transitions"] = {
         row["case_id"]: row["replacement_transition"] for row in report["per_case"]
@@ -193,6 +193,8 @@ def score(root, *, control_profile=None):
     metrics["replacement_step_attribution"] = {
         row["case_id"]: row["replacement_step_attribution"] for row in report["per_case"]
     }
+    for name in ("guarded_replacement_transition", "guarded_replacement_step_attribution"):
+        metrics[name] = {row["case_id"]: row[name] for row in report["per_case"]}
     dev.write_new(out / "metrics.json", metrics)
     # The oracle replays and verifies the complete blind freeze before scoring.
     # Export only candidate ordinals and integer surrogate scores, never raw IDs.
@@ -202,7 +204,7 @@ def score(root, *, control_profile=None):
                         projection_manifest_sha256=digest,
                         selections_sha256=report["selections_sha256"],
                         replacement_sha256=frozen["replacement_sha256"],
-                        rows=frozen["replacement_traces"])
+                        rows=frozen["replacement_traces"], guarded_rows=frozen["guarded_replacement_traces"])
     if control_profile is not None:
         trace_report["control_profile"] = control_profile
     dev.write_new(out / "replacement-trace.json", trace_report)

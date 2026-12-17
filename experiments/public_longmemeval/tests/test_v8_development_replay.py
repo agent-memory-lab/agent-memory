@@ -105,6 +105,10 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
     assert {p.name for p in (root / "export").iterdir()} == {"metrics.json", "loss.json", "loss-v2.json", "replacement-trace.json"}
     trace = json.loads((root / "export" / "replacement-trace.json").read_bytes())
     assert trace["rows"] == frozen["replacement_traces"]
+    assert trace["guarded_rows"] == frozen["guarded_replacement_traces"]
+    for row in trace["guarded_rows"].values():
+        assert set(row["protected"]) <= set(row["initial"]) & set(row["final"])
+        assert all(not set(row["protected"]) & set(step["removed"]) for step in row["steps"])
     assert trace["selections_sha256"] == sha256(saved).hexdigest()
     assert len(trace["rows"]) == 50
     metrics = json.loads((root / "export" / "metrics.json").read_bytes())
@@ -117,6 +121,12 @@ def test_fifty_synthetic_cases_and_scrubbed_outputs(tmp_path, monkeypatch, profi
             + metrics["replacement_transitions"][cid]["lost_full_to_absent"])
         assert row["initially_full_ever_lost"] == (
             row["initially_full_lost_then_restored"] + row["initially_full_finally_lost"])
+    assert len(metrics["guarded_replacement_transition"]) == 44
+    for cid, row in metrics["guarded_replacement_step_attribution"].items():
+        assert len(row["steps"]) == len(trace["guarded_rows"][cid]["steps"])
+        transition = metrics["guarded_replacement_transition"][cid]
+        assert row["initially_full_finally_lost"] == (
+            transition["lost_full_to_partial"] + transition["lost_full_to_absent"])
     for path in (root / "export").iterdir():
         encoded = path.read_bytes()
         assert all(s not in encoded for s in (b"Canary", b"sensitive-source", b"synthetic-", b"cluster-"))

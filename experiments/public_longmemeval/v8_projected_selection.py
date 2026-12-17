@@ -38,7 +38,7 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
     if (trace["runner_sha256"] != selection.sha(Path(selection.ca.__file__))
             or run["runner_sha256"] != selection.sha(Path(selection.dev.__file__))):
         raise ValueError("retrieval runner changed")
-    rows, replacement_traces = {}, {}
+    rows, replacement_traces, guarded_traces = {}, {}, {}
     for cid in sorted(selected):
         record = records.pop(cid)
         windows = selection.dev.make_windows(record, window_mode="turn-aligned")
@@ -51,6 +51,11 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
             rows[cid]["turn_replace"] = replacement.select(
                 queries[cid]["question"], record["sessions"], windows,
                 stages["reranked_exact"], rows[cid]["turn_ordered"], trace=replacement_traces[cid])
+            guarded_traces[cid] = {}
+            rows[cid]["turn_replace_guarded"] = replacement.select(
+                queries[cid]["question"], record["sessions"], windows,
+                stages["reranked_exact"], rows[cid]["turn_ordered"],
+                trace=guarded_traces[cid], guarded=True)
         if turn_groups:
             extra = groups.select(queries[cid]["question"], record["sessions"], windows,
                                   stages["reranked_exact"])
@@ -77,6 +82,7 @@ def freeze_projected(root, candidates, matched, *, manifest_sha256, han_turns=Fa
         frozen.update(prefix_fill=True, bm25_sha256=selection.sha(selection.public_retrieval.__file__))
     if replace_turns:
         frozen.update(replace_turns=True, replacement_traces=replacement_traces,
+                      guarded_replacement_traces=guarded_traces,
                       replacement_sha256=selection.sha(replacement.__file__),
                       analyzer_sha256=selection.sha(selection.analyzer.__file__),
                       group_selector_sha256=selection.sha(groups.__file__))

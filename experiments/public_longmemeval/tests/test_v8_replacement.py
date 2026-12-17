@@ -41,3 +41,37 @@ def test_trace_is_opt_in_and_uses_only_pool_ordinals():
                          initial_score=[1, 3, -10],
                          steps=[dict(removed=[1], added=[2], score=[2, 4, -10])],
                          final=[0, 2], stop="no_strict_improvement")
+
+
+def test_guarded_replacement_does_not_evict_protected_complete_support():
+    units = [unit("a", ["x"], "s", 3), unit("b", ["x"], "s", 2),
+             unit("c", ["y"], "t", 1)]
+    costs = dict(a=5, b=5, c=5)
+    trace = {}
+    assert optimize("ab", costs, units, dict(x=1, y=1), budget=10, limit=2,
+                    anchor="a", protected={"b"}, trace=trace) == frozenset("ab")
+    assert trace["protected"] == [1] and not trace["steps"]
+
+
+def test_guarded_support_uses_complete_topic_turns_and_qualifier_in_same_session():
+    from experiments.public_longmemeval.public_retrieval import BlindSession
+    from experiments.public_longmemeval.v8_replacement import protected_baseline
+
+    turns = [BlindSession("t1", "2025-01-01", "Atlas opens Monday."),
+             BlindSession("t2", "2025-01-01", "Correction: Friday, except holidays."),
+             BlindSession("t3", "2025-01-01", "Unrelated filing."),
+             BlindSession("t4", "2025-01-01", "Other office closed."),
+             BlindSession("t5", "2025-01-01", "Atlas moved.")]
+    groups = dict(t1=("a", "b"), t2=("c",), t3=("d",), t4=("e",), t5=("f", "g"))
+    windows = {key: {"session_id": "s" if key in "abcd" else "other"} for key in "abcdefg"}
+    base = frozenset("abcdef")
+    # t5 is partial; it cannot create new support or enlarge the pin set.
+    assert protected_baseline(base, turns, groups, windows, "When does Atlas open?") == frozenset("abc")
+    assert protected_baseline(base, turns, groups, windows, "When?") == base
+
+
+def test_protection_rejects_windows_outside_initial_delivery():
+    import pytest
+
+    with pytest.raises(ValueError, match="protected window absent"):
+        optimize("a", dict(a=1, b=1), [], {}, budget=2, limit=2, protected={"b"})

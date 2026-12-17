@@ -168,13 +168,16 @@ def replacement_step_attribution(trace, pool, windows, labels, before, after):
     chosen = ids(trace["initial"])
     if chosen != endpoint(before):
         raise ValueError("replacement initial delivery changed")
+    protected = ids(trace.get("protected", []))
+    if not protected <= chosen:
+        raise ValueError("protected window absent from baseline")
     hits = coverage(chosen)
     initial = {i for i, (h, n) in enumerate(hits) if h == n}
     ever_lost = set()
     steps = []
     for step in trace["steps"]:
         removed, added = ids(step["removed"]), ids(step["added"])
-        if not removed <= chosen or added & chosen or not added:
+        if not removed <= chosen or removed & protected or added & chosen or not added:
             raise ValueError("invalid replacement move")
         chosen = (chosen - removed) | added
         next_hits = coverage(chosen)
@@ -222,7 +225,7 @@ def score_cases(frozen, traced, paired, records, labels, gold, clusters):
         scores, replacement_hits = {}, {}
         for name, row in arms.items():
             hits = native if name == "native" else ca.original_turn_hits(row["window_spans"], windows, turns)
-            if name in ("turn_ordered", "turn_replace"):
+            if name in ("turn_ordered", "turn_replace", "turn_replace_guarded"):
                 replacement_hits[name] = hits
             scores[name] = dict(full=sum(h == n for h, n in hits), tokens=row["estimated_content_tokens"],
                                 recall=len(answer_ids.intersection(row["ranking"])) / len(answer_ids))
@@ -241,6 +244,12 @@ def score_cases(frozen, traced, paired, records, labels, gold, clusters):
                 cases[-1]["replacement_step_attribution"] = replacement_step_attribution(
                     frozen["replacement_traces"][cid], stages["reranked_exact"], windows, turns,
                     arms["turn_ordered"]["window_spans"], arms["turn_replace"]["window_spans"])
+        if "turn_replace_guarded" in replacement_hits:
+            cases[-1]["guarded_replacement_transition"] = turn_transitions(
+                replacement_hits["turn_ordered"], replacement_hits["turn_replace_guarded"])
+            cases[-1]["guarded_replacement_step_attribution"] = replacement_step_attribution(
+                frozen["guarded_replacement_traces"][cid], stages["reranked_exact"], windows, turns,
+                arms["turn_ordered"]["window_spans"], arms["turn_replace_guarded"]["window_spans"])
         if frozen.get("ordered_turns"):
             order = order_diagnostics(frozen["rows"][cid], windows, turns)
             for arm, counts in order.items():
@@ -264,8 +273,12 @@ def summarize(cases, clusters):
         stats = dict(turns=sum(r["full"] for r in values), case_macro=sum(full) / len(cases),
                      mean_estimated_tokens=sum(r["tokens"] for r in values) / len(cases),
                      all_full_cases=full.count(1), session_recall=sum(r["recall"] for r in values) / len(cases))
-        bases = ("native", "bm25", "turn_ordered") if name == "turn_replace" else (
-            ("native", "bm25", "turn") if name in ("turn_refill", "turn_prefix") else ("native", "bm25"))
+        if name == "turn_replace_guarded":
+            bases = ("native", "bm25", "turn_ordered", "turn_replace")
+        elif name == "turn_replace":
+            bases = ("native", "bm25", "turn_ordered")
+        else:
+            bases = ("native", "bm25", "turn") if name in ("turn_refill", "turn_prefix") else ("native", "bm25")
         for base in bases:
             if name == base:
                 continue
