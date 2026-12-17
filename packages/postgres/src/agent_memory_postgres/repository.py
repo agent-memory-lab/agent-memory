@@ -1702,6 +1702,18 @@ class PostgresMemoryRepository:
         async with serving_write(self) as uow:
             return await self._forget_on_connection(uow.connection, request)
 
+    async def guarded_forget_block(self, request: ForgetRequest) -> ForgetResult:
+        from agent_memory.operations.block_forget import POSTGRES_BLOCK_LOOKUP, block_parameters
+        from agent_memory.operations.restore_readiness import serving_write
+
+        params = block_parameters(request)
+        async with serving_write(self) as uow:
+            await admission.lock_scope(uow.connection, request.scope)
+            cursor = await uow.connection.execute(POSTGRES_BLOCK_LOOKUP, params)
+            if await cursor.fetchone() is None:
+                return ForgetResult(0, 0, 0, request.mode)
+            return await self._forget_on_connection(uow.connection, request)
+
     async def _artifact_dependency_rows(
         self, connection, scope, identities=None, *, tombstones=False, lock=False
     ):
