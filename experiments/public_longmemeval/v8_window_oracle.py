@@ -111,6 +111,29 @@ def audit(prepared, candidates, matched, data, selections, *, freeze_selections=
                 selections_sha256=selected_hash, **result)
 
 
+def turn_transitions(before, after):
+    """Count identity-aligned label transitions, not just net coverage.
+
+    Both lists must come from original_turn_hits over the same ordered labels.
+    Export counts only; no source IDs, spans, text, or evaluator labels.
+    """
+    counts = dict(retained_full=0, lost_full_to_partial=0, lost_full_to_absent=0,
+                  gained_full_from_partial=0, gained_full_from_absent=0, neither_full=0)
+    for (h, n), (j, m) in zip(before, after, strict=True):
+        if n != m or not (0 <= h <= n and 0 <= j <= n and n > 0):
+            raise ValueError("unaligned turn coverage")
+        if h == n and j == n:
+            key = "retained_full"
+        elif h == n:
+            key = "lost_full_to_partial" if j else "lost_full_to_absent"
+        elif j == n:
+            key = "gained_full_from_partial" if h else "gained_full_from_absent"
+        else:
+            key = "neither_full"
+        counts[key] += 1
+    return counts
+
+
 def score_cases(frozen, traced, paired, records, labels, gold, clusters):
     """Shared evaluator-only metric core for legacy and projected data."""
     selected = set(frozen["rows"])
@@ -138,15 +161,24 @@ def score_cases(frozen, traced, paired, records, labels, gold, clusters):
         arms = {"native": paired[cid, dev.ARMS[1]], "bm25": paired[cid, dev.ARMS[0]]}
         for name, spans in frozen["rows"][cid].items():
             arms[name] = delivery(spans, windows)
-        scores = {}
+        scores, replacement_hits = {}, {}
         for name, row in arms.items():
             hits = native if name == "native" else ca.original_turn_hits(row["window_spans"], windows, turns)
+            if name in ("turn_ordered", "turn_replace"):
+                replacement_hits[name] = hits
             scores[name] = dict(full=sum(h == n for h, n in hits), tokens=row["estimated_content_tokens"],
                                 recall=len(answer_ids.intersection(row["ranking"])) / len(answer_ids))
         cases.append(dict(case_id=cid, question_type=gold[cid]["question_type"], outcome=outcome,
                           turns=total, candidate_full=available, whole_window_max=maximum,
                           required_windows=items_needed, required_tokens=tokens,
                           native_partial=sum(0 < h < n for h, n in native), scores=scores))
+        if "turn_replace" in replacement_hits:
+            transition = turn_transitions(replacement_hits["turn_ordered"], replacement_hits["turn_replace"])
+            before = set(arms["turn_ordered"]["window_spans"])
+            after = set(arms["turn_replace"]["window_spans"])
+            transition.update(windows_removed=len(before - after), windows_added=len(after - before),
+                              windows_retained=len(before & after))
+            cases[-1]["replacement_transition"] = transition
         if frozen.get("ordered_turns"):
             order = order_diagnostics(frozen["rows"][cid], windows, turns)
             for arm, counts in order.items():

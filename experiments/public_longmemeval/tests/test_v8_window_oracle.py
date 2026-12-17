@@ -130,6 +130,22 @@ class SelectionTests(unittest.TestCase):
 
 
 class WindowOracleTests(unittest.TestCase):
+    def test_turn_transitions_distinguish_hidden_swaps_and_partial_loss(self):
+        before = [(4, 4), (4, 4), (4, 4), (1, 4), (0, 4), (1, 4)]
+        after = [(4, 4), (2, 4), (0, 4), (4, 4), (4, 4), (0, 4)]
+        self.assertEqual(oracle.turn_transitions(before, after), dict(
+            retained_full=1, lost_full_to_partial=1, lost_full_to_absent=1,
+            gained_full_from_partial=1, gained_full_from_absent=1, neither_full=1))
+
+    def test_turn_transitions_reject_misaligned_lengths_and_coordinates(self):
+        for before, after in (
+            ([(1, 2)], []), ([(1, 2)], [(3, 3)]),
+            ([(3, 2)], [(1, 2)]), ([(0, 0)], [(0, 0)]),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(ValueError):
+                oracle.turn_transitions(before, after)
+
+
     def test_shared_sources_clustered_and_case_weights_equal(self):
         cases = [dict(case_id=i, turns=n, candidate_full=n, whole_window_max=n,
                       scores={k: dict(full=h, recall=1, tokens=5)

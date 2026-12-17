@@ -187,6 +187,9 @@ def score(root, *, control_profile=None):
               for row in report["per_case"]}
         for arm in ("turn_refill", "turn_prefix", "turn_replace")
     }
+    metrics["replacement_transitions"] = {
+        row["case_id"]: row["replacement_transition"] for row in report["per_case"]
+    }
     dev.write_new(out / "metrics.json", metrics)
     dev.write_new(out / "loss.json", loss)
     dev.write_new(out / "loss-v2.json", reclassify_selection_only(loss))
