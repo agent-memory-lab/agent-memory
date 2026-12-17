@@ -4,12 +4,13 @@ Each premise requires one complete alternative. Every span in that alternative
 is mandatory, including any qualifications. No independent truth inference.
 """
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 
-from ..domain import MemoryBundle, MemoryKind, canonical_json
-from .delivery_guard import require_validated_delivery
+from ..domain import MemoryBundle, MemoryKind, MemoryQuery, canonical_json
+from .delivery_guard import require_validated_delivery, snapshot_delivery_bundle
 from .evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence, complete_source_metadata_matches
 
 Alternative = tuple[SourceEvidence, ...]
@@ -32,20 +33,52 @@ def _sources(bundle):
     require_validated_delivery(bundle)
     if (bundle.current_state or bundle.episodes or bundle.procedures
             or bundle.retrieval_metadata.get("packing_dependency_groups")):
-        raise ValueError("requires independent whole events")
-    sources = {}
-    citations = {c.memory_id: c.source_event_ids for c in bundle.citations}
-    if len(citations) != len(bundle.citations):
+        raise ValueError("requires independent events")
+    if (len(bundle.relevant_memories) > 256
+            or any(c.source_event_ids != (c.memory_id,) for c in bundle.citations)
+            or Counter(c.memory_id for c in bundle.citations)
+            != Counter(m.id for m in bundle.relevant_memories)):
         raise ValueError("ambiguous citations")
+    grouped = {}
     for item in sorted(bundle.relevant_memories, key=lambda m: (m.occurred_at, m.id)):
+        meta = item.metadata
         if (len(item.text) > MAX_SOURCE_WINDOW_CHARS or len(item.id) > 256
-                or item.id in sources or item.kind is not MemoryKind.EVENT
-                or citations.get(item.id) != (item.id,) or item.metadata.get("excerpt")
-                or item.metadata.get("context_only") or not complete_source_metadata_matches(item)
-                or ("source_span" in item.metadata and SourceEvidence.from_item(item) is None)):
-            raise ValueError("expected uniquely cited complete event")
-        sources[item.id] = (len(sources), sha256(item.text.encode()).hexdigest(), item.text)
-    return sources
+                or item.kind is not MemoryKind.EVENT or meta.get("context_only")):
+            raise ValueError("expected cited event")
+        if meta.get("excerpt"):
+            proof = SourceEvidence.for_stored_event(item)
+            if (proof is None or not proof.indexed_identity(meta)
+                    or tuple(meta.get("source_event_ids", ())) != (item.id,)):
+                raise ValueError("unbound event window")
+            revision, size, offset = proof.revision, proof.source_chars, proof.span.start
+        else:
+            if (not complete_source_metadata_matches(item)
+                    or ("source_span" in meta and SourceEvidence.from_item(item) is None)):
+                raise ValueError("invalid whole event")
+            revision, size, offset = sha256(item.text.encode()).hexdigest(), len(item.text), 0
+        identity = revision, size, item.occurred_at, bool(meta.get("excerpt"))
+        prior, windows = grouped.setdefault(item.id, (identity, []))
+        if prior != identity or (windows and not meta.get("excerpt")):
+            raise ValueError("inconsistent source windows")
+        windows.append((offset, item.text))
+
+    # Only allocate bytes actually delivered. A source can be much larger than
+    # its windows. Give each disconnected run its own index to preserve gaps.
+    events, sources = [], {}
+    for key, ((revision, size, _, _), windows) in grouped.items():
+        runs = []
+        for start, text in sorted(windows):
+            if not runs or start > runs[-1][0] + len(runs[-1][1]):
+                runs.append((start, text))
+                continue
+            left, previous = runs[-1]
+            overlap = previous[start - left:start - left + len(text)]
+            if not text.startswith(overlap):
+                raise ValueError("conflicting window text")
+            runs[-1] = left, previous + text[len(overlap):]
+        sources[key] = revision, size, range(len(events), len(events) + len(runs))
+        events.extend((key, revision, start, text) for start, text in runs)
+    return sources, events
 
 
 def _union(intervals):
@@ -75,8 +108,7 @@ def minimum_evidence(
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError("invalid evidence limit")
     _bounded(premises, 16)
-    sources = _sources(bundle)
-    events = tuple(sources.items())
+    sources, events = _sources(bundle)
     plans = {()}
     work = 0
     for premise in premises:
@@ -89,8 +121,12 @@ def minimum_evidence(
                 if type(ref) is not SourceEvidence or ref.revision is None:
                     raise ValueError("expected revision-bound evidence")
                 source = sources.get(ref.source_id)
-                if source and source[1] == ref.revision and len(source[2]) == ref.source_chars:
-                    spans.append((source[0], ref.span.start, ref.span.end))
+                if source and source[:2] == (ref.revision, ref.source_chars):
+                    for index in source[2]:
+                        _, _, offset, text = events[index]
+                        if offset <= ref.span.start and ref.span.end <= offset + len(text):
+                            spans.append((index, ref.span.start, ref.span.end))
+                            break
             if len(spans) == len(option):
                 options.add(_union(spans))
         if not options:
@@ -108,9 +144,9 @@ def minimum_evidence(
             continue
         evidence = []
         for index, start, end in plan:
-            key, (_, revision, text) = events[index]
+            key, revision, offset, text = events[index]
             evidence.append(dict(id=key, revision=revision, start=start, end=end,
-                                 text=text[start:end]))
+                                 text=text[start - offset:end - offset]))
         prompt = canonical_json(dict(question=question, evidence=evidence))
         tokens = count_input(prompt)
         if type(tokens) is not int or tokens <= 0:
@@ -121,3 +157,22 @@ def minimum_evidence(
     if best is None:
         return EvidencePacket("over_budget")
     return EvidencePacket("covered", best[1], best[0][0])
+
+
+async def guarded_minimum_evidence(
+    repository, query: MemoryQuery, bundle: MemoryBundle, premises: tuple[Premise, ...],
+    **limits,
+) -> EvidencePacket:
+    """Recheck the entire snapshot after local counting, immediately before handoff."""
+    if query.valid_at is not None or query.known_at is not None:
+        raise ValueError("requires a current query")
+    snapshot = snapshot_delivery_bundle(bundle)
+    packet = minimum_evidence(snapshot, query.text, premises, **limits)
+    if packet.status != "covered":
+        return packet
+    fresh = await repository.guard_retrieval_delivery(query, snapshot)
+    require_validated_delivery(fresh)
+    if (fresh.relevant_memories != snapshot.relevant_memories
+            or fresh.citations != snapshot.citations):
+        return EvidencePacket("delivery_changed")
+    return packet

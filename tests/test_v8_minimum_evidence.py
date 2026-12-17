@@ -143,3 +143,99 @@ def test_prepacked_budget_loss_is_not_reader_infeasibility():
     assert lost.status == "missing_premise" and lost.prompt is None
     assert kept.status == "covered" and kept.input_tokens <= 256
     assert json.loads(kept.prompt)["evidence"][0]["text"] == phrase
+
+
+def windows(text, *ranges):
+    bundle = fixture(text)
+    item, = bundle.relevant_memories
+    items = []
+    for a, b in ranges:
+        ref = source("0", text, a, b)
+        chunk = sha256(json.dumps(["events", "0", ref.revision, a, b]).encode()).hexdigest()
+        items.append(replace(item, text=text[a:b], metadata={
+            **item.metadata, "excerpt": True, "source_span": ref.span.to_metadata(),
+            "source_revision": ref.revision, "source_chars": len(text), "lexical_chunk_id": chunk,
+        }))
+    return replace(bundle, relevant_memories=tuple(items), citations=bundle.citations * len(items))
+
+
+def test_cross_window_quote_preserves_absolute_coordinates_and_gaps():
+    text = "背景。仅周五开放，节假日除外。尾注"
+    needs = (((source("0", text, 3, 15),),),)
+    expected = solve(fixture(text), needs)
+    assert expected.status == "covered"
+    for start in (6, 9):
+        assert solve(windows(text, (start, 16), (2, 9), (4, 6)), needs) == expected
+    gap = solve(windows(text, (2, 9), (10, 16)), needs)
+    assert gap.status == "missing_premise" and gap.prompt is None
+
+
+def test_conflicting_or_unbound_windows_fail_closed():
+    text = "Friday only except holidays"
+    bundle = windows(text, (0, 12), (8, 22))
+    first, second = bundle.relevant_memories
+    other = windows(text.upper(), (8, 22)).relevant_memories[0]
+    for bad in (other, replace(second, text="!" + second.text[1:]),
+                replace(second, metadata={**second.metadata, "lexical_chunk_id": "bad"})):
+        with pytest.raises(ValueError):
+            solve(replace(bundle, relevant_memories=(first, bad)), (((source("0", text, 0, 18),),),))
+
+
+def test_native_long_event_recheck_after_counting(tmp_path):
+    from agent_memory.domain import MemoryQuery
+    from agent_memory.retrieval.minimum_evidence import guarded_minimum_evidence
+    from agent_memory.sqlite import SQLiteMemoryRepository
+
+    async def run():
+        path = tmp_path / "windows.db"
+        repository = SQLiteMemoryRepository(path)
+        query = MemoryQuery(SCOPE, "Atlas monday correction Friday", token_budget=4000)
+        a, b = "Atlas monday.", "Atlas correction Friday."
+        text = a + " " + "filler " * 820 + b
+        async with AgentMemory.local(path, scope=SCOPE) as memory:
+            key = (await memory.observe(text)).event_id
+            bundle = await memory.recall(query.text, limit=8, token_budget=4000)
+            needs = (((source(key, text, 0, len(a)), source(key, text, len(text)-len(b))),),)
+            assert solve(bundle, (((source(key, text),),),)).status == "missing_premise"
+            assert solve(bundle, needs, limit=1).status == "over_budget"
+
+            async def select(repo, budget):
+                return await guarded_minimum_evidence(
+                    repo, query, bundle, needs, count_input=len, input_budget=budget, item_limit=2)
+
+            packet = await select(repository, 512)
+            assert packet.status == "covered" and packet == await select(repository, 2048)
+            quotes = json.loads(packet.prompt)["evidence"]
+            assert [(q["start"], q["text"]) for q in quotes] == [(0, a), (len(text)-len(b), b)]
+
+            class EraseBeforeGuard:
+                async def guard_retrieval_delivery(self, query, snapshot):
+                    await memory.forget(memory_ids=[key], erase=True)
+                    return await repository.guard_retrieval_delivery(query, snapshot)
+
+            changed = await select(EraseBeforeGuard(), 512)
+            assert changed.status == "delivery_changed" and changed.prompt is None
+
+    asyncio.run(run())
+
+
+def test_guard_requires_current_authoritative_validation():
+    from agent_memory.domain import MemoryQuery
+    from agent_memory.retrieval.minimum_evidence import guarded_minimum_evidence
+
+    class Unverified:
+        async def guard_retrieval_delivery(self, query, snapshot):
+            return replace(snapshot, retrieval_metadata={})
+
+    bundle = fixture("Friday")
+    query = MemoryQuery(SCOPE, "Atlas")
+
+    def select(q):
+        return asyncio.run(guarded_minimum_evidence(
+            Unverified(), q, bundle, (((source("0", "Friday"),),),),
+            count_input=len, input_budget=512, item_limit=1))
+
+    with pytest.raises(RuntimeError):
+        select(query)
+    with pytest.raises(ValueError):
+        select(replace(query, known_at=bundle.relevant_memories[0].occurred_at))
