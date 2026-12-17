@@ -64,14 +64,36 @@ def _attribute_request(question):
                       r"\s*(?:[:=]|\b(?:is|are|was|were|includes?|contains?|equals?)\b)\s*\w", re.I)
 
 
-def _nominees(bundle, events):
+_COVERAGE = re.compile(
+    r"(?:my|our|the|this) (?:[a-z]+ ){0,3}(?:insurance|warranty|policy|plan|contract) "
+    r"(?:covers|includes) (?:[a-z]+ ){1,4}only[.]?", re.I,
+)
+_TIME_OR_ACCESS = re.compile(
+    r"\b(?:hours?|time|dates?|days?|week\w*|month\w*|years?|morning|afternoon|evening|"
+    r"night|noon|holidays?|appointments?|access|entry|visits?|bookings?|admission|"
+    r"reservations?|scheduling|and|or|it|them|these|those)\b", re.I,
+)
+
+
+def _separate_coverage(event, terms):
+    """A standalone benefits restriction cannot establish an event's schedule."""
+    if (len(terms) < 3 or terms[-1] not in ("date", "time")
+            or not _COVERAGE.fullmatch(event.text.strip()) or _TIME_OR_ACCESS.search(event.text)):
+        return False
+    words = lexical_terms(event.text)
+    return (not set(words).intersection(_DATE_WORDS)
+            and not requires_context(re.sub(r"\bonly\b", "", event.text, flags=re.I))
+            and not event.hits.intersection(map(_term_key, terms[-2:])))
+
+
+def _nominees(bundle, events, terms):
     """Offer short, single-sentence semantic hits to an optional abstaining selector."""
     meta = bundle.retrieval_metadata
     if meta.get("adaptive_primary") not in ("dense", "hybrid") or meta.get("degraded") is not False:
         return ()
     # Never resolve a change, disconnected qualifier or ambiguous reference by ranking.
-    if any(_CHANGE.match(e.text) or (requires_context(e.text) and (e.hits or not e.names))
-           for e in events):
+    if any(_CHANGE.match(e.text) or (requires_context(e.text) and (e.hits or not e.names)
+                                    and not _separate_coverage(e, terms)) for e in events):
         return ()
     ranked = set()
     for item in bundle.relevant_memories:
@@ -82,7 +104,8 @@ def _nominees(bundle, events):
                 ranked.add(item.id)
     candidates = tuple(e.whole for e in events if e.whole.source_id in ranked
                        and len(e.text) <= 512 and not _BOUNDARY.search(e.text.rstrip(".!?。！？ "))
-                       and not requires_context(e.text))
+                       and not requires_context(e.text)
+                       and not (not e.hits and re.match(r"^[A-Z][a-z]+['’]s\s", e.text)))
     return candidates if 0 < len(candidates) <= 4 else ()
 
 
@@ -158,7 +181,8 @@ def discover_premises(question: str, bundle: MemoryBundle, *, allow_semantic=Fal
         if not asserted:
             # Never relax additional named subjects or quoted literals to similarity.
             simple = not _names(question[1:]) and not re.search(r'["“”]|\d', question)
-            nominees = _nominees(bundle, direct + others) if allow_semantic and simple else ()
+            nominees = (_nominees(bundle, direct + others, query_content_anchors(question))
+                        if allow_semantic and simple else ())
             return Discovery("missing_premise", nominees=nominees)
         direct = [e for e in direct if e in asserted or requires_context(e.text)]
 

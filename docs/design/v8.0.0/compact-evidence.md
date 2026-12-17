@@ -118,3 +118,9 @@ if result.status == "proposed":
 `answer_from_evidence(question, reader=reader, discover=True, selector=selector)` 为额外的一次选择调用显式授权。仅在未降级的 Dense 或 Hybrid 返回完整事件、英文短属性问句无法按字面取值时尝试。只允许语义排名前四的短单句，遇到相关更正、限定、缺口或复杂问题时保守停止。选择器与 Reader 各自通过 ModelRuntime 计数、授权和复核。选择器只能返回当前包中从 1 开始的十进制序号或拒选。宿主用序号取原文引用，重新按 Reader 模板预算选证，模型生成的内容不会成为来源。选证与回答共用最终 Reader 的逐题输入上限，选证还受自身路由限制，均要求精确计数。选证后按本地计数与已报告输入量的较大值扣减，剩余额度不足时不发送回答请求。结果中 `selector_calls` 和 `selector_input_tokens` 单列，`model_calls` 与 `input_tokens` 仍指最终 Reader；`total_model_calls` 计入两阶段，不含检索编码。
 
 [MiniLM 对照](../../../examples/v8_span_selector.py)按来源分别比较可抽取片段与无答案的模型分数，只允许唯一正分来源。混合语料中 `hybrid_selector` 与 `hybrid` 逐题校验候选集合相同，额外开销单列。词面近似、别名错配和模型误选仍可能发生。默认关闭，结果仍为待复核提案。模型来源为 [deepset/minilm-uncased-squad2](https://huggingface.co/deepset/minilm-uncased-squad2)，CC BY 4.0，实验不修改权重或将其打包发布。
+
+### 区分限制范围与真实开发集诊断
+
+英文简短日程问句中，独立保单、合约或保修条款仅约束另一项保障内容时，可继续检查语义候选。条款本身不能作为日期答案。含具体时间、预约限制、否定或更正的记录仍按关联约束处理。此判断是受限词法规则，不能取代完整的语义核验。
+
+[LongMemEval-S 开发集回放](../../../experiments/public_longmemeval/v8_reader_delivery.py)使用固定的 50 个开发编号。按全角色单轮 BM25 取前 8 条，跳过超过 4,096 字符的轮次并统计，不补取。共用 SQLite 原生校验、候选包、512 输入与 48 输出 token 上限，比较按排名逐条装入能放下的完整轮次和自动发现。两组均调用同一离线 FLAN-T5。先冻结匿名来源、坐标和用量，再按标注出现位置计算候选、实际提示和最终引用的覆盖率。部分命中不等于包含答案。该设置不同于此前 2,048 token 的窗口回放，不能直接比较。没有给 Reader 原始会话标识、答案、题型或评分标注。未进行留出集推理或官方 QA 评分。

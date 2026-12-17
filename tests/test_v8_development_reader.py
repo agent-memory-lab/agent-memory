@@ -1,0 +1,67 @@
+"""No external data or weights required for the paired delivery checks."""
+import asyncio
+import json
+from copy import deepcopy
+
+import pytest
+from test_v8_evidence_answer import bound, grant
+
+from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader, ResearchModelReply
+from experiments.public_longmemeval.v8_reader_delivery import coverage, labels, replay, turns
+
+
+def session(name, *texts):
+    return dict(source_id=name, occurred_at="2025-02-01T00:00:00+00:00",
+                turns=[dict(role="user", content=s) for s in texts])
+
+
+def test_occurrence_not_content_and_partial_not_full():
+    raw = {"haystack_sessions": [[{"role": "system", "content": "x"},
+                                 {"role": "user", "content": "same"},
+                                 {"role": "user", "content": "same", "has_answer": True}]]}
+    gold = labels(raw)
+    assert gold == {"session-0000.t0001": (6, 10)}
+    assert coverage([("session-0000.t0000", 0, 10)], gold)["any_turns"] == 0
+    assert coverage([("session-0000.t0001", 2, 8)], gold) == dict(any_turns=1, full_turns=0, all_full=0)
+    assert coverage([("session-0000.t0001", 6, 9), ("session-0000.t0001", 7, 10)], gold)["all_full"] == 1
+    assert not coverage([], {})["all_full"]
+
+
+def test_blind_inputs_reject_duplicate_occurrences_and_embedded_gold():
+    s = session("session-0000", "Atlas opens Monday.")
+    bad = deepcopy(s)
+    bad["turns"][0]["has_answer"] = True
+    for group in [[s, s], [bad]]:
+        with pytest.raises(ValueError):
+            turns(dict(case_id="case-a", sessions=group))
+
+
+def test_sqlite_replay_freezes_coordinates_and_never_exports_text(tmp_path):
+    sent = []
+
+    class Recorder(ExtractiveEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
+    async def read(prompt, allowance):
+        return ResearchModelReply("Monday", input_tokens=len(prompt.split()), output_tokens=1)
+
+    adapter = Recorder(read, count_output=lambda s: len(s.split()))
+
+    def count(prompt):
+        return len(adapter.render(prompt).split())
+
+    _, reader = bound(adapter, grant, budget=512, count=count)
+    query = dict(case_id="case-a", question="When does Atlas open?", question_date="2025-03-01")
+    record = dict(case_id="case-a", sessions=[
+        session("session-0000", "Atlas opens Monday. " + "The office mailed a copy. " * 32),
+        session("session-0001", "Atlas " * 850),
+    ])
+    result = asyncio.run(replay(tmp_path / "case.db", query, record, reader, sent, count))
+    assert result["oversized"] == 1 and result["pool"] == ["session-0000.t0000"]
+    whole, auto = (result["arms"][k] for k in ("whole", "discover"))
+    assert auto["status"] == "proposed" and auto["sent"] == auto["delivered"]
+    assert whole["calls"] == auto["calls"] == 1
+    assert whole["input"] > auto["input"] > 0
+    assert "Monday" not in json.dumps(result) and "Atlas" not in json.dumps(result)

@@ -285,3 +285,41 @@ def test_semantic_fallback_requires_whole_unqualified_events_and_a_healthy_route
     assert not candidates(question, record + " It is red now.")
     assert not candidates("Bike Atlas color?", record)
     assert not candidates("Bike 42 color?", record)
+
+
+def _semantic_options(question, *texts):
+    from dataclasses import replace
+
+    bundle = fixture(*texts)
+    items = tuple(replace(m, metadata={**m.metadata, "retrieval_methods": (("semantic", i),)})
+                  for i, m in enumerate(bundle.relevant_memories, 1))
+    metadata = {**bundle.retrieval_metadata, "adaptive_primary": "hybrid", "degraded": False}
+    result = discover_premises(question, replace(bundle, relevant_memories=items,
+                                                 retrieval_metadata=metadata), allow_semantic=True)
+    return tuple(ref.source_id for ref in result.nominees)
+
+
+def test_independent_policy_is_never_an_answer_or_a_schedule_veto():
+    visit = "The mechanic scheduled an inspection for Friday."
+    warranty = "My vehicle warranty covers repairs only."
+    assert _semantic_options("Vehicle inspection date?", visit, warranty) == ("0",)
+    assert _semantic_options("Vehicle inspection date?", warranty) == ()
+    assert _semantic_options("Vehicle warranty date?", visit, warranty) == ()
+    assert _semantic_options("Vehicle inspection date?", visit, "Liam's lunch is ready.") == ("0",)
+    assert _semantic_options("Vehicle inspection date?", visit, warranty, "Correction: Monday.") == ()
+
+
+@pytest.mark.parametrize("restriction", [
+    "My vehicle warranty covers inspections only.",
+    "The vehicle plan covers holidays only.",
+    "The vehicle policy covers Thursday only.",
+    "The vehicle policy covers emergency visits only.",
+    "My vehicle contract covers repairs only until July.",
+    "My vehicle insurance covers repairs only. It expires Monday.",
+    "My vehicle insurance covers not working hours only.",
+    "The vehicle is available on weekends only.",
+    "Except on holidays.",
+])
+def test_qualifications_that_could_change_a_schedule_still_block_selection(restriction):
+    assert not _semantic_options("Vehicle inspection date?",
+                                 "The mechanic scheduled a check for Friday.", restriction)

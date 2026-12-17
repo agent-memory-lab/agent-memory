@@ -170,12 +170,13 @@ def score_answers(frozen):
             delivered_complete=needed <= delivered, status=result.status,
             incomplete_proposal=bool(result.answer) and not needed <= delivered,
             reader_answer=result.reader_answer, answer=result.answer, answer_source=result.answer_source,
+            raw_hit=classify(result.reader_answer or "", groups, needed, source) == "supported_anchor_hit",
             selector_calls=result.selector_calls, selector_input=result.selector_input_tokens or 0,
             calls=result.model_calls, input=result.input_tokens or 0, output=result.output_tokens or 0,
             outcome=outcome,
         ))
     totals = {k: sum(row[k] for row in rows) for k in (
-        "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal",
+        "pool_complete", "selected_complete", "delivered_complete", "incomplete_proposal", "raw_hit",
         "selector_calls", "selector_input", "calls", "input", "output",
     )}
     return dict(questions=len(rows), **totals,

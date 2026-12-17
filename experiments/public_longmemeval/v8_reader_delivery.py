@@ -1,0 +1,231 @@
+"""Development-only paired turn delivery through SQLite and the offline Reader.
+
+No answer key or gold session identifiers reach run(). The score command joins
+only the frozen 50 case IDs. Output contains coordinates, counts and no prose.
+"""
+import argparse
+import asyncio
+from collections import Counter
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+from time import perf_counter
+
+from agent_memory import AgentMemory, MemoryScope
+from agent_memory.domain import MemoryEvent, MemoryItem, MemoryKind
+from agent_memory.retrieval.bundle import pack_memory_bundle
+from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
+from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
+from agent_memory.retrieval.fusion import FusedCandidate
+from agent_memory.retrieval.minimum_evidence import minimum_evidence
+from agent_memory.sqlite import SQLiteMemoryRepository
+from examples.v8_evidence_answer import REVISION, offline_readers
+
+from . import development_retrieval as dev
+from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
+from .v8_preflight import PROTOCOL_DIR, verify_protocol
+
+PROTOCOL = "v8-development-turn-reader/1"
+ARMS = ("whole", "discover")
+DEPTH = 8
+INPUT = 512
+
+
+def turns(record):
+    blind_sessions(record)  # Reject labels even when they are nested inside turns.
+    result = {}
+    for session in record["sessions"]:
+        for i, turn in enumerate(session["turns"]):
+            key = f"{session['source_id']}.t{i:04d}"
+            if key in result:
+                raise ValueError("duplicate turn occurrence")
+            result[key] = BlindSession(key, session["occurred_at"], turn["role"] + ": " + turn["content"])
+    return result
+
+
+def ranked(question, record):
+    rows = turns(record)
+    order = bm25(question, list(rows.values()), DEPTH)
+    return [rows[k] for k in order]
+
+
+class FrozenPool:
+    """Rank once. The real provider still validates all occurrences before dispatch."""
+    requires_delivery_guard = True
+
+    def __init__(self, scope, question, candidates):
+        self.scope, self.question, self.candidates = scope, question, candidates
+
+    async def retrieve(self, query, current_state):
+        if query.scope != self.scope or query.text != self.question or current_state:
+            raise ValueError("unexpected fixture query")
+        return pack_memory_bundle(self.scope, self.candidates, request_id=query.request_id).bundle
+
+
+async def seed(db, scope, question, rows):
+    repo = SQLiteMemoryRepository(db)
+    await repo.initialize()
+    candidates = []
+    async with repo.unit_of_work() as uow:
+        for rank, row in enumerate(rows, 1):
+            if len(row.text) > MAX_SOURCE_WINDOW_CHARS:
+                continue  # No silent truncation or replacement beyond the frozen top eight.
+            key, time = row.source_id, datetime.fromisoformat(row.occurred_at)
+            await uow.append_event(MemoryEvent(scope, "agent.memory", row.text, id=key,
+                                               occurred_at=time, ingested_at=time))
+            item = MemoryItem(key, MemoryKind.EVENT, row.text, 1 / rank, time,
+                              {"source_event_ids": (key,)})
+            candidates.append(FusedCandidate(item, item.score, (key,), (("lexical", rank),), ("bm25",)))
+    return FrozenPool(scope, question, candidates)
+
+
+def whole_prefix(bundle, question, count):
+    """Try whole messages in rank order, skipping a message if the prompt would overflow."""
+    refs = ()
+    for m in bundle.relevant_memories:
+        trial = refs + (SourceEvidence.from_quote(m.id, m.text),)
+        packet = minimum_evidence(bundle, question, ((trial,),), count_input=count,
+                                  input_budget=INPUT, item_limit=DEPTH)
+        if packet.status == "covered":
+            refs = trial
+    return ((refs,),) if refs else None
+
+
+async def replay(db, query, record, reader, sent, count):
+    if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
+        raise ValueError("invalid blind query")
+    question = query["question"]
+    rows = ranked(question, record)
+    scope = MemoryScope("development", session_id=query["case_id"])
+    pipeline = await seed(db, scope, question, rows)
+    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline) as memory:
+        bundle = await memory.recall(question)
+        pool = {m.id: m.text for m in bundle.relevant_memories}
+        result = dict(case_id=query["case_id"], ranking=[r.source_id for r in rows], pool=list(pool),
+                      oversized=sum(len(r.text) > MAX_SOURCE_WINDOW_CHARS for r in rows), arms={})
+        for arm in ARMS:
+            start = perf_counter()
+            sent.clear()
+            options = whole_prefix(bundle, question, count) if arm == "whole" else None
+            if arm == "whole" and not options:
+                from agent_memory.retrieval.minimum_evidence import EvidenceAnswer
+                answer = EvidenceAnswer("over_budget" if pool else "empty_pool")
+            else:
+                answer = await memory.answer_from_evidence(question, options, reader=reader,
+                                                           discover=arm == "discover")
+            evidence = [e for packet in sent for e in packet["evidence"]]
+            spans = [[e["id"], e["start"], e["end"]] for e in evidence]
+            delivered = [[r.source_id, r.span.start, r.span.end] for r in answer.citations]
+            if (len(sent) != answer.total_model_calls or len(sent) > 1
+                    or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)
+                    or (delivered and delivered != spans) or bool(delivered) != bool(answer.answer)
+                    or (sent and not (0 < answer.input_tokens == answer.counted_input <= INPUT
+                                      and 0 <= answer.output_tokens <= 48))):
+                raise ValueError("Reader and citation trace mismatch")
+            result["arms"][arm] = dict(status=answer.status, sent=spans, delivered=delivered,
+                                       calls=len(sent), input=answer.input_tokens or 0,
+                                       output=answer.output_tokens or 0,
+                                       ms=round(1000 * (perf_counter() - start), 2))
+        return result
+
+
+async def run(prepared, model_dir, output):
+    from transformers import AutoTokenizer
+
+    verify_protocol(PROTOCOL_DIR)
+    selected, _ = dev.pinned_inputs(prepared)
+    queries = dev.read_selected(prepared / "queries.jsonl", selected)
+    records = dev.read_selected(prepared / "corpus.jsonl", selected)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    sent = []
+    reader = offline_readers(model_dir, sent)["text"]
+
+    def count(prompt):
+        return len(tokenizer(ExtractiveEvidenceReader.render(prompt), truncation=False).input_ids)
+
+    with tempfile.TemporaryDirectory() as root:
+        rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count)
+                for cid in sorted(selected)]
+    dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
+
+
+def labels(raw):
+    """Neutral occurrence IDs. A repeated string in a different turn earns no credit."""
+    result = {}
+    for s, session in enumerate(raw["haystack_sessions"]):
+        kept = (t for t in session if t["role"] in ("user", "assistant"))
+        for i, turn in enumerate(kept):
+            if turn.get("has_answer") is True and turn["content"].strip():
+                start = len(turn["role"]) + 2
+                result[f"session-{s:04d}.t{i:04d}"] = (start, start + len(turn["content"]))
+    return result
+
+
+def coverage(spans, gold):
+    hit = full = 0
+    for key, (a, b) in gold.items():
+        pieces = [(max(i, a) - a, min(j, b) - a) for k, i, j in spans if k == key and i < b and j > a]
+        length = dev.merged_length(pieces, b - a)
+        hit += int(length > 0)
+        full += int(length == b - a)
+    return dict(any_turns=hit, full_turns=full, all_full=int(bool(gold) and full == len(gold)))
+
+
+def score(prepared, frozen, data, output):
+    verify_protocol(PROTOCOL_DIR)
+    selected, _ = dev.pinned_inputs(prepared)
+    trace = json.loads(frozen.read_text(encoding="utf-8"))
+    if (trace["protocol"] != PROTOCOL or trace["dataset"] != DATASET_SHA256 or sha(data) != DATASET_SHA256
+            or trace["reader"] != REVISION or [r["case_id"] for r in trace["rows"]] != sorted(selected)):
+        raise ValueError("unexpected evidence run identity or cohort")
+    raw = {key: row for row in json.loads(data.read_text(encoding="utf-8"))
+           if (key := "case-" + stable(row["question_id"])[:24]) in selected}
+    records = dev.read_selected(prepared / "corpus.jsonl", selected)
+    queries = dev.read_selected(prepared / "queries.jsonl", selected)
+    totals, per_case = Counter(), []
+    arms = {a: {k: Counter() for k in ("sent", "delivered", "status", "usage")} for a in ARMS}
+    for row in trace["rows"]:
+        key = row["case_id"]
+        truth = raw[key]
+        abstain = "_abs" in truth["question_id"]
+        gold = {} if abstain else labels(truth)
+        order = ranked(queries[key]["question"], records[key])
+        sizes = {r.source_id: len(r.text) for r in order}
+        pool = set(row["pool"])
+        if row["ranking"] != list(sizes) or not pool <= sizes.keys() or set(row["arms"]) != set(ARMS):
+            raise ValueError("unexpected candidate identity")
+        totals.update(cases=1, scored_cases=int(bool(gold)), labelled_turns=len(gold),
+                      abstention_cases=int(abstain), oversized=row["oversized"],
+                      top8_turns=len(gold.keys() & sizes.keys()), pool_turns=len(gold.keys() & pool),
+                      pool_all=int(bool(gold) and gold.keys() <= pool))
+        detail = dict(case_id=key, labelled_turns=len(gold), category=truth["question_type"],
+                      pool_turns=len(gold.keys() & pool))
+        for arm, rec in row["arms"].items():
+            if (rec["delivered"] and rec["delivered"] != rec["sent"]
+                    or any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in rec["sent"])):
+                raise ValueError("inconsistent evidence coordinates")
+            for stage in ("sent", "delivered"):
+                values = coverage(rec[stage], gold)
+                arms[arm][stage].update(values)
+                detail[f"{arm}_{stage}"] = values
+            arms[arm]["status"][rec["status"]] += 1
+            arms[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
+                                      returns_on_abstention=int(abstain and bool(rec["delivered"])))
+        per_case.append(detail)
+    report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
+                  arms=arms, answer_accuracy=None, official_score_equivalent=False)
+    print(json.dumps(report, sort_keys=True))
+    dev.write_new(output, {**report, "cases": per_case})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["run", "score"])
+    for name in ("prepared", "output", "model", "frozen", "data"):
+        parser.add_argument("--" + name, type=Path, required=name in ("prepared", "output"))
+    args = parser.parse_args()
+    if args.stage == "run":
+        asyncio.run(run(args.prepared, args.model, args.output))
+    else:
+        score(args.prepared, args.frozen, args.data, args.output)

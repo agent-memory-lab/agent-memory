@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/v8-evidence-reader.yml
       - examples/v8_evidence_answer.py
+      - experiments/public_longmemeval/v8_reader_delivery.py
       - examples/v8_e5_recall.py
       - examples/v8_reader_probe.py
       - examples/v8_span_selector.py
@@ -119,5 +120,30 @@ jobs:
         with:
           name: v8-evidence-reader
           path: ${{ runner.temp }}/reader.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify pinned LongMemEval-S inputs for the development replay
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Freeze development-only Reader inputs and delivery spans
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_delivery run \
+            --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/reader" \
+            --output "$RUNNER_TEMP/trace.json"
+      - name: Score the frozen spans by labelled turn occurrence
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_delivery score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/coverage.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-development-delivery
+          path: |
+            ${{ runner.temp }}/trace.json
+            ${{ runner.temp }}/coverage.json
           if-no-files-found: error
           retention-days: 14
