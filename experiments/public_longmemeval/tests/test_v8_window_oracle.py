@@ -130,6 +130,22 @@ class SelectionTests(unittest.TestCase):
 
 
 class WindowOracleTests(unittest.TestCase):
+    def test_turn_transitions_distinguish_hidden_swaps_and_partial_loss(self):
+        before = [(4, 4), (4, 4), (4, 4), (1, 4), (0, 4), (1, 4)]
+        after = [(4, 4), (2, 4), (0, 4), (4, 4), (4, 4), (0, 4)]
+        self.assertEqual(oracle.turn_transitions(before, after), dict(
+            retained_full=1, lost_full_to_partial=1, lost_full_to_absent=1,
+            gained_full_from_partial=1, gained_full_from_absent=1, neither_full=1))
+
+    def test_turn_transitions_reject_misaligned_lengths_and_coordinates(self):
+        for before, after in (
+            ([(1, 2)], []), ([(1, 2)], [(3, 3)]),
+            ([(3, 2)], [(1, 2)]), ([(0, 0)], [(0, 0)]),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(ValueError):
+                oracle.turn_transitions(before, after)
+
+
     def test_shared_sources_clustered_and_case_weights_equal(self):
         cases = [dict(case_id=i, turns=n, candidate_full=n, whole_window_max=n,
                       scores={k: dict(full=h, recall=1, tokens=5)
@@ -177,3 +193,27 @@ class WindowOracleTests(unittest.TestCase):
                     if sum(token_estimate(windows[i]["text"]) for i in subset) <= budget:
                         best = max(best, sum(all(i // 4 in subset for i in range(a, b)) for a, b in turns))
             self.assertEqual(oracle.feasibility(windows, pool, {"s": turns}, budget=budget, limit=limit)[1], best)
+
+
+class ReplacementStepTests(unittest.TestCase):
+    def test_transient_loss_and_final_loss_with_split_turn(self):
+        windows = {"a": window("ab"), "b": window("cd", 2),
+                   "c": window("noise", session="other"), "d": window("yes", session="third")}
+        pool = whole(windows)
+        labels = {"s": [(0, 4)], "third": [(0, 3)]}
+        trace = dict(pool_size=4, budget=2048, limit=3, initial=[0, 1, 3],
+                     steps=[dict(removed=[0], added=[2]), dict(removed=[3], added=[0])],
+                     final=[0, 1, 2])
+        before = {k: pool[k] for k in ("a", "b", "d")}
+        after = {k: pool[k] for k in ("a", "b", "c")}
+        result = oracle.replacement_step_attribution(trace, pool, windows, labels, before, after)
+        self.assertEqual(result["initially_full_ever_lost"], 2)
+        self.assertEqual(result["initially_full_lost_then_restored"], 1)
+        self.assertEqual(result["initially_full_finally_lost"], 1)
+        self.assertEqual(result["steps"][0]["lost_full_to_partial"], 1)
+        self.assertEqual(result["steps"][1]["gained_full_from_partial"], 1)
+        self.assertEqual(result["steps"][1]["lost_full_to_absent"], 1)
+        for altered in (dict(trace, initial=[False, 1, 3]), dict(trace, final=[0, 1]),
+                        dict(trace, limit=2), dict(trace, steps=[dict(removed=[2], added=[0])])):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                oracle.replacement_step_attribution(altered, pool, windows, labels, before, after)
