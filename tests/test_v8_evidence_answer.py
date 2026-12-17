@@ -1,0 +1,227 @@
+"""Use real event storage, native guards, model routing and one controlled adapter."""
+import asyncio
+import json
+
+import pytest
+import test_atom_admission as base
+
+from agent_memory import AgentMemory, MemoryScope
+from agent_memory.model_execution import ModelRuntime
+from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
+from agent_memory.retrieval.evidence import SourceEvidence
+from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
+
+store = base.store
+SCOPE = MemoryScope("test", session_id="evidence")
+QUESTION = "When is Atlas open?"
+PHRASE = "Atlas opens Friday, except holidays."
+
+
+def bound(read, authorize, budget=256, count=len):
+    binding = ModelBinding(task="reader", endpoint="local", adapter_id="one", adapter=read,
+                           context_tokens=4096, max_output_tokens=64, count_mode="exact")
+    route = RouteRequest(task="reader", endpoint="local", authorized_ids={"one"},
+                         input_tokens=budget, output_tokens=32, min_count_mode="exact")
+    runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
+                           count_input=lambda b, args: count(args[0]))
+    return runtime, runtime.bind(route)
+
+
+async def grant(*_):
+    return True
+
+
+async def notes(memory):
+    text = "Filing and notes. " * 40 + PHRASE
+    key = (await memory.observe(text)).event_id
+    ref = SourceEvidence.from_quote(key, text, PHRASE)
+    return SourceEvidence.from_quote(key, text), ref
+
+
+def test_one_call_uses_selected_json_and_host_citations(store):
+    sent = []
+
+    async def read(prompt, records, allowance):
+        assert not records and allowance.max_output_tokens == 32
+        sent.append(prompt)
+        return ReaderAssessment("Friday, except holidays.", model_calls=1,
+                                input_tokens=len(prompt), output_tokens=5)
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            whole, short = await notes(memory)
+            rt, reader = bound(read, grant)
+            ask = memory.answer_from_evidence
+            denied = await ask(QUESTION, (((whole,),),), reader=reader)
+            assert denied.status == "over_budget" and not sent and not rt.receipts
+            result = await ask(QUESTION, (((whole,), (short,)),), reader=reader)
+            assert result.status == "answered" and result.answer == "Friday, except holidays."
+            assert result.citations == (short,) and result.model_calls == 1
+            assert result.input_tokens == result.counted_input == len(sent[0])
+            assert result.output_tokens == 5 and len(sent) == 1
+            assert rt.receipts[0].counted_input == len(sent[0])
+            data = json.loads(sent[0])
+            assert data["question"] == QUESTION and data["evidence"][0]["text"] == PHRASE
+            assert "Filing" not in sent[0]
+            await memory.forget(memory_ids=[short.source_id], erase=True)
+            lost = await ask(QUESTION, (((short,),),), reader=reader)
+            assert lost.status == "missing_premise" and lost.model_calls == 0 and len(sent) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["grant", "in_flight"])
+def test_erase_during_reader_authorization_or_execution(store, when):
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            _, ref = await notes(memory)
+            calls = []
+
+            async def authorize(*_):
+                if when == "grant":
+                    await memory.forget(memory_ids=[ref.source_id], erase=True)
+                return True
+
+            async def read(*_):
+                calls.append(1)
+                await memory.forget(memory_ids=[ref.source_id], erase=True)
+                return ReaderAssessment("stale", model_calls=1, output_tokens=1)
+
+            rt, reader = bound(read, authorize)
+            result = await memory.answer_from_evidence(QUESTION, (((ref,),),), reader=reader)
+            assert result.status == "delivery_changed" and not result.answer and not result.citations
+            assert len(calls) == result.model_calls == int(when == "in_flight")
+            assert rt.receipts[-1].outcome == ("rejected" if when == "grant" else "completed")
+            assert "stale" not in repr(result)
+
+    asyncio.run(run())
+
+
+def test_dispatch_denial_recount_and_no_partial_reply(tmp_path):
+    async def run():
+        async with AgentMemory.local(tmp_path / "guards.db", scope=SCOPE) as memory:
+            _, ref = await notes(memory)
+            calls = []
+
+            async def deny(*_):
+                return False
+
+            async def read(*_):
+                calls.append(1)
+                return ReaderAssessment(" ", model_calls=1)
+
+            async def ask(reader):
+                return await memory.answer_from_evidence(QUESTION, (((ref,),),), reader=reader)
+
+            with pytest.raises(TypeError, match="ModelRuntime"):
+                await ask(read)
+            with pytest.raises(PermissionError):
+                await ask(bound(read, deny)[1])
+            seq = iter((12, 13))
+            with pytest.raises(ValueError, match="count"):
+                await ask(bound(read, grant, count=lambda _: next(seq))[1])
+            assert not calls
+            result = await ask(bound(read, grant)[1])
+            assert result.status == "abstained" and not result.answer and not result.citations
+            assert result.model_calls == 1 and result.input_tokens is None and len(calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("quote", ["", "absent", "aba"])
+def test_ambiguous_even_overlapping_or_missing_quote_rejected(quote):
+    with pytest.raises(ValueError):
+        SourceEvidence.from_quote("id", "ababa", quote)
+
+
+def test_cross_event_all_or_nothing_with_corrected_answer(tmp_path):
+    async def run():
+        async with AgentMemory.local(tmp_path / "updates.db", scope=SCOPE) as memory:
+            refs = []
+            for text in ("Atlas opens Monday.", "Atlas correction: Friday, except holidays."):
+                ref = SourceEvidence.from_quote((await memory.observe(text)).event_id, text)
+                refs.append(ref)
+            premises = ((tuple(refs),),)
+
+            async def read(prompt, records, allowance):
+                assert [q["id"] for q in json.loads(prompt)["evidence"]] == [r.source_id for r in refs]
+                return ReaderAssessment("Friday, except holidays.", model_calls=1)
+
+            rt, reader = bound(read, grant, budget=512)
+            ask = memory.answer_from_evidence
+            assert (await ask(QUESTION, premises, reader=reader, item_limit=1)).status == "over_budget"
+            result = await ask(QUESTION, premises, reader=reader)
+            assert result.citations == tuple(refs)
+            await memory.forget(memory_ids=[refs[1].source_id], erase=True)
+            assert (await ask(QUESTION, premises, reader=reader)).status == "missing_premise"
+            assert len(rt.receipts) == 1
+
+    asyncio.run(run())
+
+
+def test_governed_candidates_and_reader_caps_are_independent(tmp_path):
+    from test_governed_recall_integration import TrustedResolver
+
+    from agent_memory import PluginContext, PluginKind, PluginLoader, PluginResourceLimits
+    from agent_memory.retrieval.adaptive import AdaptiveRetriever, RetrievalNeeds
+    from agent_memory.retrieval.retriever_plugin import register_sqlite_lexical_retriever
+    from agent_memory.sqlite import SQLiteMemoryRepository
+
+    async def run():
+        path = tmp_path / "pipeline.db"
+        loader = PluginLoader(core_version="0.1.0")
+        register_sqlite_lexical_retriever(loader, SQLiteMemoryRepository(path))
+        searches, sent = [], []
+
+        def select(query):
+            searches.append((query.limit, query.token_budget))
+            return RetrievalNeeds(primary="lexical")
+
+        async def read(prompt, *_):
+            sent.append(prompt)
+            return ReaderAssessment("Friday, except holidays.", model_calls=1)
+
+        try:
+            await loader.load("scoped-lexical", PluginKind.RETRIEVER, PluginContext(
+                scope=SCOPE, resource_limits=PluginResourceLimits(), request_id="reader",
+            ))
+            router = AdaptiveRetriever(loader.loaded, TrustedResolver())
+            pipeline = router.as_recall_pipeline(select_needs=select)
+            async with AgentMemory.local(path, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                whole, short = await notes(memory)
+                for budget in (256, 2048):
+                    _, reader = bound(read, grant, budget=budget)
+                    result = await memory.answer_from_evidence(
+                        QUESTION, (((whole,), (short,)),), reader=reader)
+                    assert result.status == "answered" and result.citations == (short,)
+                assert len(sent) == 2 and sent[0] == sent[1]
+                assert len(searches) == 2 and searches[0] == searches[1]
+        finally:
+            await loader.close()
+
+    asyncio.run(run())
+
+
+def test_empty_search_bounded_anchor_retry_never_uses_host_evidence_ids():
+    from agent_memory.domain import MemoryQuery
+    from agent_memory.retrieval.question_packing import search_event_anchors
+
+    class RecordingStore:
+        def __init__(self):
+            self.queries = []
+
+        async def search(self, query, limit):
+            self.queries.append((query.text, query.scope, limit))
+            return ()
+
+    async def run():
+        store = RecordingStore()
+        query = MemoryQuery(SCOPE, "When did Atlas open branches near North Bay station?", limit=2)
+        assert await search_event_anchors(store, query) == ()
+        assert store.queries == [(term, SCOPE, 2) for term in ("atlas", "open", "branches", "near")]
+        assert await search_event_anchors(store, MemoryQuery(SCOPE, "When?")) == ()
+        assert len(store.queries) == 4
+
+    asyncio.run(run())

@@ -343,9 +343,12 @@ class AgentMemory:
             valid_at=valid_at,
             known_at=known_at,
         )
+        return await self._recall_query(query)
+
+    async def _recall_query(self, query: MemoryQuery) -> MemoryBundle:
         handles_fact = getattr(self._provider, "handles_fact_question", None)
-        if (self._recall_pipeline is None or valid_at is not None or known_at is not None
-                or (callable(handles_fact) and handles_fact(text))):
+        if (self._recall_pipeline is None or query.valid_at is not None or query.known_at is not None
+                or (callable(handles_fact) and handles_fact(query.text))):
             bundle = await self._provider.retrieve(query)
         else:
             async with self._serving_access():
@@ -363,6 +366,36 @@ class AgentMemory:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
         return bundle
+
+    async def answer_from_evidence(
+        self, text: str, premises, *, reader, item_limit: int = 8, search_limit: int = 1024,
+    ):
+        """Answer a current event question with a ModelRuntime-bound reader.
+
+        MemoryLimits bounds candidate recall independently of the reader route.
+        The trusted host supplies complete alternatives, including qualifications.
+        """
+        from .model_execution import BoundReader
+
+        self._require_initialized()
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        guard = getattr(self._provider, "guard_native_delivery", None)
+        if not callable(guard):
+            raise NotImplementedError("native evidence revalidation required")
+        handles = getattr(self._provider, "handles_fact_question", None)
+        if callable(handles) and handles(text):
+            raise ValueError("registered questions require recall_fact")
+        query = MemoryQuery(self.scope, text, limit=self.limits.max_recall_items,
+                            token_budget=self.limits.max_context_tokens)
+        retrieve = getattr(self._provider, "retrieve_event_candidates", None)
+        if self._recall_pipeline is None and callable(retrieve):
+            bundle = await retrieve(query)
+        else:
+            bundle = await self._recall_query(query)
+        return await reader.read_evidence(
+            query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
+        )
 
     async def recall_fact(
         self, text: str, *, token_budget: int | None = None,

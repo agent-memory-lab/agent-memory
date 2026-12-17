@@ -3,11 +3,10 @@
 import asyncio
 import json
 import tempfile
-from hashlib import sha256
 from pathlib import Path
 
 from agent_memory import AgentMemory, MemoryScope
-from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
+from agent_memory.retrieval.evidence import SourceEvidence
 from agent_memory.retrieval.minimum_evidence import minimum_evidence
 from agent_memory.retrieval.packing import token_estimate
 
@@ -22,14 +21,8 @@ async def run(db):
         async def record(*clauses):
             text = notes.join(clauses)
             receipt = await memory.observe(text)
-            revision = sha256(text.encode()).hexdigest()
-
-            def locate(phrase):
-                start = text.index(phrase)
-                return SourceEvidence(receipt.event_id, revision, len(text),
-                                      SourceSpan(start, start + len(phrase)))
-
-            return locate(text), tuple(map(locate, clauses))
+            return (SourceEvidence.from_quote(receipt.event_id, text),
+                    tuple(SourceEvidence.from_quote(receipt.event_id, text, c) for c in clauses))
 
         first, (old, _) = await record(original, "Filed.")
         second, (new, closed) = await record(correction, exception)

@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass, replace
 
+from ..domain import MemoryKind
+from .analyzer import query_content_anchors
+from .candidate_identity import candidate_identity
 from .coverage_plan import MAX_GROUPS
 from .evidence_research_contracts import EvidenceRequirement, QueryContract
 from .lossless_packing import LosslessBudget
@@ -26,6 +29,19 @@ async def search_requirements(repository, query, primary, requirements):
                 hit, metadata={**hit.metadata, "retrieval_branch": f"requirement:{index}:{branch}"}
             ))
     return (*primary[:query.limit * 6 - len(supplemental)], *supplemental) if supplemental else ()
+
+
+async def search_event_anchors(repository, query):
+    """Reuse bounded native search. No supplied source IDs or proposed answers enter search."""
+    terms = query_content_anchors(query.text)[:MAX_GROUPS]
+    requests = tuple(EvidenceRequirement(str(i), term) for i, term in enumerate(terms)
+                     if len(term.encode()) <= 2048)
+    hits = await search_requirements(repository, query, (), requests)
+    unique = {}
+    for item in hits:
+        if item.kind == MemoryKind.EVENT:
+            unique.setdefault(candidate_identity(item), item)
+    return tuple(unique.values())
 
 
 @dataclass(frozen=True, slots=True)

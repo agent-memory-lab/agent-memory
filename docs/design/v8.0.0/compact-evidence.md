@@ -65,3 +65,26 @@ python examples/v8_multilingual.py "$MULTILINGUAL_DIR"
 同一事件的多个索引窗口须各有引用，且修订、原文长度、发生时间一致。仅合并相邻或重叠内容一致的窗口。窗口之间缺失一个字符也不能支持跨缺口的连续引文。若宿主分别声明缺口两端的证据，则按两段计费并保留绝对坐标。窗口来自本次已授权召回，不能据此补读其余原文。
 
 对当前查询，在交付前调用 `await guarded_minimum_evidence(repository, query, bundle, premises, count_input=counter, input_budget=budget, item_limit=limit)`。计数器必须在可信域内同步执行。选优后用原生仓库重新核验整个候选包，任何候选或引用变化均返回 `delivery_changed`，无 prompt，需重新召回。未获终验或历史查询抛错。此检查覆盖计数期间的擦除，不保证返回后的外发原子性，也不检查新写入但未召回的更正。勿缓存后延迟发送。
+
+### 一次调用完成当前事件问答
+
+使用 [CPU 示例](../../../examples/v8_evidence_answer.py) 中绑定的 Reader。宿主在写入时记录完整、唯一的引文，以下引用保留了节假日例外。歧义、空串和缺失引文会抛错。也可显式构造绝对区间，原始文本与记录 ID 必须来自同一次写入。
+
+```python
+from agent_memory.retrieval.evidence import SourceEvidence
+
+text = "Atlas opens Friday, except holidays. Filing history follows."
+receipt = await memory.observe(text)
+whole = SourceEvidence.from_quote(receipt.event_id, text)
+hours = SourceEvidence.from_quote(receipt.event_id, text, "Atlas opens Friday, except holidays.")
+result = await memory.answer_from_evidence(
+    "When is Atlas open?", (((whole,), (hours,)),), reader=reader,
+)
+```
+
+- 候选召回使用会话 MemoryLimits，已配置的检索管道仍然生效。原生单问题首次无候选时最多用问题中的四个内容词各补查四条，受原召回上限约束，经原生授权和排序。候选查询不接收前提 ID 和标准答案。补查可能增加读取耗时。过早丢弃的候选仍无法恢复。
+- Reader 来自 `ModelRuntime.bind`。适配器收到 `(完整 JSON 字符串, (), allowance)`，返回一次调用的 ReaderAssessment。选证和发送使用相同适配器的本地整包计数器，模板、问题和引用均计费，输出及推理另留额度。计数漂移、拒绝授权或超限抛错，不重试。模型授权后、回答交付前分别在原生库复核。外部独有内容不能获得原生验证。
+- `answered` 返回模型建议及宿主从交付原文生成的引用。引用证明输入来源，不能证明生成语句正确。空答或报告缺口返回 `abstained`。复核发现变化返回 `delivery_changed`，保留已发生的调用与用量，清空答案和引用。实际用量未知时保持空值。计数与调用之间的最终检查无法撤回已发请求，也不证明未读新更正不存在。
+- 此接口仅用于当前独立事件。历史、注册事实、集合穷尽及状态冲突沿用原有专用路径。默认 recall 不变。停止使用新入口即可回退。
+
+运行 `PYTHONPATH=src python examples/v8_evidence_answer.py "$FLAN_DIR"`。四个合成场景分别只允许整条事件，或允许整条与完整短引文二选一。两路使用相同 SQLite 事件及本地 FLAN，预算 512 输入和 48 输出。不截断、不作正确率推断。示例输出仅适用于合成内容。

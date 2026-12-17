@@ -74,7 +74,7 @@ class ModelRuntime:
         key = request.extract_method or request.task
         port = {
             "extract": _Claims, "generate_atoms": _Generator, "verifier": _Reviewer,
-            "reranker": _Reranker, "embedding": _Embedding, "reader": _Reader,
+            "reranker": _Reranker, "embedding": _Embedding, "reader": BoundReader,
         }[key]
         return port(self, binding, request)
 
@@ -103,7 +103,8 @@ class ModelRuntime:
             port, replace(spec, embedding_version=version), document_prefix, query_prefix
         )
 
-    async def _invoke(self, port, method, args, batch_size=1):
+    async def _invoke(self, port, method, args, batch_size=1, *,
+                      expected_count=None, before_dispatch=None):
         binding, request = port._binding, port._request
         key = (binding.endpoint, binding.adapter_id)
         started = monotonic()
@@ -132,10 +133,14 @@ class ModelRuntime:
                 if type(value) is not int or not 0 <= value <= request.input_tokens:
                     raise ValueError("invalid or over-budget model input")
                 counted = value
+                if expected_count is not None and counted != expected_count:
+                    raise ValueError("reader input count changed after selection")
                 if request.task == "reader" and counted > args[-1].input_tokens:
                     raise ValueError("reader input exceeds allowance")
                 if await self._authorize(binding, request, args) is not True:
                     raise PermissionError("model dispatch not authorized")
+                if before_dispatch is not None:
+                    await before_dispatch()
                 if timeout.expired() or (delay is not None and monotonic() - started >= delay):
                     raise TimeoutError
                 if not binding._eligible(request) or not port._matches():
@@ -277,7 +282,56 @@ class _Reviewer(_AtomPort):
         )
 
 
-class _Reader(_Port):
+class _DeliveryChanged(Exception):
+    pass
+
+
+class BoundReader(_Port):
+    """Reader returned by ModelRuntime.bind for one route and deployment."""
+
+    async def read_evidence(self, query, bundle, premises, *, guard, item_limit, search_limit):
+        """The bound adapter receives (canonical JSON prompt, (), allowance)."""
+        from .retrieval.delivery_guard import snapshot_delivery_bundle
+        from .retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence, still_available
+
+        if query.valid_at is not None or query.known_at is not None:
+            raise ValueError("requires a current query")
+        route = self._request
+        if not route.output_tokens:
+            raise ValueError("reader output reservation required")
+        allowance = CallAllowance(
+            query.request_id, route.input_tokens, route.output_tokens + route.reasoning_tokens, 1,
+            route.max_latency_ms if route.max_latency_ms is not None else 30000,
+        )
+        snapshot = snapshot_delivery_bundle(bundle)
+        packet = minimum_evidence(
+            snapshot, query.text, premises, item_limit=item_limit, search_limit=search_limit,
+            input_budget=route.input_tokens,
+            count_input=lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance)),
+        )
+        if packet.status != "covered":
+            return EvidenceAnswer(packet.status)
+
+        async def recheck():
+            if not await still_available(guard, query, snapshot):
+                raise _DeliveryChanged
+
+        try:
+            reply = await self._runtime._invoke(
+                self, None, (packet.prompt, (), allowance),
+                expected_count=packet.input_tokens, before_dispatch=recheck,
+            )
+        except _DeliveryChanged:
+            return EvidenceAnswer("delivery_changed", counted_input=packet.input_tokens)
+        usage = dict(model_calls=1, counted_input=packet.input_tokens,
+                     input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
+        if not await still_available(guard, query, snapshot):
+            return EvidenceAnswer("delivery_changed", **usage)
+        if reply.gaps or not reply.answer.strip():
+            return EvidenceAnswer("abstained", **usage)
+        # Only host-generated references to the selected input are returned.
+        return EvidenceAnswer("answered", reply.answer, packet.citations, **usage)
+
     @property
     def input_overhead_bytes(self):
         return getattr(self._binding.adapter, "input_overhead_bytes", 0)

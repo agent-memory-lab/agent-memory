@@ -11,7 +11,9 @@ from hashlib import sha256
 
 from ..domain import MemoryBundle, MemoryKind, MemoryQuery, canonical_json
 from .delivery_guard import require_validated_delivery, snapshot_delivery_bundle
-from .evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence, complete_source_metadata_matches
+from .evidence import (
+    MAX_SOURCE_WINDOW_CHARS, SourceEvidence, SourceSpan, complete_source_metadata_matches,
+)
 
 Alternative = tuple[SourceEvidence, ...]
 Premise = tuple[Alternative, ...]
@@ -22,6 +24,20 @@ class EvidencePacket:
     status: str
     prompt: str | None = None
     input_tokens: int | None = None
+    citations: tuple[SourceEvidence, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceAnswer:
+    """A reader proposal with host-supplied context references, not verified truth."""
+
+    status: str
+    answer: str | None = None
+    citations: tuple[SourceEvidence, ...] = ()
+    model_calls: int = 0
+    counted_input: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 def _bounded(values, limit):
@@ -156,7 +172,12 @@ def minimum_evidence(
             best = score, prompt
     if best is None:
         return EvidencePacket("over_budget")
-    return EvidencePacket("covered", best[1], best[0][0])
+    (tokens, _, plan), prompt = best
+    citations = tuple(
+        SourceEvidence(events[i][0], events[i][1], sources[events[i][0]][1], SourceSpan(a, b))
+        for i, a, b in plan
+    )
+    return EvidencePacket("covered", prompt, tokens, citations)
 
 
 async def guarded_minimum_evidence(
@@ -170,9 +191,13 @@ async def guarded_minimum_evidence(
     packet = minimum_evidence(snapshot, query.text, premises, **limits)
     if packet.status != "covered":
         return packet
-    fresh = await repository.guard_retrieval_delivery(query, snapshot)
-    require_validated_delivery(fresh)
-    if (fresh.relevant_memories != snapshot.relevant_memories
-            or fresh.citations != snapshot.citations):
+    if not await still_available(repository.guard_retrieval_delivery, query, snapshot):
         return EvidencePacket("delivery_changed")
     return packet
+
+
+async def still_available(guard, query, snapshot):
+    fresh = await guard(query, snapshot)
+    require_validated_delivery(fresh)
+    return (fresh.relevant_memories == snapshot.relevant_memories
+            and fresh.citations == snapshot.citations)
