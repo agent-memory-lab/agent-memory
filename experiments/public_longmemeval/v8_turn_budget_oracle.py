@@ -25,7 +25,7 @@ from .public_retrieval import DATASET_SHA256, make_split, sha, stable
 from .v8_mandatory_plan_audit import SCHEMA as BLIND_SCHEMA
 from .v8_reader_delivery import CANDIDATE_LIMITS, DEPTH, labels, ranked, seed
 
-SCHEMA = "v8-whole-turn-budget-oracle/2"
+SCHEMA = "v8-whole-turn-budget-oracle/3"
 BUDGET = 256
 
 
@@ -78,7 +78,28 @@ def mandatory_joint(question, bundle, count, baseline, diagnostic):
         if (packet.input_tokens <= BUDGET and value > original_utility
                 and (best is None or score < best)):
             winner, best = packet, score
-    return dict(primary=primary.id, required=[[r.source_id, r.span.start, r.span.end]
+    # Counterfactual only: remove exactly one required source entirely.
+    # Never dispatch a resulting packet. Cost includes all remaining detected
+    # dependencies. None marks an empty or forbidden subset, not zero cost.
+    omissions = []
+    for omitted in reserved:
+        costs = []
+        for mask in range(1 << len(rows)):
+            chosen = {r.source_id: r for i, r in enumerate(whole) if mask & (1 << i)}
+            refs = {**{k: r for k, r in reserved.items() if k != omitted}, **chosen}
+            if omitted in chosen or not refs:
+                costs.append(None)
+                continue
+            packet = minimum_evidence(bundle, question, ((tuple(refs.values()),),),
+                                      count_input=count, input_budget=2**31-1, item_limit=DEPTH)
+            if packet.status != "covered" or set(packet.citations) != set(refs.values()):
+                raise ValueError("omission counterfactual source mismatch")
+            costs.append(packet.input_tokens)
+        omissions.append(dict(source=omitted,
+                              kind=("primary_update" if omitted in updates else "primary")
+                              if omitted == primary.id else "update",
+                              costs=costs))
+    return dict(omissions=omissions, primary=primary.id, required=[[r.source_id, r.span.start, r.span.end]
                                              for r in reserved.values()],
                 costs=values, selected=coords(winner), input=winner.input_tokens or 0,
                 base_anchors=original_utility, selected_anchors=utility(winner),
@@ -131,6 +152,46 @@ def score_mandatory_joint(row, gold):
                 gained_complete=bool(gold and new == set(gold) and old != set(gold)),
                 lost_complete=bool(gold and old == set(gold) and new != set(gold)),
                 selected_full_turns=len(new), input_delta=joint["input"] - row["input"])
+
+
+def omission_feasibility(row, gold):
+    """Scorer-only diagnosis; feasibility after dropping a source is NOT safety."""
+    joint = row["mandatory_joint"]
+    pool = dict(row["pool"])
+    keys = list(pool)
+    required = {k: (a, b) for k, a, b in joint["required"]}
+    seen = set()
+    feasible = set()
+    for entry in joint["omissions"]:
+        omitted, kind, costs = entry["source"], entry["kind"], entry["costs"]
+        if (omitted not in required or omitted in seen
+                or kind not in ("primary", "primary_update", "update")
+                or (omitted == joint["primary"]) != (kind != "update")
+                or len(costs) != 1 << len(keys)):
+            raise ValueError("invalid omission identity")
+        seen.add(omitted)
+        remaining = {k: v for k, v in required.items() if k != omitted}
+        forbidden = 1 << keys.index(omitted)
+        fixed = {k for k, (a, b) in gold.items()
+                 if k in remaining and remaining[k][0] <= a and remaining[k][1] >= b}
+        needed = sum(1 << i for i, k in enumerate(keys) if k in gold and k not in fixed)
+        possible = False
+        for mask, cost in enumerate(costs):
+            absent = bool(mask & forbidden) or (not remaining and mask == 0)
+            if absent:
+                if cost is not None:
+                    raise ValueError("omitted source or empty subset counted")
+                continue
+            if type(cost) is not int or cost <= 0:
+                raise ValueError("invalid omission token cost")
+            if cost <= BUDGET and mask & needed == needed:
+                possible = True
+        if gold and omitted not in gold and set(gold) <= set(pool) and possible:
+            feasible.add(kind)
+    if seen != set(required):
+        raise ValueError("incomplete omission trace")
+    return dict(any=bool(feasible), primary="primary" in feasible,
+                primary_update="primary_update" in feasible, update="update" in feasible)
 
 
 def costs(question, bundle, count):
@@ -255,23 +316,30 @@ def score(frozen, expected_sha, data, output):
     totals = Counter()
     cases = []
     joint_totals = Counter()
+    omission_totals = Counter()
     for row in trace["rows"]:
         r = truth[row["case_id"]]
         gold = {} if "_abs" in r["question_id"] else labels(r)
         result = classify(row, gold)
         totals[result["category"]] += 1
         joint = score_mandatory_joint(row, gold)
+        omission = None
         if joint is not None:
             joint_totals.update(cases=1, **joint)
+            omission = omission_feasibility(row, gold)
+            if result["category"] == "whole_turn_feasible_not_selected" and not joint["constrained_feasible"]:
+                omission_totals.update(cases=1, **omission)
             if result["category"] == "whole_turn_feasible_not_selected":
                 joint_totals.update(optimistic_misses=1,
                                     constrained_feasible_misses=int(joint["constrained_feasible"]))
         cases.append(dict(case_id=row["case_id"], question_type=r["question_type"],
-                          mandatory_joint=joint, **result))
+                          mandatory_joint=joint, omission_feasibility=omission, **result))
     dev.write_new(output, dict(schema=SCHEMA, trace_sha256=expected_sha, budget=BUDGET,
-                               totals=dict(totals), mandatory_joint=dict(joint_totals), cases=cases,
+                               totals=dict(totals), mandatory_joint=dict(joint_totals),
+                               omission_feasibility=dict(omission_totals), cases=cases,
                                answer_accuracy=None, semantic_sufficiency=None))
-    print(json.dumps(dict(totals=totals, mandatory_joint=joint_totals), sort_keys=True))
+    print(json.dumps(dict(totals=totals, mandatory_joint=joint_totals,
+                          omission_feasibility=omission_totals), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -135,3 +135,45 @@ def test_constrained_oracle_can_distinguish_optimistic_feasibility():
     assert not score_mandatory_joint(row, {"b": (0, 10)})["constrained_feasible"]
     row["mandatory_joint"]["costs"][2] = 250
     assert score_mandatory_joint(row, {"b": (0, 10)})["constrained_feasible"]
+
+
+def test_omission_feasibility_never_counts_omitted_gold_or_empty_packets():
+    from copy import deepcopy
+    import pytest
+    from experiments.public_longmemeval.v8_turn_budget_oracle import omission_feasibility
+
+    row = dict(pool=[["p", 10], ["u", 10], ["g", 10]],
+               mandatory_joint=dict(primary="p", required=[["p", 0, 10], ["u", 0, 10]],
+                                    omissions=[
+                                        dict(source="p", kind="primary",
+                                             costs=[100, None, 100, None, 230, None, 230, None]),
+                                        dict(source="u", kind="update",
+                                             costs=[100, 100, None, None, 300, 300, None, None]),
+                                    ]))
+    assert omission_feasibility(row, {"g": (0, 10)}) == dict(
+        any=True, primary=True, primary_update=False, update=False)
+    assert not omission_feasibility(row, {"p": (0, 10), "g": (0, 10)})["any"]
+    assert not omission_feasibility(row, {"missing": (0, 10)})["any"]
+    bad = deepcopy(row)
+    bad["mandatory_joint"]["omissions"][0]["costs"][1] = 10
+    with pytest.raises(ValueError):
+        omission_feasibility(bad, {"g": (0, 10)})
+
+
+def test_omission_counterfactual_preserves_all_other_required_intervals(monkeypatch):
+    from experiments.public_longmemeval import v8_turn_budget_oracle as oracle
+
+    monkeypatch.setattr(oracle, "BUDGET", 100)
+    question = "When does Atlas open?"
+    base = "Atlas opens Monday."
+    update = "The archive is tidy. " * 10 + "Atlas moved to Friday."
+    row = oracle.costs(question, fixture(base, update, "Atlas open date Friday."), size)
+    joint = row["mandatory_joint"]
+    entries = {x["source"]: x for x in joint["omissions"]}
+    assert set(entries) == {k for k, _, _ in joint["required"]}
+    for key, entry in entries.items():
+        bit = 1 << [k for k, _ in row["pool"]].index(key)
+        remaining_chars = sum(b-a for k, a, b in joint["required"] if k != key)
+        assert entry["costs"][0] == remaining_chars
+        assert all(cost is None for mask, cost in enumerate(entry["costs"]) if mask & bit)
+    assert oracle.omission_feasibility(row, {"2": (0, len("Atlas open date Friday."))})["any"]
