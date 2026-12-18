@@ -159,3 +159,51 @@ def test_explicit_abstain_is_distinct_from_no_plan_in_paired_audit():
     assert pair["old_answerable_explicit_abstain"] == 0
     assert pair["new_answerable_explicit_abstain"] == 1
     assert compare_variants(blocked, explicit, None, True)["new_answerable_explicit_abstain"] == 0
+
+
+def test_literal_witness_is_bound_to_sent_pieces_not_question_or_template():
+    from experiments.public_longmemeval.v8_reader_capacity import check_literal_witnesses
+    rec = observe("Question: Monday?", lambda _: (None, 12), lambda _: ("Monday", 2),
+                  pieces=("user: Sunday",))
+    assert rec["literal_chars"] == 6 and not check_literal_witnesses(rec, ("user: Sunday",))
+    assert not rec["literal_witnesses"]
+    with pytest.raises(ValueError, match="witness drift"):
+        check_literal_witnesses({**rec, "literal_witnesses": [[0, 0, 6]]}, ("user: Sunday",))
+
+
+def test_literal_witness_normalization_boundaries_and_replay():
+    from experiments.public_longmemeval.v8_reader_capacity import check_literal_witnesses
+    pieces = ("user: New   YORK.", "assistant: Newark", "user: yorkshire")
+    rec = observe("q", lambda _: (None, 12), lambda _: ("new york", 2), pieces=pieces)
+    assert rec["literal_witnesses"] == [[0, 6, 14]]
+    assert check_literal_witnesses(rec, pieces)
+    with pytest.raises(ValueError, match="witness drift"):
+        check_literal_witnesses(rec, tuple(reversed(pieces)))
+    short = observe("q", lambda _: (None, 12), lambda _: ("York", 1),
+                    pieces=("Yorkshire", "NewYork", "New York"))
+    assert short["literal_witnesses"] == [[2, 4, 8]]
+
+
+def test_literal_witness_does_not_join_unrelated_pieces_or_claim_entailment():
+    from experiments.public_longmemeval.v8_reader_capacity import check_literal_witnesses
+    rec = observe("q", lambda _: (None, 12), lambda _: ("Monday Friday", 2),
+                  pieces=("Monday", "Friday"))
+    assert not check_literal_witnesses(rec, ("Monday", "Friday"))
+    # A mention can be negated or outdated; this gate must never be treated as proof.
+    rec = observe("q", lambda _: (None, 12), lambda _: ("Monday", 2),
+                  pieces=("Not Monday; changed to Friday.",))
+    assert rec["status"] == "hypothesis" and check_literal_witnesses(rec, ("Not Monday; changed to Friday.",))
+
+
+def test_literal_witness_missing_and_tampered_receipts():
+    from experiments.public_longmemeval.v8_reader_capacity import check_literal_witnesses
+    rec = observe("q", lambda _: (None, 12), lambda _: ("ABSTAIN", 2),
+                  pieces=("Monday",))
+    assert not check_literal_witnesses(rec, ("Monday",))
+    check_receipt(rec)
+    with pytest.raises(ValueError):
+        check_receipt({**rec, "literal_chars": 1})
+    with pytest.raises(ValueError):
+        check_receipt({**rec, "witness_ms": float("nan")})
+    with pytest.raises(ValueError):
+        check_literal_witnesses({**rec, "literal_witnesses": [[0, 0, 6]]}, ("Monday",))
