@@ -161,6 +161,17 @@ jobs:
             --observation-sha256 "$CAPACITY_SHA256" \
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
             --output "$RUNNER_TEMP/capacity-score.json"
+      - name: Diagnose Reader capacity using labelled development turns only
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+          CAPACITY_SHA256: ${{ steps.freeze_capacity.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_capacity labelled-turn-diagnostic \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --observations "$RUNNER_TEMP/capacity-trace.json" \
+            --observation-sha256 "$CAPACITY_SHA256" --model "$RUNNER_TEMP/reader" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/labelled-turn-diagnostic.json"
       - name: Score the frozen spans by labelled turn occurrence
         env:
           TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
@@ -178,5 +189,6 @@ jobs:
             ${{ runner.temp }}/coverage.json
             ${{ runner.temp }}/capacity-trace.json
             ${{ runner.temp }}/capacity-score.json
+            ${{ runner.temp }}/labelled-turn-diagnostic.json
           if-no-files-found: error
           retention-days: 14
