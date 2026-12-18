@@ -322,3 +322,38 @@ def test_semantic_receipts_bind_trace_prediction_and_judge_config():
         with pytest.raises(ValueError):
             cap.aggregate_semantic_receipts(trace, literal, captured,
                                             {**batch, field: "0" * 64}, **kwargs)
+
+
+def test_bm25_capacity_native_is_independent_and_uses_same_compact_budget(tmp_path):
+    import asyncio
+    from experiments.public_longmemeval.v8_reader_capacity import (
+        bm25_capacity_pool, repack_native, native_date, native_text, COMPARISONS,
+    )
+    from experiments.public_longmemeval.v8_reader_delivery import ranked, turns
+    question = "When does Atlas open?"
+    qdate = "2025-01-03T12:00:00+00:00"
+    record = dict(case_id="case-bm25", sessions=[
+        dict(source_id="session-0000", occurred_at="2025-01-01T10:00:00+00:00",
+             turns=[dict(role="user", content="Atlas opens Monday.")]),
+        dict(source_id="session-0001", occurred_at="2025-01-02T11:00:00+00:00",
+             turns=[dict(role="assistant", content="Atlas opens Friday.")]),
+    ])
+    lexical = [r.source_id for r in ranked(question, record, role_aware=False)]
+    row = dict(case_id="case-bm25", bm25_native256=dict(ranking=lexical, pool=lexical))
+    _, pool = bm25_capacity_pool(row, question, record)
+    assert pool == set(lexical)
+    encode = lambda text: (None, len(text))
+    plans = asyncio.run(repack_native(tmp_path / "lexical.db", row, question, qdate,
+                                      record, encode, role_aware=False))
+    assert set(plans) == {"bm25_compact_native"}
+    plan = plans["bm25_compact_native"]
+    assert plan["spans"] and all(key in pool for key, _, _ in plan["spans"])
+    assert native_date("bm25_compact_native", qdate) is None
+    assert plan["tokens"] == encode(native_text(question, plan["spans"], turns(record)))[1]
+    assert 0 < plan["tokens"] <= 256
+    assert COMPARISONS["role_vs_bm25_compact"] == ("bm25_compact_native", "compact_native")
+    for invalid in (dict(ranking=lexical[::-1], pool=lexical),
+                    dict(ranking=lexical, pool=lexical + lexical[:1]),
+                    dict(ranking=lexical, pool=lexical[:-1])):
+        with pytest.raises(ValueError, match="BM25 capacity pool drift"):
+            bm25_capacity_pool({**row, "bm25_native256": invalid}, question, record)
