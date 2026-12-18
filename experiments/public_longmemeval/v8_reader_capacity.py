@@ -397,8 +397,14 @@ def validate_private_predictions(trace, predictions, expected_sha, expected_case
     verify the existing trace/plan via score(), with no raw predictions in
     the public artifact. This function does not call a judge or certify QA.
     """
+    manifest = verify_protocol(PROTOCOL_DIR)
+    cohort_path = PROTOCOL_DIR / "development.case-ids.json"
+    payload = cohort_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != manifest["artifacts"][cohort_path.name]:
+        raise ValueError("development cohort digest mismatch")
     cases = tuple(expected_cases)
-    if len(cases) != 50 or len(set(cases)) != 50:
+    pinned = tuple(sorted(json.loads(payload)))
+    if cases != pinned or len(cases) != 50 or len(set(cases)) != 50:
         raise ValueError("invalid development cohort")
     if (trace["schema"] != SCHEMA or trace["dataset"] != DATASET_SHA256
             or trace["reader"] != REVISION or trace["input_cap"] != INPUT
