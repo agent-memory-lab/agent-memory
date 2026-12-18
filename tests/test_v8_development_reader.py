@@ -201,3 +201,16 @@ def test_span_shadow_requires_question_anchors_and_new_answer():
     assert not span_supported("When does Atlas open?", "Monday", "Orion will open Monday.")
     assert not span_supported("When does Atlas open?", "Atlas", "Atlas will open Monday.")
     assert not span_supported("When?", "Monday", "Monday.")
+
+
+def test_speaker_order_preserves_alternate_sources_and_neutral_queries():
+    from experiments.public_longmemeval.v8_reader_delivery import speaker_order
+
+    s = session("s", *["Atlas"] * 16)
+    for turn in s["turns"][:8]:
+        turn["role"] = "assistant"
+    rows = list(turns(dict(case_id="case-a", sessions=[s])).values())
+    assert speaker_order("Where is Atlas?", rows) == rows[:8]
+    assert speaker_order("What did I say?", rows) == rows[8:14] + rows[:2]
+    assert speaker_order("What did you tell me?", rows) == rows[:8]
+    assert speaker_order("Can you recall my plans?", rows) == rows[8:14] + rows[:2]
