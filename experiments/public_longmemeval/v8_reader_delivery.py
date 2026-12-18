@@ -30,9 +30,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/8"
+PROTOCOL = "v8-development-turn-reader/9"
 PAIR_BUDGET = 256
-PAIR_ARMS = ("extractive", "generative", "compact")
+PAIR_ARMS = ("extractive", "generative", "compact", "span")
 BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
@@ -133,7 +133,7 @@ def validate_generation_audit(audit, calls, output, delivered):
         raise ValueError("invalid generation audit")
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, compact, sent, audit):
+async def paired_read(memory, question, packet, pool, reader, generative, compact, span, sent, audit):
     """Same frozen spans, model revision and limits; measure adapter differences only.
 
     The evidence-only 256-token plan is fixed before either answer dispatch.
@@ -142,7 +142,7 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     """
     planned = coordinates(packet.citations)
     result = dict(plan_status=packet.status, planned=planned, arms={})
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact), strict=True):
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span), strict=True):
         sent.clear()
         audit.clear()
         start = perf_counter()
@@ -180,8 +180,8 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     return result
 
 
-async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None, compact=None):
-    if (generative is None) != (compact is None) or (generative is not None and generative_audit is None):
+async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None, compact=None, span=None):
+    if len({x is None for x in (generative, compact, span)}) != 1 or (generative is not None and generative_audit is None):
         raise ValueError("paired generation requires both adapters and a host audit")
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
@@ -258,7 +258,7 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
                                                  diagnostics=diagnostics)
         if generative is not None:
             result["paired"] = await paired_read(memory, question, pair_packet, pool,
-                                                  reader, generative, compact, sent, generative_audit)
+                                                  reader, generative, compact, span, sent, generative_audit)
         return result
 
 
@@ -282,7 +282,7 @@ async def run(prepared, model_dir, output):
     with tempfile.TemporaryDirectory() as root:
         rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
                              generative=readers["generative"], generative_audit=audit,
-                             compact=readers["compact"])
+                             compact=readers["compact"], span=readers["span"])
                 for cid in sorted(selected)]
     dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
 
@@ -444,6 +444,9 @@ def score(prepared, frozen, data, output, expected_sha):
                 reader_exact=int(bool(reference) and rec["reader_literal"] == reference),
                 delivered_exact=int(bool(reference) and rec["literal"] == reference),
             )
+            paired[arm]["literal"]["exact_with_all_declared_sources"] += int(
+                bool(reference) and rec["literal"] == reference
+                and detail[f"paired_{arm}_declared"]["all_full"])
             paired[arm]["status"][rec["status"]] += 1
             paired[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
                                        returns_on_abstention=int(abstain and bool(rec["delivered"])))
@@ -460,6 +463,9 @@ def score(prepared, frozen, data, output, expected_sha):
                                      output_cap_by_outcome=generation_caps["generative"],
                                       compact_generation_outcomes=generation_reasons["compact"],
                                       compact_output_cap_by_outcome=generation_caps["compact"],
+                                     span_generation_outcomes=generation_reasons["span"],
+                                     span_output_cap_by_outcome=generation_caps["span"],
+                                     span_attribution="host_unique_source_match",
                                      citation_entailment=None),
                   answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))
