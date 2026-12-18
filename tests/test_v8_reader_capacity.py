@@ -207,3 +207,62 @@ def test_literal_witness_missing_and_tampered_receipts():
         check_receipt({**rec, "witness_ms": float("nan")})
     with pytest.raises(ValueError):
         check_literal_witnesses({**rec, "literal_witnesses": [[0, 0, 6]]}, ("Monday",))
+
+
+def test_private_capture_is_in_process_only_and_not_dispatched_over_budget():
+    private = []
+    answer = "Exact Answer, including punctuation."
+    rec = observe("q", lambda _: (None, 256), lambda _: (answer, 8), capture=private)
+    assert private == [answer]
+    assert answer not in str(rec) and rec["status"] == "hypothesis"
+    blocked = observe("q", lambda _: (None, 257), lambda _: pytest.fail("dispatched"),
+                      capture=private)
+    assert blocked["calls"] == 0 and private == [answer]
+
+
+def _private_fixture():
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    cases = tuple(f"case-{i:024x}" for i in range(50))
+    rows = []
+    for cid in cases:
+        rows.append(dict(case_id=cid, arms={name: no_plan() for name in cap.ARMS}))
+    # Exercise both dispatched states and explicit empty output.
+    rows[0]["arms"]["compact_native"] = observe("q", lambda _: (None, 12),
+                                                 lambda _: ("Monday.", 2))
+    rows[1]["arms"]["dated_native"] = observe("q", lambda _: (None, 12),
+                                               lambda _: ("ABSTAIN", 2))
+    rows[2]["arms"]["indexed_native"] = observe("q", lambda _: (None, 12),
+                                                 lambda _: ("", 1))
+    private = ((cases[0], "compact_native", "Monday."),
+               (cases[1], "dated_native", "ABSTAIN"),
+               (cases[2], "indexed_native", ""))
+    trace = dict(schema=cap.SCHEMA, dataset=cap.DATASET_SHA256, reader=cap.REVISION,
+                 input_cap=cap.INPUT, output_cap=cap.OUTPUT, rows=rows)
+    return trace, private, cases
+
+
+def test_private_predictions_freeze_exact_text_and_all_dispatches():
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    trace, private, cases = _private_fixture()
+    digest = cap.private_prediction_digest(private)
+    result = cap.validate_private_predictions(trace, private, digest, cases)
+    assert len(result) == 3
+    assert result[cases[0], "compact_native"] == "Monday."
+    changed = ((cases[0], "compact_native", "monday."), *private[1:])
+    with pytest.raises(ValueError, match="digest mismatch"):
+        cap.validate_private_predictions(trace, changed, digest, cases)
+
+
+def test_private_predictions_reject_missing_duplicate_extra_and_mismatched_receipts():
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    trace, private, cases = _private_fixture()
+    variants = [private[:-1], (*private, private[0]),
+                (*private, (cases[3], "compact_native", "extra")),
+                ((cases[0], "compact_native", "Friday"), *private[1:])]
+    for variant in variants:
+        with pytest.raises(ValueError):
+            cap.validate_private_predictions(trace, variant,
+                                             cap.private_prediction_digest(variant), cases)
+    with pytest.raises(ValueError, match="cohort"):
+        cap.validate_private_predictions(trace, private,
+                                         cap.private_prediction_digest(private), cases[::-1])
