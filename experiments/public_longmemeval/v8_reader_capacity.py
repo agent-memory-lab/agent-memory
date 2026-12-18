@@ -230,6 +230,33 @@ def anchored_capacity_pool(row, question, record):
     return candidates, {r.source_id for r in candidates if len(r.text) <= MAX_SOURCE_WINDOW_CHARS}
 
 
+def anchor_delivery_audit(lexical, eligible_pool, bm25_spans, fused_spans):
+    """Measure lexical prefix survival in actual sent evidence, without labels.
+
+    Eligibility is evaluated after the source-size gate. A retained candidate
+    alone is not a delivered span; full means the whole raw turn (including
+    its role prefix), not semantic sufficiency.
+    """
+    prefix = {r.source_id: len(r.text) for r in lexical[:DEPTH // 2]}
+    eligible = set(prefix).intersection(eligible_pool)
+
+    def sent(spans):
+        return {key: (start, end) for key, start, end in spans if key in eligible}
+
+    old, new = sent(bm25_spans), sent(fused_spans)
+    a, b = set(old), set(new)
+    old_full = {k for k in a if old[k] == (0, prefix[k])}
+    new_full = {k for k in b if new[k] == (0, prefix[k])}
+    return dict(prefix=len(prefix), eligible=len(eligible),
+                ineligible=len(prefix) - len(eligible),
+                bm25_sent=len(a), fused_sent=len(b),
+                sent_shared=len(a & b), sent_lost=len(a - b),
+                sent_gained=len(b - a),
+                bm25_full=len(old_full), fused_full=len(new_full),
+                full_lost=len(old_full - new_full),
+                full_gained=len(new_full - old_full))
+
+
 async def repack_native(db, row, question, question_date, record, encode, *,
                         role_aware=True, anchored=False):
     """Same candidate pool and ranked selection, target Reader's actual render cost.
@@ -569,6 +596,7 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
              if (k := "case-" + stable(r["question_id"])[:24]) in selected}
     totals = {a: Counter() for a in ARMS}
     paired, sufficient = Counter(), Counter()
+    anchor_delivery = Counter()
     comparisons = {name: Counter() for name in COMPARISONS}
     cases = []
     for baseline, row in zip(rows, trace["rows"], strict=True):
@@ -588,7 +616,7 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
         detail = dict(case_id=cid, category=raw["question_type"], complete=complete,
                       is_abstention=abstain, literal_comparable=bool(reference), arms={})
         source_map = turns(records[cid])
-        _, lexical_pool = bm25_capacity_pool(baseline, queries[cid]["question"], records[cid])
+        lexical_candidates, lexical_pool = bm25_capacity_pool(baseline, queries[cid]["question"], records[cid])
         _, anchored_pool = anchored_capacity_pool(baseline, queries[cid]["question"], records[cid])
         for name, rec in row["arms"].items():
             arm_spans = spans if name in FIXED_ARMS else []
@@ -632,6 +660,14 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
                                 filtered_exact=int(exact and not witnessed),
                                 filtered_abstention_hypothesis=int(abstain and rec["status"] == "hypothesis" and not witnessed),
                                 witness_ms=rec["witness_ms"])
+        def delivered(name):
+            return row["native_plans"][name]["spans"] if row["arms"][name]["calls"] else []
+
+        anchor = anchor_delivery_audit(
+            lexical_candidates, anchored_pool,
+            delivered("bm25_compact_native"), delivered("anchored_compact_native"))
+        detail["anchor_delivery"] = anchor
+        anchor_delivery.update(anchor)
         for name, (before, after) in COMPARISONS.items():
             comparisons[name].update(compare_variants(row["arms"][before], row["arms"][after],
                                                        reference, abstain))
@@ -653,6 +689,7 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
     report = dict(schema=SCHEMA, observation_sha=observation_sha, baseline_sha=expected_sha,
                   totals=totals, comparisons=comparisons, common_dispatch=paired,
                   common_dispatch_full_labelled_turns=sufficient,
+                  anchor_delivery=anchor_delivery,
                   answer_accuracy=None, citation_entailment=None,
                   literal_witness_control="post-generation normalized substring; no semantic support claim; no extra model calls",
                   cases=cases)
