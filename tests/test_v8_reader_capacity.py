@@ -222,7 +222,8 @@ def test_private_capture_is_in_process_only_and_not_dispatched_over_budget():
 
 def _private_fixture():
     from experiments.public_longmemeval import v8_reader_capacity as cap
-    cases = tuple(f"case-{i:024x}" for i in range(50))
+    import json
+    cases = tuple(sorted(json.loads((cap.PROTOCOL_DIR / "development.case-ids.json").read_bytes())))
     rows = []
     for cid in cases:
         rows.append(dict(case_id=cid, arms={name: no_plan() for name in cap.ARMS}))
