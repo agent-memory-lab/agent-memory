@@ -30,9 +30,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/7"
+PROTOCOL = "v8-development-turn-reader/8"
 PAIR_BUDGET = 256
-PAIR_ARMS = ("extractive", "generative")
+PAIR_ARMS = ("extractive", "generative", "compact")
 BUDGETS = (128, 256, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
@@ -133,16 +133,16 @@ def validate_generation_audit(audit, calls, output, delivered):
         raise ValueError("invalid generation audit")
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, sent, audit):
+async def paired_read(memory, question, packet, pool, reader, generative, compact, sent, audit):
     """Same frozen spans, model revision and limits; measure adapter differences only.
 
     The evidence-only 256-token plan is fixed before either answer dispatch.
-    Both routes retain the 512-token full prompt and 48-token output caps.
+    All routes retain the 512-token full prompt and 48-token output caps.
     The plan is not a declaration of semantic sufficiency.
     """
     planned = coordinates(packet.citations)
     result = dict(plan_status=packet.status, planned=planned, arms={})
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative), strict=True):
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact), strict=True):
         sent.clear()
         audit.clear()
         start = perf_counter()
@@ -159,16 +159,16 @@ async def paired_read(memory, question, packet, pool, reader, generative, sent, 
                 or (delivered and delivered != actual)
                 or bool(delivered) != bool(answer.answer)
                 or any(ref not in delivered for ref in declared)
-                or (name == "generative" and (bool(declared) != bool(delivered)
+                or (name != "extractive" and (bool(declared) != bool(delivered)
                                                or (delivered and answer.status != "proposed")))
                 or (name == "extractive" and declared)
                 or (sent and not (0 < answer.input_tokens == answer.counted_input <= INPUT
                                   and 0 <= answer.output_tokens <= 48))):
             raise ValueError("paired Reader trace mismatch")
-        if len(audit) != (len(sent) if name == "generative" else 0):
+        if len(audit) != (len(sent) if name != "extractive" else 0):
             raise ValueError("generation audit count mismatch")
         observation = audit[0] if audit else None
-        if name == "generative":
+        if name != "extractive":
             validate_generation_audit(observation, len(sent), answer.output_tokens or 0, delivered)
         result["arms"][name] = dict(
             status=answer.status, sent=actual, delivered=delivered, declared=declared,
@@ -180,9 +180,9 @@ async def paired_read(memory, question, packet, pool, reader, generative, sent, 
     return result
 
 
-async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None):
-    if generative is not None and generative_audit is None:
-        raise ValueError("paired generation requires a host audit")
+async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None, compact=None):
+    if (generative is None) != (compact is None) or (generative is not None and generative_audit is None):
+        raise ValueError("paired generation requires both adapters and a host audit")
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
     question = query["question"]
@@ -258,7 +258,7 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
                                                  diagnostics=diagnostics)
         if generative is not None:
             result["paired"] = await paired_read(memory, question, pair_packet, pool,
-                                                  reader, generative, sent, generative_audit)
+                                                  reader, generative, compact, sent, generative_audit)
         return result
 
 
@@ -281,7 +281,8 @@ async def run(prepared, model_dir, output):
 
     with tempfile.TemporaryDirectory() as root:
         rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
-                             generative=readers["generative"], generative_audit=audit)
+                             generative=readers["generative"], generative_audit=audit,
+                             compact=readers["compact"])
                 for cid in sorted(selected)]
     dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
 
@@ -329,7 +330,8 @@ def score(prepared, frozen, data, output, expected_sha):
     paired = {a: {k: Counter() for k in ("sent", "delivered", "declared", "status", "usage", "literal")}
               for a in PAIR_ARMS}
     pair_counts = Counter()
-    generation_reasons, generation_caps = Counter(), Counter()
+    generation_reasons = {a: Counter() for a in PAIR_ARMS if a != "extractive"}
+    generation_caps = {a: Counter() for a in generation_reasons}
     for row in trace["rows"]:
         key = row["case_id"]
         truth = raw[key]
@@ -409,14 +411,15 @@ def score(prepared, frozen, data, output, expected_sha):
                 or set(pair["arms"]) != set(PAIR_ARMS)):
             raise ValueError("paired plan differs from frozen handoff")
         pair_counts.update(cases=1, planned=int(bool(planned)),
-                           both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in PAIR_ARMS)))
+                           both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in ("extractive", "generative"))),
+                           generative_both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in ("generative", "compact"))))
         for arm, rec in pair["arms"].items():
             if (rec["calls"] not in (0, 1) or bool(rec["sent"]) != bool(rec["calls"])
                     or (rec["sent"] and rec["sent"] != planned)
                     or (rec["delivered"] and rec["delivered"] != rec["sent"])
                     or any(ref not in rec["delivered"] for ref in rec["declared"])
                     or (arm == "extractive" and rec["declared"])
-                    or (arm == "generative" and (bool(rec["declared"]) != bool(rec["delivered"])
+                    or (arm != "extractive" and (bool(rec["declared"]) != bool(rec["delivered"])
                                                   or (rec["delivered"] and rec["status"] != "proposed")))
                     or bool(rec["literal"]) != bool(rec["delivered"])
                     or bool(rec["reader_literal"]) != bool(rec["literal"])
@@ -424,11 +427,11 @@ def score(prepared, frozen, data, output, expected_sha):
                     or (not rec["calls"] and (rec["input"] or rec["output"]))):
                 raise ValueError("invalid paired Reader trace")
             observation = rec["generation_audit"]
-            if arm == "generative":
+            if arm != "extractive":
                 validate_generation_audit(observation, rec["calls"], rec["output"], rec["delivered"])
                 if observation is not None:
-                    generation_reasons[observation["reason"]] += 1
-                    generation_caps[observation["reason"]] += int(observation["output_cap_reached"])
+                    generation_reasons[arm][observation["reason"]] += 1
+                    generation_caps[arm][observation["reason"]] += int(observation["output_cap_reached"])
             elif observation is not None:
                 raise ValueError("unexpected extractive generation audit")
             for stage in ("sent", "delivered", "declared"):
@@ -453,8 +456,10 @@ def score(prepared, frozen, data, output, expected_sha):
                   budget_failures=budget_failures,
                   paired_reader=dict(plan_budget=PAIR_BUDGET, input_cap=INPUT, output_cap=48,
                                      counts=pair_counts, arms=paired, answer_accuracy=None,
-                                     generation_outcomes=generation_reasons,
-                                     output_cap_by_outcome=generation_caps,
+                                     generation_outcomes=generation_reasons["generative"],
+                                     output_cap_by_outcome=generation_caps["generative"],
+                                      compact_generation_outcomes=generation_reasons["compact"],
+                                      compact_output_cap_by_outcome=generation_caps["compact"],
                                      citation_entailment=None),
                   answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))

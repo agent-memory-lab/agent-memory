@@ -98,7 +98,7 @@ def test_candidate_pool_not_prepacked_by_reader_limit(tmp_path):
 
 
 def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
-    from agent_memory.retrieval.evidence_research_reader import GenerativeEvidenceReader
+    from agent_memory.retrieval.evidence_research_reader import CompactGenerativeEvidenceReader, GenerativeEvidenceReader
 
     sent = []
 
@@ -112,6 +112,15 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
             sent.append(json.loads(packet))
             return await super().__call__(packet, records, allowance)
 
+    class Compact(CompactGenerativeEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
+    async def compact_generate(prompt, allowance):
+        assert json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+        return ResearchModelReply("1: Monday", input_tokens=len(prompt.split()), output_tokens=2)
+
     async def extract(prompt, allowance):
         return ResearchModelReply("Monday", input_tokens=len(prompt.split()), output_tokens=1)
 
@@ -124,6 +133,9 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     extractive = Extractive(extract, count_output=lambda s: len(s.split()))
     audit = []
     generative = Generative(generate, count_output=lambda s: len(s.split()), audit=audit.append)
+    compact = Compact(compact_generate, count_output=lambda s: len(s.split()), audit=audit.append)
+    _, compact_reader = bound(compact, grant, budget=512,
+                              count=lambda s: len(compact.render(s).split()))
     count = lambda s: len(extractive.render(s).split())
     _, reader = bound(extractive, grant, budget=512, count=count)
     _, generator = bound(generative, grant, budget=512,
@@ -133,7 +145,7 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
         session("session-0000", "Atlas opens Monday."),
     ])
     result = asyncio.run(replay(tmp_path / "paired.db", query, record, reader, sent,
-                                count, generative=generator, generative_audit=audit))
+                                count, generative=generator, generative_audit=audit, compact=compact_reader))
     pair = result["paired"]
     assert pair["planned"] == result["handoff"]["256"]["spans"]
     for arm in pair["arms"].values():
@@ -142,6 +154,9 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
     assert pair["arms"]["generative"]["generation_audit"]["reason"] == "accepted"
+    assert pair["arms"]["compact"]["declared"] == pair["planned"]
+    assert pair["arms"]["compact"]["status"] == "proposed"
+    assert pair["arms"]["compact"]["generation_audit"]["reason"] == "accepted"
     assert pair["arms"]["extractive"]["generation_audit"] is None
     assert "Monday" not in json.dumps(result)
 

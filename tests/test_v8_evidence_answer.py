@@ -476,3 +476,45 @@ def test_generative_proposal_cannot_escape_source_revocation(tmp_path, erase_at)
             assert len(calls) == result.model_calls == int(erase_at == "transport")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("raw,reason", [
+    ("1: Friday", "accepted"), ("1,1: Friday", "ordinal_duplicate"),
+    ("999: Friday", "ordinal_invalid"), ("0: Friday", "ordinal_invalid"),
+    ("Friday", "invalid_format"), ("1: Friday\n2: Monday", "invalid_format"),
+    ("ABSTAIN", "explicit_abstain"), (" ", "empty_decoded"),
+])
+def test_compact_generation_reuses_native_provenance(store, raw, reason):
+    from agent_memory.retrieval.evidence_research_reader import (
+        CompactGenerativeEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            text = "Atlas correction: Friday, except holidays."
+            ref = SourceEvidence.from_quote((await memory.observe(text)).event_id, text)
+            audit = []
+
+            async def transport(prompt, allowance):
+                assert json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"] == [
+                    {"number": 1, "text": text}
+                ]
+                return ResearchModelReply(raw, input_tokens=len(prompt.split()), output_tokens=3)
+
+            adapter = CompactGenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()),
+                                                      audit=audit.append)
+            _, reader = bound(adapter, grant, budget=512,
+                              count=lambda s: len(adapter.render(s).split()))
+            refs = (ref,)
+            result = await memory.answer_from_evidence(QUESTION, ((refs,),), reader=reader)
+            assert result.model_calls == 1 and result.output_tokens == 3
+            assert len(audit) == 1 and audit[0]["reason"] == reason
+            if reason == "accepted":
+                assert result.status == "proposed" and result.answer == "Friday"
+                assert result.reader_citations == result.citations == (ref,)
+            else:
+                assert result.status == "abstained" and result.answer is None
+                assert not result.citations and not result.reader_citations
+
+    asyncio.run(run())

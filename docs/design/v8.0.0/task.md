@@ -149,3 +149,8 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 生成式 Reader 分类诊断（待验）
 
 真实 /6 [运行](https://github.com/agent-memory-lab/agent-memory/actions/runs/50177443106) 50题完成、生成31次但0有效提案，13次触及输出上限。/7 保留原模型、冻结256-token 计划、512/48限额与原 JSON 解析验收，增加单一解析路径的仅类别审计（空解码、输出重计超限、JSON、schema、答案、显式拒答、序号缺失/无效/重复、提案通过）。达到输出上限是独立观测，不等价于截断；解析通过不等价于蕴含或终验通过。逐题冻结并在评分端重新校验调用/计量绑定，不导出生成正文，不改变默认策略。回归现有双库生成式 Reader、SQLite 配对及分类一致性；实际 CI 与真实 /7 尚未运行，不能宣称质量提升。下一批在分类证据基础上同证据比较紧凑格式，不使用450留出或付费调用。回退仅还原本批代码、测试及清单。
+
+
+### V8-26 · /7 真实负结果与 /8 紧凑协议对照（待验）
+
+/7 [真实工作流](https://github.com/agent-memory-lab/agent-memory/actions/runs/50187090893) 50题、31次生成、0有效提案：invalid_json 19（其中13触及48输出cap）、invalid_schema 10、empty_decoded 2；其余分类0。正式QA与蕴含仍为null。[常规CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/50187091024) 24/24成功（含core/postgres-live），双架构容器仍失败。/8 新增显式 CompactGenerativeEvidenceReader，格式为一行序号及短答（如 1,2: Friday）或 ABSTAIN，复用原生成适配器的预算、引用序号、用量、授权、终验和proposed语义；不猜测引用、不重试、不改变JSON或默认策略。固定同一256-token取证、同一FLAN-T5-small、512/48上限，同时运行抽取、JSON、紧凑三路，各自单调用且冻结后独立评分；分开记录两种生成失败分类、共同派发及用量。新增双库受控传输与SQLite三路坐标一致性回归。真实 /8 与完整CI待验，未使用450留出或新增付费API；紧凑模板与格式同时变化，不能单独归因于语法。回退本批五个源码文件及台账清单。

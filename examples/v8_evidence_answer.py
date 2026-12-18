@@ -14,7 +14,7 @@ from agent_memory.model_execution import ModelRuntime
 from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.evidence import SourceEvidence
 from agent_memory.retrieval.evidence_research_reader import (
-    ExtractiveEvidenceReader, GenerativeEvidenceReader, ResearchModelReply,
+    CompactGenerativeEvidenceReader, ExtractiveEvidenceReader, GenerativeEvidenceReader, ResearchModelReply,
 )
 
 REVISION = "0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab"
@@ -63,6 +63,11 @@ def offline_readers(path, sent, *, include_generative=False, generative_audit=No
             sent.append(json.loads(packet))
             return await super().__call__(packet, records, allowance)
 
+    class ObservedCompact(CompactGenerativeEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
     class JsonControl(ExtractiveEvidenceReader):
         @staticmethod
         def render(packet):
@@ -88,6 +93,9 @@ def offline_readers(path, sent, *, include_generative=False, generative_audit=No
                "text": bind(ObservedReader(read, count_output=count_output))}
     if include_generative:
         readers["generative"] = bind(ObservedGenerative(
+            read, count_output=count_output, audit=generative_audit
+        ))
+        readers["compact"] = bind(ObservedCompact(
             read, count_output=count_output, audit=generative_audit
         ))
     return readers
