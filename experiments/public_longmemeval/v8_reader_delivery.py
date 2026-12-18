@@ -31,7 +31,7 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/10"
+PROTOCOL = "v8-development-turn-reader/11"
 PAIR_BUDGET = 256
 PAIR_ARMS = ("extractive", "generative", "compact", "span")
 FALLBACK = 384
@@ -58,10 +58,25 @@ def turns(record):
     return result
 
 
-def ranked(question, record):
+def speaker_order(question, candidates):
+    """Promote at most six in-role hits, preserving room for other speakers."""
+    if re.search(r"\b(?:your|assistant|you\s+(?:tell|told|suggest\w*|recommend\w*|say|said|give|gave|mention\w*|advise\w*|provide\w*))\b", question, re.I):
+        role = "assistant: "
+    elif re.search(r"\b(?:i|my|mine|me|we|our)\b", question, re.I):
+        role = "user: "
+    else:
+        return candidates[:DEPTH]
+    preferred = [r for r in candidates if r.text.startswith(role)][:DEPTH - 2]
+    chosen = {r.source_id for r in preferred}
+    return (preferred + [r for r in candidates if r.source_id not in chosen])[:DEPTH]
+
+
+def ranked(question, record, *, baseline=None):
     rows = turns(record)
-    order = bm25(question, list(rows.values()), DEPTH)
-    return [rows[k] for k in order]
+    order = bm25(question, list(rows.values()), 2 * DEPTH)
+    if baseline is not None:
+        baseline.extend(order[:DEPTH])
+    return speaker_order(question, [rows[k] for k in order])
 
 
 class FrozenPool:
@@ -359,18 +374,22 @@ def score(prepared, frozen, data, output, expected_sha):
         truth = raw[key]
         abstain = "_abs" in truth["question_id"]
         gold = {} if abstain else labels(truth)
-        order = ranked(queries[key]["question"], records[key])
+        baseline = []
+        order = ranked(queries[key]["question"], records[key], baseline=baseline)
+        old_hits = gold.keys() & set(baseline)
         sizes = {r.source_id: len(r.text) for r in order}
         pool = set(row["pool"])
         eligible = {key for key, size in sizes.items() if size <= MAX_SOURCE_WINDOW_CHARS}
         if (row["ranking"] != list(sizes) or pool != eligible or len(row["pool"]) != len(pool)
                 or set(row["arms"]) != set(ARMS)):
             raise ValueError("unexpected candidate identity")
-        totals.update(cases=1, scored_cases=int(bool(gold)), labelled_turns=len(gold),
+        new_hits = gold.keys() & pool
+        totals.update(bm25_hits=len(old_hits), bm25_complete=int(bool(gold) and len(old_hits) == len(gold)),
+                      gained=len(new_hits - old_hits), lost=len(old_hits - new_hits), cases=1, scored_cases=int(bool(gold)), labelled_turns=len(gold),
                       abstention_cases=int(abstain), oversized=row["oversized"],
                       top8_turns=len(gold.keys() & sizes.keys()), pool_turns=len(gold.keys() & pool),
                       pool_all=int(bool(gold) and gold.keys() <= pool))
-        detail = dict(case_id=key, labelled_turns=len(gold), category=truth["question_type"],
+        detail = dict(case_id=key, gained=len(new_hits - old_hits), lost=len(old_hits - new_hits), labelled_turns=len(gold), category=truth["question_type"],
                       pool_turns=len(gold.keys() & pool))
         if set(row["handoff"]) != set(handoff):
             raise ValueError("unexpected evidence budget")
