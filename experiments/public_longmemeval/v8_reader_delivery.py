@@ -7,6 +7,7 @@ import argparse
 import asyncio
 from collections import Counter
 from datetime import datetime
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ import tempfile
 from time import perf_counter
 
 from agent_memory import AgentMemory, MemoryScope
-from agent_memory.domain import MemoryEvent, MemoryItem, MemoryKind
+from agent_memory.domain import MemoryEvent, MemoryItem, MemoryKind, MemoryQuery
 from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
 from agent_memory.runtime import MemoryLimits
 from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
@@ -23,7 +24,10 @@ from agent_memory.retrieval.evidence_research_reader import (
 )
 from agent_memory.retrieval.fusion import FusedCandidate
 from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence
-from agent_memory.retrieval.premise_discovery import focused_premises, ranked_evidence
+from agent_memory.retrieval.premise_discovery import focused_premises, ranked_evidence, _context_interval
+from agent_memory.retrieval.analyzer import lexical_terms, query_content_anchors
+from agent_memory.retrieval.coverage_plan import _term_key
+from agent_memory.retrieval.joint_packing import requires_context
 from agent_memory.sqlite import SQLiteMemoryRepository
 from examples.v8_evidence_answer import REVISION, offline_readers
 from examples.v8_span_selector import REVISION as SPANQA_REVISION, offline_span_reader
@@ -32,9 +36,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/13"
+PROTOCOL = "v8-development-turn-reader/14"
 PAIR_BUDGET = 256
-PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa", "native256")
+PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa", "native256", "native256_rescue")
 FALLBACK = 384
 BUDGETS = (128, 256, FALLBACK, 512)
 ARMS = ("whole", "discover", "focused")
@@ -167,8 +171,66 @@ def span_supported(question, answer, source):
     return bool(anchors) and len(anchors & terms(source)) * 3 >= 2 * len(anchors)
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit):
-    """Shared FLAN plan plus a separate strict MiniLM-native 256-token control.
+def rescue_ordinary(question, bundle, baseline, count):
+    """Research-only prefix alternatives; never drop an existing source ID.
+
+    Keep all qualified turns intact. A compact prefix retains role and every
+    detected anchor, date, number and contextual sentence. Neither lexical
+    coverage nor additional source IDs establishes semantic sufficiency.
+    """
+    diagnostics = {}
+    native = ranked_evidence(question, bundle, count_input=count,
+                             input_budget=PAIR_BUDGET, item_limit=DEPTH,
+                             diagnostics=diagnostics)
+    if native != baseline:
+        raise ValueError("native plan differs from local replay")
+    if diagnostics["branch"] != "ordinary_fill" or not baseline.citations:
+        return baseline
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    if not terms:
+        return baseline
+    initial = {ref.source_id: ref for ref in baseline.citations}
+    rows = bundle.relevant_memories
+
+    def short(m):
+        whole = SourceEvidence.from_quote(m.id, m.text)
+        if requires_context(m.text):
+            return whole
+        ref = _context_interval(m, terms)
+        # Preserve the original leading speaker and possible antecedents.
+        return replace(ref, span=replace(ref.span, start=0))
+
+    def pack(refs):
+        return minimum_evidence(bundle, question, ((tuple(refs.values()),),),
+                                count_input=count, input_budget=PAIR_BUDGET,
+                                item_limit=DEPTH)
+
+    best = baseline
+    for shrink in (False, True):
+        refs = dict(initial)
+        if shrink:
+            refs = {m.id: short(m) for m in rows if m.id in initial}
+        candidate = pack(refs)
+        if candidate.status != "covered":
+            continue
+        for m in rows:
+            if m.id in refs or not terms.intersection(map(_term_key, lexical_terms(m.text))):
+                continue
+            for ref in (SourceEvidence.from_quote(m.id, m.text), short(m)):
+                trial = {**refs, m.id: ref}
+                proposed = pack(trial)
+                if proposed.status == "covered":
+                    refs, candidate = trial, proposed
+                    break
+        if (len(refs) > len(initial) and
+                (len(candidate.citations), -candidate.input_tokens) >
+                (len(best.citations), -best.input_tokens)):
+            best = replace(candidate, status="partial")
+    return best
+
+
+async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit, bundle, scope):
+    """Shared FLAN plan plus native MiniLM 256-token control and rescue.
 
     Use 384 only if the 256-token plan exceeded budget, before any dispatch.
     All routes retain the 512-token full prompt and 48-token output caps.
@@ -177,7 +239,8 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     shared = packet
     planned = coordinates(packet.citations)
     result = dict(plan_status=packet.status, planned=planned, arms={})
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa, spanqa), strict=True):
+    native = None
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa, spanqa, spanqa), strict=True):
         sent.clear()
         audit.clear()
         start = perf_counter()
@@ -185,8 +248,16 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
         if name == "native256":
             packet = await memory.prepare_evidence(question, reader=bound_reader, input_budget=PAIR_BUDGET)
             planned = coordinates(packet.citations)
+            native = packet
             result["native_plan"] = dict(spans=planned, tokens=packet.input_tokens or 0,
                                          status=packet.status)
+        elif name == "native256_rescue":
+            counter = bound_reader.evidence_counter(MemoryQuery(scope, question), PAIR_BUDGET)
+            packet = rescue_ordinary(question, bundle, native, counter)
+            planned = coordinates(packet.citations)
+            result["rescue_plan"] = dict(spans=planned, tokens=packet.input_tokens or 0,
+                                         status=packet.status)
+        if name in ("native256", "native256_rescue"):
             if sent or audit or (planned and not 0 < packet.input_tokens <= PAIR_BUDGET):
                 raise ValueError("invalid native plan")
         answer = (await memory.answer_from_evidence(
@@ -197,7 +268,7 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
         delivered = coordinates(answer.citations)
         declared = coordinates(answer.reader_citations)
         if (len(sent) != answer.total_model_calls or len(sent) > 1
-                or (name == "native256" and sent and answer.input_tokens != packet.input_tokens)
+                or (name in ("native256", "native256_rescue") and sent and answer.input_tokens != packet.input_tokens)
                 or (sent and actual != planned)
                 or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)
                 or (delivered and delivered != actual)
@@ -305,7 +376,7 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
                                                  diagnostics=diagnostics)
         if generative is not None:
             result["paired"] = await paired_read(memory, question, pair_packet, pool,
-                                                  reader, generative, compact, span, spanqa, sent, generative_audit)
+                                                  reader, generative, compact, span, spanqa, sent, generative_audit, bundle, scope)
         return result
 
 
@@ -476,9 +547,19 @@ def score(prepared, frozen, data, output, expected_sha):
                 or len({k for k, _, _ in spans}) != len(spans)
                 or any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in spans)):
             raise ValueError("invalid frozen native plan")
+        rescue = pair["rescue_plan"]
+        if (bool(rescue["spans"]) != (rescue["status"] == "partial")
+                or bool(rescue["spans"]) != bool(rescue["tokens"])
+                or not 0 <= rescue["tokens"] <= PAIR_BUDGET
+                or len({k for k, _, _ in rescue["spans"]}) != len(rescue["spans"])
+                or any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in rescue["spans"])
+                or not {k for k, _, _ in spans} <= {k for k, _, _ in rescue["spans"]}):
+            raise ValueError("invalid frozen rescue plan")
+        pair_counts["rescue_changed"] += int(rescue != native)
         for arm, rec in pair["arms"].items():
-            planned = spans if arm == "native256" else pair["planned"]
-            if arm == "native256" and rec["calls"] and rec["input"] != native["tokens"]:
+            plan = native if arm == "native256" else rescue if arm == "native256_rescue" else None
+            planned = plan["spans"] if plan is not None else pair["planned"]
+            if plan is not None and rec["calls"] and rec["input"] != plan["tokens"]:
                 raise ValueError("native input differs from plan")
             if (rec["calls"] not in (0, 1) or bool(rec["sent"]) != bool(rec["calls"])
                     or (rec["sent"] and rec["sent"] != planned)
@@ -492,7 +573,7 @@ def score(prepared, frozen, data, output, expected_sha):
                     or (rec["calls"] and not (0 < rec["input"] <= INPUT and 0 <= rec["output"] <= 48))
                     or (not rec["calls"] and (rec["input"] or rec["output"]))):
                 raise ValueError("invalid paired Reader trace")
-            if arm in ("spanqa", "native256") and rec["output"] != 0:
+            if arm in ("spanqa", "native256", "native256_rescue") and rec["output"] != 0:
                 raise ValueError("discriminative Reader generated tokens")
             observation = rec["generation_audit"]
             if arm != "extractive":
@@ -521,6 +602,16 @@ def score(prepared, frozen, data, output, expected_sha):
                 old = bool(reference) and base["literal"] == reference
                 pair_counts.update(native_gained_exact=int(hit and not old),
                                    native_lost_exact=int(old and not hit))
+            if arm == "native256_rescue":
+                base = pair["arms"]["native256"]
+                hit = bool(reference) and rec["literal"] == reference
+                old = bool(reference) and base["literal"] == reference
+                pair_counts.update(rescue_gained_exact=int(hit and not old),
+                                   rescue_lost_exact=int(old and not hit),
+                                   rescue_gained_sources=int(detail["paired_native256_rescue_sent"]["all_full"] and
+                                                             not detail["paired_native256_sent"]["all_full"]),
+                                   rescue_lost_sources=int(detail["paired_native256_sent"]["all_full"] and
+                                                           not detail["paired_native256_rescue_sent"]["all_full"]))
             if arm == "span":
                 keep = pair["span_supported"]
                 if type(keep) is not bool or (keep and len(rec["declared"]) != 1):
@@ -551,6 +642,7 @@ def score(prepared, frozen, data, output, expected_sha):
                                      span_attribution="host_unique_source_match",
                                      spanqa_outcomes=generation_reasons["spanqa"],
                                       native256_outcomes=generation_reasons["native256"],
+                                     rescue_outcomes=generation_reasons["native256_rescue"],
                                      spanqa_model=SPANQA_REVISION,
                                      spanqa_attribution="host_context_offset",
                                      spanqa_input_accounting="MiniLM tokenizer, not FLAN tokenizer",

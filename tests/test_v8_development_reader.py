@@ -171,6 +171,8 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     assert pair["native_plan"]["spans"] == pair["arms"]["native256"]["sent"]
     assert 0 < pair["native_plan"]["tokens"] == pair["arms"]["native256"]["input"] <= 256
     assert pair["arms"]["native256"]["output"] == 0
+    assert pair["rescue_plan"] == pair["native_plan"]
+    assert pair["arms"]["native256_rescue"]["output"] == 0
     assert pair["arms"]["extractive"]["declared"] == []
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
@@ -243,3 +245,36 @@ def test_spanqa_legal_context_and_null():
     assert best_context_span([20] + start[1:], end, offsets, sequence, regions) is None
     with pytest.raises(ValueError):
         best_context_span([float("nan")] + start[1:], end, offsets, sequence, regions)
+
+
+def test_rescue_ordinary_keeps_baseline_and_qualified_turns(tmp_path):
+    from agent_memory import AgentMemory, MemoryScope
+    from experiments.public_longmemeval.v8_reader_delivery import (
+        CANDIDATE_LIMITS, ranked, seed, rescue_ordinary,
+    )
+    from agent_memory.retrieval.premise_discovery import ranked_evidence
+
+    async def check():
+        question = "Where is Atlas?"
+        scope = MemoryScope("development", session_id="case-rescue")
+        record = dict(case_id="case-rescue", sessions=[session(
+            "session-0000", "Atlas is in Paris. " + "The office filed paperwork. " * 58,
+            "Atlas is near Lyon. " + "The archive closed. " * 55,
+        )])
+        rows = ranked(question, record)
+        db = tmp_path / "rescue.db"
+        pipeline = await seed(db, scope, question, rows)
+        async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline,
+                                     limits=CANDIDATE_LIMITS) as memory:
+            bundle = await memory.recall(question)
+            count = lambda p: sum(len(e["text"].split()) for e in json.loads(p)["evidence"]) + 8
+            baseline = ranked_evidence(question, bundle, count_input=count, input_budget=256, item_limit=8)
+            result = rescue_ordinary(question, bundle, baseline, count)
+            assert len(baseline.citations) == 1 and len(result.citations) == 2
+            assert {r.source_id for r in baseline.citations} <= {r.source_id for r in result.citations}
+            assert result.input_tokens <= 256
+            assert result.status == "partial"
+            for ref in result.citations:
+                text = next(m.text for m in bundle.relevant_memories if m.id == ref.source_id)
+                assert ref.span.start == 0 and "Atlas" in text[:ref.span.end]
+    asyncio.run(check())
