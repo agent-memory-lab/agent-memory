@@ -334,14 +334,11 @@ def no_plan():
                 literal_witnesses=[], witness_ms=0.0)
 
 
-def run(prepared, frozen, expected_sha, model_dir, output, *, capture_predictions=False):
-    """Optional in-process private capture; never included in CLI or public trace."""
-    if type(capture_predictions) is not bool:
-        raise ValueError("invalid capture flag")
+def load_capacity_reader(model_dir):
+    """Use the identical pinned tokenizer and deterministic generation in both probes."""
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-    rows, queries, records = frozen_inputs(prepared, frozen, expected_sha)
     if (model_dir / "revision").read_text().strip() != REVISION:
         raise ValueError("unexpected Reader model")
     torch.set_num_threads(2)
@@ -357,6 +354,16 @@ def run(prepared, frozen, expected_sha, model_dir, output, *, capture_prediction
         with torch.inference_mode():
             result = model.generate(ids, max_new_tokens=OUTPUT, do_sample=False, num_beams=1)[0, 1:]
         return tokenizer.decode(result, skip_special_tokens=True), len(result)
+
+    return encode, generate
+
+
+def run(prepared, frozen, expected_sha, model_dir, output, *, capture_predictions=False):
+    """Optional in-process private capture; never included in CLI or public trace."""
+    if type(capture_predictions) is not bool:
+        raise ValueError("invalid capture flag")
+    rows, queries, records = frozen_inputs(prepared, frozen, expected_sha)
+    encode, generate = load_capacity_reader(model_dir)
 
     observations = []
     predictions = []
@@ -730,9 +737,104 @@ def score_semantic(prepared, frozen, expected_sha, observations, observation_sha
     return report
 
 
+def labelled_turn_probe(question, sources, gold, encode, generate):
+    """Development-only oracle: use labelled full turns, not reference answers.
+
+    This is NOT a retrieval policy or proof of semantic sufficiency. Original
+    turn order, roles and text are retained; the actual compact prompt must fit
+    the same 256-token cap. No truncation or label-guided extraction.
+    """
+    if not gold:
+        raise ValueError("labelled-turn probe requires labelled evidence")
+    spans = []
+    for key in sorted(gold):
+        start, end = gold[key]
+        if key not in sources:
+            raise ValueError("labelled occurrence missing")
+        text = sources[key].text
+        prefix = next((p for p in ("user: ", "assistant: ") if text.startswith(p)), None)
+        if prefix is None or (start, end) != (len(prefix), len(text)) or start >= end:
+            raise ValueError("labelled occurrence coordinate drift")
+        spans.append((key, 0, len(text)))
+    pieces = [sources[k].text[a:b] for k, a, b in spans]
+    return observe(native_text(question, spans, sources), encode, generate, pieces=pieces)
+
+
+def score_labelled_turns(prepared, frozen, expected_sha, observations,
+                         observation_sha, data, model_dir, output):
+    """Run a segregated, post-freeze development-only Reader capacity probe.
+
+    Score the unchanged blind trace first. Only then inspect development labels
+    to choose complete annotated turns. No reference answer enters the Reader;
+    no raw prediction, source text, label coordinates or reference is exported.
+    Do not compare this label-assisted arm as a deployable system.
+    """
+    with tempfile.TemporaryDirectory() as root:
+        baseline = score(prepared, frozen, expected_sha, observations, observation_sha,
+                         data, Path(root) / "blind-score.json")
+    rows, queries, records = frozen_inputs(prepared, frozen, expected_sha)
+    selected = {r["case_id"] for r in rows}
+    truth = {k: r for r in json.loads(data.read_text(encoding="utf-8"))
+             if (k := "case-" + stable(r["question_id"])[:24]) in selected}
+    if set(truth) != selected:
+        raise ValueError("labelled probe cohort mismatch")
+    encode, generate = load_capacity_reader(model_dir)
+    counts, paired, cases = Counter(), {a: Counter() for a in
+                                       ("bm25_compact_native", "compact_native")}, []
+    for blind in baseline["cases"]:
+        cid = blind["case_id"]
+        if blind["is_abstention"]:
+            counts["excluded_abstention"] += 1
+            continue
+        counts["answerable"] += 1
+        raw = truth[cid]
+        gold = labels(raw)
+        if not gold:
+            counts["missing_labels"] += 1
+            cases.append(dict(case_id=cid, category=blind["category"], status="missing_labels"))
+            continue
+        rec = labelled_turn_probe(queries[cid]["question"], turns(records[cid]),
+                                  gold, encode, generate)
+        reference = literal_digest(raw["answer"])
+        hit = int(bool(reference) and rec["literal"] == reference)
+        counts.update(labelled=1, feasible=int(rec["planned_input"] <= INPUT),
+                      over_budget=int(rec["status"] == "over_budget"),
+                      calls=rec["calls"], input=rec["input"], output=rec["output"],
+                      comparable=int(bool(reference)), literal_hit=hit,
+                      comparable_dispatched=int(bool(reference) and bool(rec["calls"])),
+                      explicit_abstain=int(rec["status"] == "abstain"),
+                      empty=int(rec["status"] == "empty"))
+        detail = dict(case_id=cid, category=blind["category"], status=rec["status"],
+                      planned_input=rec["planned_input"], input=rec["input"],
+                      output=rec["output"], ms=rec["ms"], literal_hit=hit,
+                      labelled_turn_count=len(gold), literal_comparable=bool(reference))
+        for arm, total in paired.items():
+            old = blind["arms"][arm]
+            shared = bool(rec["calls"] and old["input"] and reference)
+            total.update(common_comparable=int(shared),
+                         blind_hit=int(shared and old["exact"]),
+                         labelled_hit=int(shared and hit),
+                         gained=int(shared and hit and not old["exact"]),
+                         lost=int(shared and old["exact"] and not hit),
+                         blind_input=int(old["input"]) if shared else 0,
+                         labelled_input=rec["input"] if shared else 0)
+        cases.append(detail)
+    if counts["answerable"] + counts["excluded_abstention"] != len(rows):
+        raise ValueError("labelled probe denominator drift")
+    report = dict(schema="v8-labelled-turn-diagnostic/1", dataset=DATASET_SHA256,
+                  baseline_sha=expected_sha, observation_sha=observation_sha,
+                  reader=REVISION, input_cap=INPUT, output_cap=OUTPUT,
+                  scope="development only; label-assisted full-turn diagnostic, not a retrieval policy",
+                  counts=counts, comparisons=paired, cases=cases,
+                  answer_accuracy=None, citation_entailment=None)
+    dev.write_new(output, report)
+    print(json.dumps({k: v for k, v in report.items() if k != "cases"}, sort_keys=True))
+    return report
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=("run", "score"))
+    p.add_argument("stage", choices=("run", "score", "labelled-turn-diagnostic"))
     for name in ("prepared", "frozen", "model", "observations", "data", "output"):
         p.add_argument("--" + name, type=Path, required=name in ("prepared", "frozen", "output"))
     p.add_argument("--frozen-sha256", required=True)
@@ -740,6 +842,9 @@ if __name__ == "__main__":
     a = p.parse_args()
     if a.stage == "run":
         run(a.prepared, a.frozen, a.frozen_sha256, a.model, a.output)
-    else:
+    elif a.stage == "score":
         score(a.prepared, a.frozen, a.frozen_sha256, a.observations,
               a.observation_sha256, a.data, a.output)
+    else:
+        score_labelled_turns(a.prepared, a.frozen, a.frozen_sha256, a.observations,
+                             a.observation_sha256, a.data, a.model, a.output)
