@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import tempfile
 from time import perf_counter
 
@@ -30,10 +31,11 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/9"
+PROTOCOL = "v8-development-turn-reader/10"
 PAIR_BUDGET = 256
 PAIR_ARMS = ("extractive", "generative", "compact", "span")
-BUDGETS = (128, 256, 512)
+FALLBACK = 384
+BUDGETS = (128, 256, FALLBACK, 512)
 ARMS = ("whole", "discover", "focused")
 DEPTH = 8
 INPUT = 512
@@ -133,10 +135,26 @@ def validate_generation_audit(audit, calls, output, delivered):
         raise ValueError("invalid generation audit")
 
 
+def span_supported(question, answer, source):
+    """Conservative English development filter. Lexical overlap is not entailment."""
+    if ExtractiveEvidenceReader._in_source(answer, [{"text": question}]):
+        return False
+    stop = set("what which where when why how who whom whose was were have had has did does "
+               "the and for from this that with about into during after before there they "
+               "their you your mine our would could should tell remember please".split())
+
+    def terms(text):
+        return {word for word in re.findall(r"\w+", text.casefold())
+                if (len(word) >= 3 or word.isnumeric()) and word not in stop}
+
+    anchors = terms(question)
+    return bool(anchors) and len(anchors & terms(source)) * 3 >= 2 * len(anchors)
+
+
 async def paired_read(memory, question, packet, pool, reader, generative, compact, span, sent, audit):
     """Same frozen spans, model revision and limits; measure adapter differences only.
 
-    The evidence-only 256-token plan is fixed before either answer dispatch.
+    Use 384 only if the 256-token plan exceeded budget, before any dispatch.
     All routes retain the 512-token full prompt and 48-token output caps.
     The plan is not a declaration of semantic sufficiency.
     """
@@ -170,6 +188,9 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
         observation = audit[0] if audit else None
         if name != "extractive":
             validate_generation_audit(observation, len(sent), answer.output_tokens or 0, delivered)
+        if name == "span":
+            result["span_supported"] = bool(len(declared) == 1 and span_supported(
+                question, answer.answer, pool[declared[0][0]][declared[0][1]:declared[0][2]]))
         result["arms"][name] = dict(
             status=answer.status, sent=actual, delivered=delivered, declared=declared,
             generation_audit=observation,
@@ -237,7 +258,7 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
         pair_packet = None
         for limit in BUDGETS:
             packet = await memory.prepare_evidence(question, reader=reader, input_budget=limit)
-            if limit == PAIR_BUDGET:
+            if limit == PAIR_BUDGET or (limit == FALLBACK and pair_packet.status == "over_budget"):
                 pair_packet = packet
             diagnostics = {}
             traced = ranked_evidence(question, bundle, count_input=count,
@@ -330,6 +351,7 @@ def score(prepared, frozen, data, output, expected_sha):
     paired = {a: {k: Counter() for k in ("sent", "delivered", "declared", "status", "usage", "literal")}
               for a in PAIR_ARMS}
     pair_counts = Counter()
+    guarded = Counter()
     generation_reasons = {a: Counter() for a in PAIR_ARMS if a != "extractive"}
     generation_caps = {a: Counter() for a in generation_reasons}
     for row in trace["rows"]:
@@ -406,6 +428,9 @@ def score(prepared, frozen, data, output, expected_sha):
                                       returns_on_abstention=int(abstain and bool(rec["delivered"])))
         pair = row["paired"]
         frozen_plan = row["handoff"][str(PAIR_BUDGET)]
+        if frozen_plan["status"] == "over_budget":
+            frozen_plan = row["handoff"][str(FALLBACK)]
+            pair_counts["fallback_plans"] += int(bool(frozen_plan["spans"]))
         planned = pair["planned"]
         if (planned != frozen_plan["spans"] or pair["plan_status"] != frozen_plan["status"]
                 or set(pair["arms"]) != set(PAIR_ARMS)):
@@ -447,6 +472,15 @@ def score(prepared, frozen, data, output, expected_sha):
             paired[arm]["literal"]["exact_with_all_declared_sources"] += int(
                 bool(reference) and rec["literal"] == reference
                 and detail[f"paired_{arm}_declared"]["all_full"])
+            if arm == "span":
+                keep = pair["span_supported"]
+                if type(keep) is not bool or (keep and len(rec["declared"]) != 1):
+                    raise ValueError("invalid span gate")
+                exact = bool(reference) and rec["literal"] == reference
+                guarded.update(proposals=int(keep), returned_on_abstention=int(keep and abstain),
+                               literal_exact=int(keep and exact), lost_exact=int(not keep and exact),
+                               exact_all_sources=int(keep and exact and detail["paired_span_declared"]["all_full"]))
+                detail["span_supported"] = keep
             paired[arm]["status"][rec["status"]] += 1
             paired[arm]["usage"].update(calls=rec["calls"], input=rec["input"], output=rec["output"],
                                        returns_on_abstention=int(abstain and bool(rec["delivered"])))
@@ -457,7 +491,7 @@ def score(prepared, frozen, data, output, expected_sha):
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
                   arms=arms, evidence_only=handoff, selection_branches=branches,
                   budget_failures=budget_failures,
-                  paired_reader=dict(plan_budget=PAIR_BUDGET, input_cap=INPUT, output_cap=48,
+                  paired_reader=dict(plan_budget=PAIR_BUDGET, fallback_budget=FALLBACK, span_shadow_gate=guarded, input_cap=INPUT, output_cap=48,
                                      counts=pair_counts, arms=paired, answer_accuracy=None,
                                      generation_outcomes=generation_reasons["generative"],
                                      output_cap_by_outcome=generation_caps["generative"],
