@@ -267,3 +267,58 @@ def test_private_predictions_reject_missing_duplicate_extra_and_mismatched_recei
     with pytest.raises(ValueError, match="cohort"):
         cap.validate_private_predictions(trace, private,
                                          cap.private_prediction_digest(private), cases[::-1])
+
+
+def _semantic_fixture():
+    import hashlib
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    trace, private, cases = _private_fixture()
+    pred_sha = cap.private_prediction_digest(private)
+    captured = cap.validate_private_predictions(trace, private, pred_sha, cases)
+    obs_sha, judge_sha = "a" * 64, "b" * 64
+    literal = dict(observation_sha=obs_sha, cases=[
+        dict(case_id=cid, category="synthetic", is_abstention=i == 1)
+        for i, cid in enumerate(cases)])
+    batch = dict(schema="v8-semantic-receipts/1", prediction_sha=pred_sha,
+                 observation_sha=obs_sha, judge_config_sha=judge_sha, receipts=[
+        dict(case_id=cid, arm=arm, answer_sha256=hashlib.sha256(answer.encode()).hexdigest(),
+             decision="correct", calls=1, input=20, output=2, ms=1.0, cost_microusd=None)
+        for cid, arm, answer in private if answer])
+    kwargs = dict(prediction_sha=pred_sha, observation_sha=obs_sha, judge_config_sha=judge_sha)
+    return cap, trace, literal, captured, batch, kwargs
+
+
+def test_semantic_receipts_keep_full_denominator_and_failures():
+    cap, trace, literal, captured, batch, kwargs = _semantic_fixture()
+    report = cap.aggregate_semantic_receipts(trace, literal, captured, batch, **kwargs)
+    compact = report["totals"]["compact_native"]
+    assert compact["cases"] == 50 and compact["correct"] == 1
+    assert compact["accuracy"] == 1 / 50
+    assert compact["reader_tokens_per_correct_answerable"] == 14
+    assert compact["judge_cost_microusd"] is None
+    dated = report["totals"]["dated_native"]
+    assert dated["correct_abstention"] == 1
+    assert dated["reader_tokens_per_correct_answerable"] is None
+    assert report["totals"]["indexed_native"]["unscored_execution_failure"] == 50
+    assert "Monday." not in str(report)
+    assert report["citation_entailment"] is None
+
+
+def test_semantic_receipts_reject_missing_duplicate_or_wrong_answer():
+    cap, trace, literal, captured, batch, kwargs = _semantic_fixture()
+    rows = batch["receipts"]
+    for bad in (rows[:-1], rows + rows[:1],
+                [{**rows[0], "answer_sha256": "0" * 64}, rows[1]],
+                [{**rows[0], "decision": "error"}, rows[1]],
+                [{**rows[0], "ms": float("nan")}, rows[1]]):
+        with pytest.raises(ValueError):
+            cap.aggregate_semantic_receipts(trace, literal, captured,
+                                            {**batch, "receipts": bad}, **kwargs)
+
+
+def test_semantic_receipts_bind_trace_prediction_and_judge_config():
+    cap, trace, literal, captured, batch, kwargs = _semantic_fixture()
+    for field in ("observation_sha", "prediction_sha", "judge_config_sha"):
+        with pytest.raises(ValueError):
+            cap.aggregate_semantic_receipts(trace, literal, captured,
+                                            {**batch, field: "0" * 64}, **kwargs)
