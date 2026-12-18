@@ -98,7 +98,7 @@ def test_candidate_pool_not_prepacked_by_reader_limit(tmp_path):
 
 
 def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
-    from agent_memory.retrieval.evidence_research_reader import CompactGenerativeEvidenceReader, GenerativeEvidenceReader
+    from agent_memory.retrieval.evidence_research_reader import CompactGenerativeEvidenceReader, GenerativeEvidenceReader, SpanProposalReader
 
     sent = []
 
@@ -113,6 +113,11 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
             return await super().__call__(packet, records, allowance)
 
     class Compact(CompactGenerativeEvidenceReader):
+        async def __call__(self, packet, records, allowance):
+            sent.append(json.loads(packet))
+            return await super().__call__(packet, records, allowance)
+
+    class Span(SpanProposalReader):
         async def __call__(self, packet, records, allowance):
             sent.append(json.loads(packet))
             return await super().__call__(packet, records, allowance)
@@ -133,6 +138,8 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     extractive = Extractive(extract, count_output=lambda s: len(s.split()))
     audit = []
     generative = Generative(generate, count_output=lambda s: len(s.split()), audit=audit.append)
+    span = Span(extract, count_output=lambda s: len(s.split()), audit=audit.append)
+    _, span_reader = bound(span, grant, budget=512, count=lambda s: len(span.render(s).split()))
     compact = Compact(compact_generate, count_output=lambda s: len(s.split()), audit=audit.append)
     _, compact_reader = bound(compact, grant, budget=512,
                               count=lambda s: len(compact.render(s).split()))
@@ -145,11 +152,12 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
         session("session-0000", "Atlas opens Monday."),
     ])
     result = asyncio.run(replay(tmp_path / "paired.db", query, record, reader, sent,
-                                count, generative=generator, generative_audit=audit, compact=compact_reader))
+                                count, generative=generator, generative_audit=audit, compact=compact_reader, span=span_reader))
     pair = result["paired"]
     assert pair["planned"] == result["handoff"]["256"]["spans"]
     for arm in pair["arms"].values():
         assert arm["calls"] == 1 and arm["sent"] == pair["planned"] == arm["delivered"]
+    assert pair["arms"]["span"]["declared"] == pair["planned"]
     assert pair["arms"]["extractive"]["declared"] == []
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
@@ -174,3 +182,13 @@ def test_generation_audit_cap_is_not_a_failure_class():
         validate_generation_audit({**record, "text": "private"}, 1, 48, [])
     validate_generation_audit(dict(reason="empty_decoded", rendered_tokens=None,
                                    output_cap_reached=False), 1, 1, [])
+
+
+def test_host_span_requires_one_source_and_complete_numeric_literal():
+    from agent_memory.retrieval.evidence_research_reader import SpanProposalReader
+
+    reader = SpanProposalReader(lambda: None, count_output=len)
+    packet = json.dumps({"evidence": [{"text": "Atlas 12.5%"}, {"text": "Atlas opens Monday."}]})
+    for answer, expected in (("Atlas", []), ("12", []), ("12.5%", [1]), ("Tuesday", []),
+                             ("Monday", [2]), ("ABSTAIN", [])):
+        assert reader._parse_reply(answer, packet)["evidence"] == expected
