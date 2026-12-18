@@ -32,9 +32,9 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/12"
+PROTOCOL = "v8-development-turn-reader/13"
 PAIR_BUDGET = 256
-PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa")
+PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa", "native256")
 FALLBACK = 384
 BUDGETS = (128, 256, FALLBACK, 512)
 ARMS = ("whole", "discover", "focused")
@@ -168,18 +168,27 @@ def span_supported(question, answer, source):
 
 
 async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit):
-    """Same frozen spans, model revision and limits; measure adapter differences only.
+    """Shared FLAN plan plus a separate strict MiniLM-native 256-token control.
 
     Use 384 only if the 256-token plan exceeded budget, before any dispatch.
     All routes retain the 512-token full prompt and 48-token output caps.
     The plan is not a declaration of semantic sufficiency.
     """
+    shared = packet
     planned = coordinates(packet.citations)
     result = dict(plan_status=packet.status, planned=planned, arms={})
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa), strict=True):
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa, spanqa), strict=True):
         sent.clear()
         audit.clear()
         start = perf_counter()
+        packet = shared
+        if name == "native256":
+            packet = await memory.prepare_evidence(question, reader=bound_reader, input_budget=PAIR_BUDGET)
+            planned = coordinates(packet.citations)
+            result["native_plan"] = dict(spans=planned, tokens=packet.input_tokens or 0,
+                                         status=packet.status)
+            if sent or audit or (planned and not 0 < packet.input_tokens <= PAIR_BUDGET):
+                raise ValueError("invalid native plan")
         answer = (await memory.answer_from_evidence(
             question, ((packet.citations,),), reader=bound_reader
         ) if planned else EvidenceAnswer(packet.status))
@@ -188,6 +197,7 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
         delivered = coordinates(answer.citations)
         declared = coordinates(answer.reader_citations)
         if (len(sent) != answer.total_model_calls or len(sent) > 1
+                or (name == "native256" and sent and answer.input_tokens != packet.input_tokens)
                 or (sent and actual != planned)
                 or any(pool[e["id"]][e["start"]:e["end"]] != e["text"] for e in evidence)
                 or (delivered and delivered != actual)
@@ -459,7 +469,17 @@ def score(prepared, frozen, data, output, expected_sha):
         pair_counts.update(cases=1, planned=int(bool(planned)),
                            both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in ("extractive", "generative"))),
                            generative_both_dispatched=int(all(pair["arms"][a]["calls"] == 1 for a in ("generative", "compact"))))
+        native = pair["native_plan"]
+        spans = native["spans"]
+        if (bool(spans) != (native["status"] == "partial")
+                or bool(spans) != bool(native["tokens"]) or not 0 <= native["tokens"] <= PAIR_BUDGET
+                or len({k for k, _, _ in spans}) != len(spans)
+                or any(k not in pool or not 0 <= i < j <= sizes[k] for k, i, j in spans)):
+            raise ValueError("invalid frozen native plan")
         for arm, rec in pair["arms"].items():
+            planned = spans if arm == "native256" else pair["planned"]
+            if arm == "native256" and rec["calls"] and rec["input"] != native["tokens"]:
+                raise ValueError("native input differs from plan")
             if (rec["calls"] not in (0, 1) or bool(rec["sent"]) != bool(rec["calls"])
                     or (rec["sent"] and rec["sent"] != planned)
                     or (rec["delivered"] and rec["delivered"] != rec["sent"])
@@ -472,7 +492,7 @@ def score(prepared, frozen, data, output, expected_sha):
                     or (rec["calls"] and not (0 < rec["input"] <= INPUT and 0 <= rec["output"] <= 48))
                     or (not rec["calls"] and (rec["input"] or rec["output"]))):
                 raise ValueError("invalid paired Reader trace")
-            if arm == "spanqa" and rec["output"] != 0:
+            if arm in ("spanqa", "native256") and rec["output"] != 0:
                 raise ValueError("discriminative Reader generated tokens")
             observation = rec["generation_audit"]
             if arm != "extractive":
@@ -495,6 +515,12 @@ def score(prepared, frozen, data, output, expected_sha):
             paired[arm]["literal"]["exact_with_all_declared_sources"] += int(
                 bool(reference) and rec["literal"] == reference
                 and detail[f"paired_{arm}_declared"]["all_full"])
+            if arm == "native256":
+                base = pair["arms"]["spanqa"]
+                hit = bool(reference) and rec["literal"] == reference
+                old = bool(reference) and base["literal"] == reference
+                pair_counts.update(native_gained_exact=int(hit and not old),
+                                   native_lost_exact=int(old and not hit))
             if arm == "span":
                 keep = pair["span_supported"]
                 if type(keep) is not bool or (keep and len(rec["declared"]) != 1):
@@ -524,6 +550,7 @@ def score(prepared, frozen, data, output, expected_sha):
                                      span_output_cap_by_outcome=generation_caps["span"],
                                      span_attribution="host_unique_source_match",
                                      spanqa_outcomes=generation_reasons["spanqa"],
+                                      native256_outcomes=generation_reasons["native256"],
                                      spanqa_model=SPANQA_REVISION,
                                      spanqa_attribution="host_context_offset",
                                      spanqa_input_accounting="MiniLM tokenizer, not FLAN tokenizer",
