@@ -397,3 +397,50 @@ def test_labelled_turn_probe_rejects_partial_missing_or_empty_coordinates():
         with pytest.raises(ValueError):
             cap.labelled_turn_probe("When?", sources, gold, lambda _: pytest.fail("encoded"),
                                      lambda _: pytest.fail("dispatched"))
+
+
+def test_lexical_anchor_preserves_prefix_and_bounds_pool():
+    from experiments.public_longmemeval.v8_reader_capacity import lexical_anchor_candidates
+    from experiments.public_longmemeval.public_retrieval import BlindSession
+    rows = [BlindSession(str(i), "2025-01-01T00:00:00+00:00", "user: evidence")
+            for i in range(12)]
+    lexical, role = rows[:8], rows[4:12][::-1]
+    anchored = lexical_anchor_candidates(lexical, role)
+    assert [x.source_id for x in anchored] == ["0", "1", "2", "3", "11", "10", "9", "8"]
+    assert lexical_anchor_candidates(lexical, lexical) == lexical
+    assert lexical_anchor_candidates(lexical[:2], role[:2]) == lexical[:2] + role[:2]
+    with pytest.raises(ValueError, match="duplicate anchor"):
+        lexical_anchor_candidates(lexical + lexical[:1], role)
+
+
+def test_anchored_native_reuses_reader_budget_and_rejects_frozen_rank_drift(tmp_path):
+    import asyncio
+    from experiments.public_longmemeval.v8_reader_capacity import (
+        anchored_capacity_pool, native_date, native_text, repack_native, COMPARISONS,
+    )
+    from experiments.public_longmemeval.v8_reader_delivery import ranked, turns
+    question = "What did you suggest about Atlas?"
+    date = "2025-01-03T12:00:00+00:00"
+    record = dict(case_id="case-anchor", sessions=[
+        dict(source_id="session-0000", occurred_at="2025-01-01T10:00:00+00:00",
+             turns=[dict(role="user", content="Atlas opens Monday."),
+                    dict(role="assistant", content="Atlas opens Friday.")]),
+    ])
+    lexical = [r.source_id for r in ranked(question, record, role_aware=False)]
+    role = [r.source_id for r in ranked(question, record)]
+    row = dict(case_id="case-anchor", ranking=role, pool=role,
+               bm25_native256=dict(ranking=lexical, pool=lexical))
+    candidates, pool = anchored_capacity_pool(row, question, record)
+    assert [r.source_id for r in candidates] == lexical
+    encode = lambda text: (None, len(text))
+    plans = asyncio.run(repack_native(tmp_path / "anchor.db", row, question, date,
+                                      record, encode, anchored=True))
+    assert set(plans) == {"anchored_compact_native"}
+    plan = plans["anchored_compact_native"]
+    assert plan["spans"] and all(k in pool for k, _, _ in plan["spans"])
+    assert plan["tokens"] == encode(native_text(question, plan["spans"], turns(record)))[1]
+    assert 0 < plan["tokens"] <= 256
+    assert native_date("anchored_compact_native", date) is None
+    assert COMPARISONS["anchored_vs_bm25"] == ("bm25_compact_native", "anchored_compact_native")
+    with pytest.raises(ValueError, match="anchor role pool drift"):
+        anchored_capacity_pool({**row, "ranking": role[::-1]}, question, record)

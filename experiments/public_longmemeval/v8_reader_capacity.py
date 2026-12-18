@@ -25,12 +25,12 @@ from .v8_reader_delivery import (
     ranked, seed, CANDIDATE_LIMITS, DEPTH, MAX_SOURCE_WINDOW_CHARS,
 )
 
-SCHEMA = "v8-reader-capacity/6"
+SCHEMA = "v8-reader-capacity/7"
 INPUT = 256
 OUTPUT = 48
 ARMS = ("no_memory", "fixed_evidence", "compact_no_memory", "compact_fixed",
         "dated_no_memory", "dated_fixed", "compact_native", "dated_native",
-        "indexed_fixed", "indexed_native", "bm25_compact_native")
+        "indexed_fixed", "indexed_native", "bm25_compact_native", "anchored_compact_native")
 COMPARISONS = {
     "compact_vs_fixed": ("fixed_evidence", "compact_fixed"),
     "dated_vs_compact": ("compact_fixed", "dated_fixed"),
@@ -44,16 +44,18 @@ COMPARISONS = {
     "indexed_native_vs_fixed": ("indexed_fixed", "indexed_native"),
     "indexed_native_vs_compact": ("compact_native", "indexed_native"),
     "role_vs_bm25_compact": ("bm25_compact_native", "compact_native"),
+    "anchored_vs_bm25": ("bm25_compact_native", "anchored_compact_native"),
+    "anchored_vs_role": ("compact_native", "anchored_compact_native"),
     "bm25_vs_no_memory_compact": ("compact_no_memory", "bm25_compact_native"),
     "role_vs_no_memory_compact": ("compact_no_memory", "compact_native"),
 }
 FIXED_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed", "indexed_fixed")
 ROLE_NATIVE_ARMS = ("compact_native", "dated_native", "indexed_native")
-NATIVE_ARMS = ROLE_NATIVE_ARMS + ("bm25_compact_native",)
+NATIVE_ARMS = ROLE_NATIVE_ARMS + ("bm25_compact_native", "anchored_compact_native")
 
 
 def native_date(name, question_date):
-    return None if name in ("compact_native", "bm25_compact_native") else question_date
+    return None if name in ("compact_native", "bm25_compact_native", "anchored_compact_native") else question_date
 
 
 EVIDENCE_ARMS = FIXED_ARMS + NATIVE_ARMS
@@ -199,14 +201,49 @@ def bm25_capacity_pool(row, question, record):
     return candidates, pool
 
 
-async def repack_native(db, row, question, question_date, record, encode, *, role_aware=True):
+def lexical_anchor_candidates(lexical, role):
+    """Fixed half-depth lexical prefix, then distinct role hits, then lexical fill.
+
+    The prefix size is a predeclared diagnostic choice, not a fitted threshold.
+    This preserves candidate availability, not guaranteed Reader delivery.
+    """
+    if any(len({r.source_id for r in group}) != len(group)
+           for group in (lexical, role)):
+        raise ValueError("duplicate anchor candidate")
+    chosen = {}
+    for candidate in (*lexical[:DEPTH // 2], *role, *lexical):
+        chosen.setdefault(candidate.source_id, candidate)
+        if len(chosen) == DEPTH:
+            break
+    return list(chosen.values())
+
+
+def anchored_capacity_pool(row, question, record):
+    """Recompute from both frozen blind rankings; never use gold annotations."""
+    lexical, _ = bm25_capacity_pool(row, question, record)
+    role = ranked(question, record)
+    role_pool = {r.source_id for r in role if len(r.text) <= MAX_SOURCE_WINDOW_CHARS}
+    if (row["ranking"] != [r.source_id for r in role]
+            or set(row["pool"]) != role_pool or len(row["pool"]) != len(role_pool)):
+        raise ValueError("anchor role pool drift")
+    candidates = lexical_anchor_candidates(lexical, role)
+    return candidates, {r.source_id for r in candidates if len(r.text) <= MAX_SOURCE_WINDOW_CHARS}
+
+
+async def repack_native(db, row, question, question_date, record, encode, *,
+                        role_aware=True, anchored=False):
     """Same candidate pool and ranked selection, target Reader's actual render cost.
 
     Research-only on blind public data. No labels, no new retrieval or dependency
     relaxation, no semantic sufficiency assertion. No model calls during packing.
     """
     sources = turns(record)
-    if role_aware:
+    if anchored:
+        if not role_aware:
+            raise ValueError("conflicting candidate modes")
+        candidates, pool = anchored_capacity_pool(row, question, record)
+        names = ("anchored_compact_native",)
+    elif role_aware:
         candidates, pool = ranked(question, record), row["pool"]
         names = ROLE_NATIVE_ARMS
     else:
@@ -400,6 +437,9 @@ def run(prepared, frozen, expected_sha, model_dir, output, *, capture_prediction
             native.update(asyncio.run(repack_native(Path(root) / "bm25.db", row, question,
                                                      question_date, records[cid], encode,
                                                      role_aware=False)))
+            native.update(asyncio.run(repack_native(Path(root) / "anchor.db", row, question,
+                                                     question_date, records[cid], encode,
+                                                     anchored=True)))
         arms = {name: (no_plan() if name in FIXED_ARMS and not spans
                        else observed(cid, name, rendered[name],
                                       pieces if name in FIXED_ARMS else ()))
@@ -549,12 +589,17 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
                       is_abstention=abstain, literal_comparable=bool(reference), arms={})
         source_map = turns(records[cid])
         _, lexical_pool = bm25_capacity_pool(baseline, queries[cid]["question"], records[cid])
+        _, anchored_pool = anchored_capacity_pool(baseline, queries[cid]["question"], records[cid])
         for name, rec in row["arms"].items():
             arm_spans = spans if name in FIXED_ARMS else []
             if name in NATIVE_ARMS:
                 plan = row["native_plans"][name]
-                check_native_plan(plan, source_map, lexical_pool if name == "bm25_compact_native"
-                                  else baseline["pool"])
+                pool = (lexical_pool if name == "bm25_compact_native" else
+                        anchored_pool if name == "anchored_compact_native" else baseline["pool"])
+                check_native_plan(plan, source_map, pool)
+                candidate_gold = set(gold).intersection(pool)
+                totals[name].update(candidate_full_turns=len(candidate_gold),
+                                    candidate_all_full=int(bool(gold) and candidate_gold == set(gold)))
                 arm_spans = plan["spans"]
                 if rec["input"] != plan["tokens"]:
                     raise ValueError("native input differs from frozen plan")
@@ -782,7 +827,8 @@ def score_labelled_turns(prepared, frozen, expected_sha, observations,
         raise ValueError("labelled probe cohort mismatch")
     encode, generate = load_capacity_reader(model_dir)
     counts, paired, cases = Counter(), {a: Counter() for a in
-                                       ("bm25_compact_native", "compact_native")}, []
+                                       ("bm25_compact_native", "compact_native",
+                                        "anchored_compact_native")}, []
     for blind in baseline["cases"]:
         cid = blind["case_id"]
         if blind["is_abstention"]:
