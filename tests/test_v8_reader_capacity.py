@@ -79,3 +79,40 @@ def test_variant_comparison_separates_dispatch_gain_from_shared_quality():
     assert loss["lost_dispatch"] == loss["lost_exact"] == 1
     reject = compare_variants(blocked, wrong, None, True)
     assert reject["new_abstention_returns"] == 1 and reject["new_exact"] == 0
+
+
+def test_native_repack_uses_target_render_and_bound_source_coordinates(tmp_path):
+    import asyncio
+    from experiments.public_longmemeval.v8_reader_capacity import (
+        repack_native, native_text, check_native_plan,
+    )
+    from experiments.public_longmemeval.v8_reader_delivery import ranked, turns
+    question = "When does Atlas open?"
+    qdate = "2025-01-03T12:00:00+00:00"
+    record = dict(case_id="case-native", sessions=[
+        dict(source_id="session-0000", occurred_at="2025-01-01T10:00:00+00:00",
+             turns=[dict(role="user", content="Atlas opens Monday.")]),
+        dict(source_id="session-0001", occurred_at="2025-01-02T11:00:00+00:00",
+             turns=[dict(role="user", content="Atlas hours and dates. " + "Other details. " * 40)]),
+    ])
+    pool = [r.source_id for r in ranked(question, record)]
+    row = dict(case_id="case-native", pool=pool)
+
+    def encode(text):
+        return None, len(text)  # Deliberately charge date metadata and templates.
+
+    plans = asyncio.run(repack_native(tmp_path / "case.db", row, question, qdate, record, encode))
+    sources = turns(record)
+    for name, plan in plans.items():
+        assert plan["spans"] and 0 < plan["tokens"] <= 256
+        date = qdate if name == "dated_native" else None
+        assert plan["tokens"] == encode(native_text(question, plan["spans"], sources,
+                                                     question_date=date))[1]
+    assert plans["dated_native"]["tokens"] > plans["compact_native"]["tokens"]
+    plan = plans["compact_native"]
+    with pytest.raises(ValueError):
+        check_native_plan({**plan, "tokens": 257}, sources, pool)
+    with pytest.raises(ValueError):
+        check_native_plan({**plan, "spans": [[pool[0], 0, 99999]]}, sources, pool)
+    with pytest.raises(ValueError):
+        check_native_plan({**plan, "spans": plan["spans"] * 2}, sources, pool)

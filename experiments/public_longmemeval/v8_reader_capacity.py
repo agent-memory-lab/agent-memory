@@ -5,31 +5,41 @@ generation intentionally has no verified citation: its result is a diagnostic
 hypothesis, never an authorized answer. Keep the production Reader unchanged.
 """
 import argparse
+import asyncio
+import tempfile
 from collections import Counter
 import json
 from pathlib import Path
 from time import perf_counter
+
+from agent_memory import AgentMemory, MemoryScope
+from agent_memory.retrieval.premise_discovery import ranked_evidence
 
 from . import development_retrieval as dev
 from .public_retrieval import DATASET_SHA256, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 from .v8_reader_delivery import (
     PROTOCOL, REVISION, SPANQA_REVISION, coverage, labels, literal_digest, turns,
-    ranked, MAX_SOURCE_WINDOW_CHARS,
+    ranked, seed, CANDIDATE_LIMITS, DEPTH, MAX_SOURCE_WINDOW_CHARS,
 )
 
-SCHEMA = "v8-reader-capacity/2"
+SCHEMA = "v8-reader-capacity/3"
 INPUT = 256
 OUTPUT = 48
 ARMS = ("no_memory", "fixed_evidence", "compact_no_memory", "compact_fixed",
-        "dated_no_memory", "dated_fixed")
+        "dated_no_memory", "dated_fixed", "compact_native", "dated_native")
 COMPARISONS = {
     "compact_vs_fixed": ("fixed_evidence", "compact_fixed"),
     "dated_vs_compact": ("compact_fixed", "dated_fixed"),
     "compact_empty_vs_original": ("no_memory", "compact_no_memory"),
     "dated_empty_vs_compact": ("compact_no_memory", "dated_no_memory"),
+    "compact_native_vs_fixed": ("compact_fixed", "compact_native"),
+    "dated_native_vs_fixed": ("dated_fixed", "dated_native"),
+    "dated_native_vs_compact": ("compact_native", "dated_native"),
 }
-EVIDENCE_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed")
+FIXED_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed")
+NATIVE_ARMS = ("compact_native", "dated_native")
+EVIDENCE_ARMS = FIXED_ARMS + NATIVE_ARMS
 
 
 def prompt(question, pieces):
@@ -119,6 +129,77 @@ def pieces_for(row, question, record):
     return spans, pieces
 
 
+def native_text(question, spans, sources, *, question_date=None):
+    """Render only validated original intervals in the plan's exact order."""
+    pieces, dates = [], []
+    for key, start, end in spans:
+        if (key not in sources or type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= len(sources[key].text)):
+            raise ValueError("native source coordinates")
+        pieces.append(sources[key].text[start:end])
+        dates.append(sources[key].occurred_at)
+    if question_date is None:
+        return compact_prompt(question, pieces)
+    return compact_prompt(question, pieces, question_date=question_date, session_dates=dates)
+
+
+def check_native_plan(plan, sources, pool):
+    spans, tokens, status = plan["spans"], plan["tokens"], plan["status"]
+    if (set(plan) != {"spans", "tokens", "status"}
+            or type(tokens) is not int or not 0 <= tokens <= INPUT
+            or bool(spans) != bool(tokens) or bool(spans) != (status == "partial")
+            or len({key for key, _, _ in spans}) != len(spans)
+            or any(key not in pool for key, _, _ in spans)):
+        raise ValueError("invalid native plan")
+    # Also reject coordinates outside the frozen source, even before scoring.
+    native_text("", spans, sources)
+
+
+async def repack_native(db, row, question, question_date, record, encode):
+    """Same candidate pool and ranked selection, target Reader's actual render cost.
+
+    Research-only on blind public data. No labels, no new retrieval or dependency
+    relaxation, no semantic sufficiency assertion. No model calls during packing.
+    """
+    sources = turns(record)
+    candidates = ranked(question, record)
+    scope = MemoryScope("development", session_id=row["case_id"])
+    pipeline = await seed(db, scope, question, candidates)
+    plans = {}
+    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline,
+                                 limits=CANDIDATE_LIMITS) as memory:
+        bundle = await memory.recall(question)
+        expected = {key: sources[key].text for key in row["pool"]}
+        if {m.id: m.text for m in bundle.relevant_memories} != expected:
+            raise ValueError("native pool drift")
+        for name in NATIVE_ARMS:
+            date = question_date if name == "dated_native" else None
+
+            def count(raw):
+                payload = json.loads(raw)
+                if payload["question"] != question:
+                    raise ValueError("native question drift")
+                evidence = payload["evidence"]
+                spans = [[e["id"], e["start"], e["end"]] for e in evidence]
+                rendered = native_text(question, spans, sources, question_date=date)
+                if any(sources[k].text[a:b] != e["text"]
+                       for (k, a, b), e in zip(spans, evidence, strict=True)):
+                    raise ValueError("native source text drift")
+                return encode(rendered)[1]
+
+            packet = ranked_evidence(question, bundle, count_input=count,
+                                     input_budget=INPUT, item_limit=DEPTH)
+            spans = [[r.source_id, r.span.start, r.span.end] for r in packet.citations]
+            plan = dict(spans=spans, tokens=packet.input_tokens or 0, status=packet.status)
+            check_native_plan(plan, sources, expected)
+            if spans:
+                rendered = native_text(question, spans, sources, question_date=date)
+                if encode(rendered)[1] != plan["tokens"] or count(packet.prompt) != plan["tokens"]:
+                    raise ValueError("native final rendering drift")
+            plans[name] = plan
+    return plans
+
+
 def observe(rendered, encode, generate):
     ids, tokens = encode(rendered)
     if type(tokens) is not int or tokens <= 0:
@@ -182,11 +263,20 @@ def run(prepared, frozen, expected_sha, model_dir, output):
             "dated_fixed": compact_prompt(question, pieces, question_date=question_date,
                                           session_dates=dates),
         }
-        observations.append(dict(case_id=cid, spans=spans, arms={
-            name: (no_plan() if name in EVIDENCE_ARMS and not spans
-                   else observe(rendered[name], encode, generate))
-            for name in ARMS
-        }))
+        with tempfile.TemporaryDirectory() as root:
+            native = asyncio.run(repack_native(Path(root) / "case.db", row, question,
+                                               question_date, records[cid], encode))
+        arms = {name: (no_plan() if name in FIXED_ARMS and not spans
+                       else observe(rendered[name], encode, generate))
+                for name in ARMS if name not in NATIVE_ARMS}
+        for name, plan in native.items():
+            date = question_date if name == "dated_native" else None
+            arms[name] = (observe(native_text(question, plan["spans"], source_map,
+                                              question_date=date), encode, generate)
+                          if plan["spans"] else no_plan())
+            if arms[name]["input"] != plan["tokens"]:
+                raise ValueError("native model receipt drift")
+        observations.append(dict(case_id=cid, spans=spans, native_plans=native, arms=arms))
     dev.write_new(output, dict(schema=SCHEMA, dataset=DATASET_SHA256, reader=REVISION,
                                baseline_sha=expected_sha, input_cap=INPUT, output_cap=OUTPUT,
                                rows=observations))
@@ -231,7 +321,8 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
     for baseline, row in zip(rows, trace["rows"], strict=True):
         cid = row["case_id"]
         spans, _ = pieces_for(baseline, queries[cid]["question"], records[cid])
-        if spans != row["spans"] or set(row["arms"]) != set(ARMS):
+        if (spans != row["spans"] or set(row["arms"]) != set(ARMS)
+                or set(row["native_plans"]) != set(NATIVE_ARMS)):
             raise ValueError("frozen evidence drift")
         raw = truth[cid]
         abstain = "_abs" in raw["question_id"]
@@ -243,10 +334,23 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
         no_memory = row["arms"]["no_memory"]
         detail = dict(case_id=cid, category=raw["question_type"], complete=complete, arms={})
         for name, rec in row["arms"].items():
-            check_receipt(rec, missing=(name in EVIDENCE_ARMS and not spans))
+            arm_spans = spans if name in FIXED_ARMS else []
+            if name in NATIVE_ARMS:
+                plan = row["native_plans"][name]
+                check_native_plan(plan, turns(records[cid]), baseline["pool"])
+                arm_spans = plan["spans"]
+                if rec["input"] != plan["tokens"]:
+                    raise ValueError("native input differs from frozen plan")
+                totals[name]["native_no_plan"] += int(not arm_spans)
+            check_receipt(rec, missing=(name in EVIDENCE_ARMS and not arm_spans))
+            cov = coverage(arm_spans if rec["calls"] else [], gold)
+            totals[name].update(sent_full_turns=cov["full_turns"],
+                                sent_any_turns=cov["any_turns"],
+                                sent_all_full=cov["all_full"])
             exact = int(bool(reference) and rec["literal"] == reference)
             detail["arms"][name] = dict(status=rec["status"], exact=exact, input=rec["input"],
-                                       output=rec["output"], ms=rec["ms"])
+                                       output=rec["output"], ms=rec["ms"],
+                                       sent_all_full=cov["all_full"], sent_full_turns=cov["full_turns"])
             totals[name].update(cases=1, comparable=int(bool(reference)), calls=rec["calls"],
                                 input=rec["input"], output=rec["output"], exact=exact,
                                 hypotheses=int(rec["status"] == "hypothesis"),
