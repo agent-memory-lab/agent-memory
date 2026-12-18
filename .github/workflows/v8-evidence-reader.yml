@@ -6,6 +6,8 @@ on:
       - .github/workflows/v8-evidence-reader.yml
       - examples/v8_evidence_answer.py
       - experiments/public_longmemeval/v8_reader_delivery.py
+      - experiments/public_longmemeval/v8_reader_capacity.py
+      - tests/test_v8_reader_capacity.py
       - examples/v8_e5_recall.py
       - examples/v8_reader_probe.py
       - examples/v8_span_selector.py
@@ -136,6 +138,29 @@ jobs:
             --selector "$RUNNER_TEMP/selector" \
             --output "$RUNNER_TEMP/trace.json"
           echo "digest=$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Freeze plain Reader hypotheses on identical native evidence
+        id: freeze_capacity
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+        run: |
+          python -m pip install pytest
+          python -m pytest -o addopts='' -q tests/test_v8_reader_capacity.py
+          python -m experiments.public_longmemeval.v8_reader_capacity run \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --model "$RUNNER_TEMP/reader" \
+            --output "$RUNNER_TEMP/capacity-trace.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/capacity-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Score frozen capacity hypotheses, not authorized answers
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+          CAPACITY_SHA256: ${{ steps.freeze_capacity.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_capacity score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --observations "$RUNNER_TEMP/capacity-trace.json" \
+            --observation-sha256 "$CAPACITY_SHA256" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/capacity-score.json"
       - name: Score the frozen spans by labelled turn occurrence
         env:
           TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
@@ -151,5 +176,7 @@ jobs:
           path: |
             ${{ runner.temp }}/trace.json
             ${{ runner.temp }}/coverage.json
+            ${{ runner.temp }}/capacity-trace.json
+            ${{ runner.temp }}/capacity-score.json
           if-no-files-found: error
           retention-days: 14
