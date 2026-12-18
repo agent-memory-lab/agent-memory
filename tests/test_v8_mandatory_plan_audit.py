@@ -100,3 +100,38 @@ def test_whole_turn_oracle_does_not_assume_monotone_token_cost():
     result = classify(row, {"a": (0, 10)})
     assert result["category"] == "whole_turn_feasible_not_selected"
     assert result["all_gold_whole_turn_min_tokens"] == 250
+
+
+def test_mandatory_joint_keeps_primary_and_update_and_measures_gold_after_freeze(monkeypatch):
+    from experiments.public_longmemeval import v8_turn_budget_oracle as oracle
+    from agent_memory.retrieval.premise_discovery import ranked_evidence
+    monkeypatch.setattr(oracle, "BUDGET", 100)
+    question = "When does Atlas open?"
+    base = "Atlas opens Monday."
+    update = "The archive is tidy. " * 10 + "Atlas moved to Friday."
+    bundle = fixture(base, update, "Atlas open date Friday.")
+    diagnostic = {}
+    baseline = ranked_evidence(question, bundle, count_input=size,
+                              input_budget=100, item_limit=3, diagnostics=diagnostic)
+    assert diagnostic["branch"] == "mandatory_update"
+    row = oracle.costs(question, bundle, size)
+    joint = row["mandatory_joint"]
+    assert len(joint["costs"]) == 8
+    assert joint["primary"] == "0"
+    assert {r[0] for r in joint["required"]} == {"0", "1"}
+    gold = {"0": (0, len(base)), "2": (0, len("Atlas open date Friday."))}
+    result = oracle.score_mandatory_joint(row, gold)
+    assert result["constrained_feasible"]
+    for key, a, b in joint["required"]:
+        assert any(k == key and i <= a and j >= b for k, i, j in joint["selected"])
+
+
+def test_constrained_oracle_can_distinguish_optimistic_feasibility():
+    from experiments.public_longmemeval.v8_turn_budget_oracle import score_mandatory_joint
+    row = dict(pool=[["a", 10], ["b", 10]], selected=[], input=0,
+               mandatory_joint=dict(primary="a", required=[["a", 0, 10]],
+                                    costs=[200, 200, 300, 300], selected=[], input=0,
+                                    base_anchors=0, selected_anchors=0, selected_mask=None))
+    assert not score_mandatory_joint(row, {"b": (0, 10)})["constrained_feasible"]
+    row["mandatory_joint"]["costs"][2] = 250
+    assert score_mandatory_joint(row, {"b": (0, 10)})["constrained_feasible"]

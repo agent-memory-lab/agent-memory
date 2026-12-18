@@ -6,6 +6,7 @@ cannot prove semantic sufficiency or impossibility of a shorter valid excerpt.
 No Reader dispatch, weights, or change to runtime policy.
 """
 import argparse
+from dataclasses import replace
 import asyncio
 from collections import Counter
 import json
@@ -13,17 +14,123 @@ from pathlib import Path
 import tempfile
 
 from agent_memory import AgentMemory, MemoryScope
-from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence
+from agent_memory.retrieval.analyzer import lexical_terms, query_content_anchors
+from agent_memory.retrieval.coverage_plan import _term_key
+from agent_memory.retrieval.evidence import MAX_SOURCE_WINDOW_CHARS, SourceEvidence, SourceSpan
 from agent_memory.retrieval.minimum_evidence import minimum_evidence
-from agent_memory.retrieval.premise_discovery import ranked_evidence
+from agent_memory.retrieval.premise_discovery import _context_interval, _update_interval, ranked_evidence
 from examples.v8_span_selector import REVISION
 from . import development_retrieval as dev
 from .public_retrieval import DATASET_SHA256, make_split, sha, stable
 from .v8_mandatory_plan_audit import SCHEMA as BLIND_SCHEMA
 from .v8_reader_delivery import CANDIDATE_LIMITS, DEPTH, labels, ranked, seed
 
-SCHEMA = "v8-whole-turn-budget-oracle/1"
+SCHEMA = "v8-whole-turn-budget-oracle/2"
 BUDGET = 256
+
+
+def mandatory_joint(question, bundle, count, baseline, diagnostic):
+    """Research-only: same primary and detected update intervals, joint optional turns.
+
+    Enumerate all whole-turn additions or expansions. Neither the primary nor
+    any detected amendment may be removed or shortened. Change the baseline
+    only for strictly greater distinct lexical anchor coverage. This is not
+    semantic entailment and is never used for Reader dispatch.
+    """
+    if diagnostic["branch"] != "mandatory_update":
+        return None
+    rows = bundle.relevant_memories
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    primary = next((m for m in rows if m.id in diagnostic["initial_ids"]), rows[0])
+    anchor = _context_interval(primary, terms)
+    if primary.id in updates:
+        linked = updates[primary.id].span
+        anchor = replace(anchor, span=SourceSpan(min(anchor.span.start, linked.start),
+                                                 max(anchor.span.end, linked.end)))
+    reserved = {**updates, primary.id: anchor}
+    if set(reserved) != set(diagnostic["mandatory_ids"]):
+        raise ValueError("mandatory source drift")
+    whole = [SourceEvidence.from_quote(m.id, m.text) for m in rows]
+
+    def coords(packet):
+        return [[r.source_id, r.span.start, r.span.end] for r in packet.citations]
+
+    def utility(packet):
+        if not packet.prompt:
+            return 0
+        words = set().union(*(set(map(_term_key, lexical_terms(e["text"])))
+                              for e in json.loads(packet.prompt)["evidence"]))
+        return len(terms & words)
+
+    values, winner, best = [], baseline, None
+    original_utility = utility(baseline)
+    for mask in range(1 << len(rows)):
+        refs = {**reserved, **{r.source_id: r for i, r in enumerate(whole) if mask & (1 << i)}}
+        packet = minimum_evidence(bundle, question, ((tuple(refs.values()),),),
+                                  count_input=count, input_budget=2**31-1, item_limit=DEPTH)
+        if packet.status != "covered" or set(packet.citations) != set(refs.values()):
+            raise ValueError("constrained subset mismatch")
+        value = utility(packet)
+        values.append(packet.input_tokens)
+        # Rank only among strict gains; no substitution on lexical ties.
+        score = (-value, packet.input_tokens, mask)
+        if (packet.input_tokens <= BUDGET and value > original_utility
+                and (best is None or score < best)):
+            winner, best = packet, score
+    return dict(primary=primary.id, required=[[r.source_id, r.span.start, r.span.end]
+                                             for r in reserved.values()],
+                costs=values, selected=coords(winner), input=winner.input_tokens or 0,
+                base_anchors=original_utility, selected_anchors=utility(winner),
+                selected_mask=best[2] if best is not None else None)
+
+
+def score_mandatory_joint(row, gold):
+    """Post-freeze: measure constrained feasibility and blind policy changes."""
+    joint = row["mandatory_joint"]
+    if joint is None:
+        return None
+    pool = dict(row["pool"])
+    keys = list(pool)
+    required = {k: (a, b) for k, a, b in joint["required"]}
+    if (len(required) != len(joint["required"]) or joint["primary"] not in required
+            or any(k not in pool or not 0 <= a < b <= pool[k] for k, (a, b) in required.items())
+            or len(joint["costs"]) != 1 << len(keys)
+            or any(type(v) is not int or v <= 0 for v in joint["costs"])
+            or not 0 <= joint["input"] <= BUDGET
+            or bool(joint["selected"]) != bool(joint["input"])
+            or any(k not in pool or not 0 <= a < b <= pool[k] for k, a, b in joint["selected"])):
+        raise ValueError("invalid constrained trace")
+    def covers(spans, targets):
+        return {k for k, (a, b) in targets.items()
+                if any(s == k and i <= a and j >= b for s, i, j in spans)}
+    mask = joint["selected_mask"]
+    if mask is None:
+        if joint["selected"] != row["selected"] or joint["input"] != row["input"] or joint["selected_anchors"] != joint["base_anchors"]:
+            raise ValueError("unchanged policy drift")
+    else:
+        expected = {**required, **{k: (0, pool[k]) for i, k in enumerate(keys) if mask & (1 << i)}}
+        if (type(mask) is not int or not 0 <= mask < len(joint["costs"])
+                or joint["input"] != joint["costs"][mask]
+                or joint["selected_anchors"] <= joint["base_anchors"]
+                or {k: (a, b) for k, a, b in joint["selected"]} != expected
+                or len(joint["selected"]) != len(expected)):
+            raise ValueError("invalid selected constrained plan")
+    if joint["selected"] and covers(joint["selected"], required) != set(required):
+        raise ValueError("required interval missing")
+    old = covers(row["selected"], gold)
+    new = covers(joint["selected"], gold)
+    fixed = covers(joint["required"], gold)
+    need = set(gold) - fixed
+    need_mask = sum(1 << i for i, k in enumerate(keys) if k in need)
+    feasible = bool(gold and set(gold) <= set(pool) and any(
+        cost <= BUDGET and mask & need_mask == need_mask
+        for mask, cost in enumerate(joint["costs"])))
+    return dict(constrained_feasible=feasible, changed=joint["selected_mask"] is not None,
+                gained_turns=len(new - old), lost_turns=len(old - new),
+                gained_complete=bool(gold and new == set(gold) and old != set(gold)),
+                lost_complete=bool(gold and old == set(gold) and new != set(gold)),
+                selected_full_turns=len(new), input_delta=joint["input"] - row["input"])
 
 
 def costs(question, bundle, count):
@@ -46,7 +153,8 @@ def costs(question, bundle, count):
     return dict(pool=[[m.id, len(m.text)] for m in rows], costs=values,
                 selected=[[r.source_id, r.span.start, r.span.end] for r in packet.citations],
                 input=packet.input_tokens or 0, status=packet.status,
-                branch=diagnostic["branch"])
+                branch=diagnostic["branch"],
+                mandatory_joint=mandatory_joint(question, bundle, count, packet, diagnostic))
 
 
 def classify(row, gold):
@@ -146,17 +254,24 @@ def score(frozen, expected_sha, data, output):
         raise ValueError("unexpected score cohort")
     totals = Counter()
     cases = []
+    joint_totals = Counter()
     for row in trace["rows"]:
         r = truth[row["case_id"]]
         gold = {} if "_abs" in r["question_id"] else labels(r)
         result = classify(row, gold)
         totals[result["category"]] += 1
+        joint = score_mandatory_joint(row, gold)
+        if joint is not None:
+            joint_totals.update(cases=1, **joint)
+            if result["category"] == "whole_turn_feasible_not_selected":
+                joint_totals.update(optimistic_misses=1,
+                                    constrained_feasible_misses=int(joint["constrained_feasible"]))
         cases.append(dict(case_id=row["case_id"], question_type=r["question_type"],
-                          **result))
+                          mandatory_joint=joint, **result))
     dev.write_new(output, dict(schema=SCHEMA, trace_sha256=expected_sha, budget=BUDGET,
-                               totals=dict(totals), cases=cases,
+                               totals=dict(totals), mandatory_joint=dict(joint_totals), cases=cases,
                                answer_accuracy=None, semantic_sufficiency=None))
-    print(json.dumps(totals, sort_keys=True))
+    print(json.dumps(dict(totals=totals, mandatory_joint=joint_totals), sort_keys=True))
 
 
 if __name__ == "__main__":
