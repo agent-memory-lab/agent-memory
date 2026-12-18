@@ -757,7 +757,7 @@ def labelled_turn_probe(question, sources, gold, encode, generate):
             raise ValueError("labelled occurrence coordinate drift")
         spans.append((key, 0, len(text)))
     pieces = [sources[k].text[a:b] for k, a, b in spans]
-    return observe(native_text(question, spans, sources), encode, generate, pieces=pieces)
+    return observe(compact_prompt(question, pieces), encode, generate, pieces=pieces)
 
 
 def score_labelled_turns(prepared, frozen, expected_sha, observations,
@@ -773,6 +773,8 @@ def score_labelled_turns(prepared, frozen, expected_sha, observations,
         baseline = score(prepared, frozen, expected_sha, observations, observation_sha,
                          data, Path(root) / "blind-score.json")
     rows, queries, records = frozen_inputs(prepared, frozen, expected_sha)
+    if sha(data) != DATASET_SHA256:
+        raise ValueError("labelled probe dataset drift")
     selected = {r["case_id"] for r in rows}
     truth = {k: r for r in json.loads(data.read_text(encoding="utf-8"))
              if (k := "case-" + stable(r["question_id"])[:24]) in selected}
