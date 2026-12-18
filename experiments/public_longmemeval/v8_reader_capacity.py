@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter
 from math import isfinite
 import json
+import hashlib
 from pathlib import Path
 from time import perf_counter
 
@@ -270,7 +271,7 @@ def check_literal_witnesses(rec, pieces):
     return bool(expected)
 
 
-def observe(rendered, encode, generate, *, pieces=()):
+def observe(rendered, encode, generate, *, pieces=(), capture=None):
     ids, tokens = encode(rendered)
     if type(tokens) is not int or tokens <= 0:
         raise ValueError("invalid prompt count")
@@ -282,6 +283,10 @@ def observe(rendered, encode, generate, *, pieces=()):
     answer, output = generate(ids)
     if type(output) is not int or not 0 <= output <= OUTPUT:
         raise ValueError("invalid generation count")
+    if not isinstance(answer, str):
+        raise ValueError("invalid generation text")
+    if capture is not None:
+        capture.append(answer)
     digest = literal_digest(answer)
     status = ("empty" if digest is None else
               "abstain" if answer.strip().casefold() == "abstain" else "hypothesis")
@@ -302,7 +307,10 @@ def no_plan():
                 literal_witnesses=[], witness_ms=0.0)
 
 
-def run(prepared, frozen, expected_sha, model_dir, output):
+def run(prepared, frozen, expected_sha, model_dir, output, *, capture_predictions=False):
+    """Optional in-process private capture; never included in CLI or public trace."""
+    if type(capture_predictions) is not bool:
+        raise ValueError("invalid capture flag")
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -324,6 +332,15 @@ def run(prepared, frozen, expected_sha, model_dir, output):
         return tokenizer.decode(result, skip_special_tokens=True), len(result)
 
     observations = []
+    predictions = []
+
+    def observed(cid, name, rendered, pieces):
+        capture = [] if capture_predictions else None
+        rec = observe(rendered, encode, generate, pieces=pieces, capture=capture)
+        if capture is not None and rec["calls"]:
+            predictions.append((cid, name, capture[0]))
+        return rec
+
     for row in rows:
         cid = row["case_id"]
         question = queries[cid]["question"]
@@ -347,15 +364,14 @@ def run(prepared, frozen, expected_sha, model_dir, output):
             native = asyncio.run(repack_native(Path(root) / "case.db", row, question,
                                                question_date, records[cid], encode))
         arms = {name: (no_plan() if name in FIXED_ARMS and not spans
-                       else observe(rendered[name], encode, generate,
-                                    pieces=pieces if name in FIXED_ARMS else ()))
+                       else observed(cid, name, rendered[name],
+                                      pieces if name in FIXED_ARMS else ()))
                 for name in ARMS if name not in NATIVE_ARMS}
         for name, plan in native.items():
             date = question_date if name != "compact_native" else None
-            arms[name] = (observe(native_text(question, plan["spans"], source_map,
+            arms[name] = (observed(cid, name, native_text(question, plan["spans"], source_map,
                                               question_date=date, indexed_dates=name == "indexed_native"),
-                                  encode, generate,
-                                  pieces=[source_map[k].text[a:b] for k, a, b in plan["spans"]])
+                                  [source_map[k].text[a:b] for k, a, b in plan["spans"]])
                           if plan["spans"] else no_plan())
             if arms[name]["input"] != plan["tokens"]:
                 raise ValueError("native model receipt drift")
@@ -363,6 +379,67 @@ def run(prepared, frozen, expected_sha, model_dir, output):
     dev.write_new(output, dict(schema=SCHEMA, dataset=DATASET_SHA256, reader=REVISION,
                                baseline_sha=expected_sha, input_cap=INPUT, output_cap=OUTPUT,
                                rows=observations))
+    if capture_predictions:
+        private = tuple(predictions)
+        return private, private_prediction_digest(private)
+
+
+def private_prediction_digest(predictions):
+    """Exact byte commitment, distinct from the normalized literal diagnostic."""
+    return hashlib.sha256(json.dumps(predictions, ensure_ascii=False,
+                                      separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def validate_private_predictions(trace, predictions, expected_sha, expected_cases):
+    """Validate complete in-process dispatch capture before accessing gold labels.
+
+    The caller must supply the independently pinned development cohort and
+    verify the existing trace/plan via score(), with no raw predictions in
+    the public artifact. This function does not call a judge or certify QA.
+    """
+    cases = tuple(expected_cases)
+    if len(cases) != 50 or len(set(cases)) != 50:
+        raise ValueError("invalid development cohort")
+    if (trace["schema"] != SCHEMA or trace["dataset"] != DATASET_SHA256
+            or trace["reader"] != REVISION or trace["input_cap"] != INPUT
+            or trace["output_cap"] != OUTPUT
+            or tuple(row["case_id"] for row in trace["rows"]) != cases):
+        raise ValueError("private capture cohort drift")
+    if not isinstance(predictions, tuple):
+        raise ValueError("private predictions must be frozen")
+    if private_prediction_digest(predictions) != expected_sha:
+        raise ValueError("private prediction digest mismatch")
+    captured = {}
+    for entry in predictions:
+        if (not isinstance(entry, tuple) or len(entry) != 3
+                or any(not isinstance(v, str) for v in entry)):
+            raise ValueError("invalid private prediction")
+        cid, arm, answer = entry
+        if (cid, arm) in captured:
+            raise ValueError("duplicate private prediction")
+        captured[cid, arm] = answer
+    expected = set()
+    for row in trace["rows"]:
+        if set(row["arms"]) != set(ARMS):
+            raise ValueError("private capture arm drift")
+        for arm, rec in row["arms"].items():
+            check_receipt(rec, missing=rec["status"] == "no_plan")
+            if not rec["calls"]:
+                continue
+            key = row["case_id"], arm
+            expected.add(key)
+            if key not in captured:
+                raise ValueError("missing private prediction")
+            answer = captured[key]
+            digest = literal_digest(answer)
+            status = ("empty" if digest is None else
+                      "abstain" if answer.strip().casefold() == "abstain" else "hypothesis")
+            if (rec["status"] != status
+                    or rec["literal"] != (digest if status == "hypothesis" else None)):
+                raise ValueError("private prediction receipt drift")
+    if set(captured) != expected:
+        raise ValueError("unexpected private prediction")
+    return captured
 
 
 def check_receipt(rec, *, missing=False):
