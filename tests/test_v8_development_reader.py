@@ -192,3 +192,12 @@ def test_host_span_requires_one_source_and_complete_numeric_literal():
     for answer, expected in (("Atlas", []), ("12", []), ("12.5%", [1]), ("Tuesday", []),
                              ("Monday", [2]), ("ABSTAIN", [])):
         assert reader._parse_reply(answer, packet)["evidence"] == expected
+
+
+def test_span_shadow_requires_question_anchors_and_new_answer():
+    from experiments.public_longmemeval.v8_reader_delivery import span_supported
+
+    assert span_supported("When does Atlas open?", "Monday", "Atlas will open Monday.")
+    assert not span_supported("When does Atlas open?", "Monday", "Orion will open Monday.")
+    assert not span_supported("When does Atlas open?", "Atlas", "Atlas will open Monday.")
+    assert not span_supported("When?", "Monday", "Monday.")
