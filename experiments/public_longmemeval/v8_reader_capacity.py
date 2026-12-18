@@ -23,11 +23,12 @@ from .v8_reader_delivery import (
     ranked, seed, CANDIDATE_LIMITS, DEPTH, MAX_SOURCE_WINDOW_CHARS,
 )
 
-SCHEMA = "v8-reader-capacity/3"
+SCHEMA = "v8-reader-capacity/4"
 INPUT = 256
 OUTPUT = 48
 ARMS = ("no_memory", "fixed_evidence", "compact_no_memory", "compact_fixed",
-        "dated_no_memory", "dated_fixed", "compact_native", "dated_native")
+        "dated_no_memory", "dated_fixed", "compact_native", "dated_native",
+        "indexed_fixed", "indexed_native")
 COMPARISONS = {
     "compact_vs_fixed": ("fixed_evidence", "compact_fixed"),
     "dated_vs_compact": ("compact_fixed", "dated_fixed"),
@@ -36,9 +37,13 @@ COMPARISONS = {
     "compact_native_vs_fixed": ("compact_fixed", "compact_native"),
     "dated_native_vs_fixed": ("dated_fixed", "dated_native"),
     "dated_native_vs_compact": ("compact_native", "dated_native"),
+    "indexed_fixed_vs_dated": ("dated_fixed", "indexed_fixed"),
+    "indexed_native_vs_dated": ("dated_native", "indexed_native"),
+    "indexed_native_vs_fixed": ("indexed_fixed", "indexed_native"),
+    "indexed_native_vs_compact": ("compact_native", "indexed_native"),
 }
-FIXED_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed")
-NATIVE_ARMS = ("compact_native", "dated_native")
+FIXED_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed", "indexed_fixed")
+NATIVE_ARMS = ("compact_native", "dated_native", "indexed_native")
 EVIDENCE_ARMS = FIXED_ARMS + NATIVE_ARMS
 
 
@@ -48,8 +53,11 @@ def prompt(question, pieces):
             + "\n\n".join(pieces) + "\nQuestion: " + question)
 
 
-def compact_prompt(question, pieces, *, question_date=None, session_dates=None):
-    """Preserve frozen text and order; date is session time, not event time."""
+def compact_prompt(question, pieces, *, question_date=None, session_dates=None,
+                   indexed_dates=False):
+    """Preserve text, order and exact date values; labels denote times, not events."""
+    if indexed_dates and question_date is None:
+        raise ValueError("indexed dates require explicit metadata")
     if (question_date is None) != (session_dates is None):
         raise ValueError("incomplete date metadata")
     if session_dates is not None:
@@ -59,8 +67,17 @@ def compact_prompt(question, pieces, *, question_date=None, session_dates=None):
         for value in (question_date, *session_dates):
             if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is None:
                 raise ValueError("invalid session or question time")
-        context = "\n\n".join(f"Session {date}: {piece}"
-                               for date, piece in zip(session_dates, pieces, strict=True))
+        if indexed_dates and session_dates:
+            # Deduplicate only exact strings, preserving original offsets and
+            # precision. Equal instants with different local dates stay distinct.
+            table = {date: f"T{i}" for i, date in enumerate(dict.fromkeys(session_dates), 1)}
+            header = "Session times: " + "; ".join(
+                f"{label}={date}" for date, label in table.items())
+            context = header + "\n" + "\n\n".join(
+                f"[{table[date]}] {piece}" for date, piece in zip(session_dates, pieces, strict=True))
+        else:
+            context = "\n\n".join(f"Session {date}: {piece}"
+                                   for date, piece in zip(session_dates, pieces, strict=True))
         question = f"As of {question_date}: {question}"
     else:
         context = "\n\n".join(pieces)
@@ -84,7 +101,9 @@ def compare_variants(old, new, reference, abstain):
                 old_input=old["input"], new_input=new["input"],
                 old_output=old["output"], new_output=new["output"],
                 old_abstention_returns=int(abstain and old["status"] == "hypothesis"),
-                new_abstention_returns=int(abstain and new["status"] == "hypothesis"))
+                new_abstention_returns=int(abstain and new["status"] == "hypothesis"),
+                old_answerable_explicit_abstain=int(not abstain and old["status"] == "abstain"),
+                new_answerable_explicit_abstain=int(not abstain and new["status"] == "abstain"))
 
 
 def frozen_inputs(prepared, frozen, expected_sha):
@@ -129,7 +148,7 @@ def pieces_for(row, question, record):
     return spans, pieces
 
 
-def native_text(question, spans, sources, *, question_date=None):
+def native_text(question, spans, sources, *, question_date=None, indexed_dates=False):
     """Render only validated original intervals in the plan's exact order."""
     pieces, dates = [], []
     for key, start, end in spans:
@@ -139,8 +158,9 @@ def native_text(question, spans, sources, *, question_date=None):
         pieces.append(sources[key].text[start:end])
         dates.append(sources[key].occurred_at)
     if question_date is None:
-        return compact_prompt(question, pieces)
-    return compact_prompt(question, pieces, question_date=question_date, session_dates=dates)
+        return compact_prompt(question, pieces, indexed_dates=indexed_dates)
+    return compact_prompt(question, pieces, question_date=question_date,
+                          session_dates=dates, indexed_dates=indexed_dates)
 
 
 def check_native_plan(plan, sources, pool):
@@ -173,7 +193,8 @@ async def repack_native(db, row, question, question_date, record, encode):
         if {m.id: m.text for m in bundle.relevant_memories} != expected:
             raise ValueError("native pool drift")
         for name in NATIVE_ARMS:
-            date = question_date if name == "dated_native" else None
+            date = question_date if name != "compact_native" else None
+            indexed = name == "indexed_native"
 
             def count(raw):
                 payload = json.loads(raw)
@@ -181,7 +202,8 @@ async def repack_native(db, row, question, question_date, record, encode):
                     raise ValueError("native question drift")
                 evidence = payload["evidence"]
                 spans = [[e["id"], e["start"], e["end"]] for e in evidence]
-                rendered = native_text(question, spans, sources, question_date=date)
+                rendered = native_text(question, spans, sources, question_date=date,
+                                       indexed_dates=indexed)
                 if any(sources[k].text[a:b] != e["text"]
                        for (k, a, b), e in zip(spans, evidence, strict=True)):
                     raise ValueError("native source text drift")
@@ -193,7 +215,8 @@ async def repack_native(db, row, question, question_date, record, encode):
             plan = dict(spans=spans, tokens=packet.input_tokens or 0, status=packet.status)
             check_native_plan(plan, sources, expected)
             if spans:
-                rendered = native_text(question, spans, sources, question_date=date)
+                rendered = native_text(question, spans, sources, question_date=date,
+                                       indexed_dates=indexed)
                 if encode(rendered)[1] != plan["tokens"] or count(packet.prompt) != plan["tokens"]:
                     raise ValueError("native final rendering drift")
             plans[name] = plan
@@ -262,6 +285,8 @@ def run(prepared, frozen, expected_sha, model_dir, output):
                                                session_dates=()),
             "dated_fixed": compact_prompt(question, pieces, question_date=question_date,
                                           session_dates=dates),
+            "indexed_fixed": compact_prompt(question, pieces, question_date=question_date,
+                                            session_dates=dates, indexed_dates=True),
         }
         with tempfile.TemporaryDirectory() as root:
             native = asyncio.run(repack_native(Path(root) / "case.db", row, question,
@@ -270,9 +295,10 @@ def run(prepared, frozen, expected_sha, model_dir, output):
                        else observe(rendered[name], encode, generate))
                 for name in ARMS if name not in NATIVE_ARMS}
         for name, plan in native.items():
-            date = question_date if name == "dated_native" else None
+            date = question_date if name != "compact_native" else None
             arms[name] = (observe(native_text(question, plan["spans"], source_map,
-                                              question_date=date), encode, generate)
+                                              question_date=date, indexed_dates=name == "indexed_native"),
+                                  encode, generate)
                           if plan["spans"] else no_plan())
             if arms[name]["input"] != plan["tokens"]:
                 raise ValueError("native model receipt drift")
@@ -332,7 +358,8 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
         old = baseline["paired"]["arms"]["native256"]
         fixed = row["arms"]["fixed_evidence"]
         no_memory = row["arms"]["no_memory"]
-        detail = dict(case_id=cid, category=raw["question_type"], complete=complete, arms={})
+        detail = dict(case_id=cid, category=raw["question_type"], complete=complete,
+                      is_abstention=abstain, literal_comparable=bool(reference), arms={})
         for name, rec in row["arms"].items():
             arm_spans = spans if name in FIXED_ARMS else []
             if name in NATIVE_ARMS:
@@ -356,6 +383,9 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
                                 hypotheses=int(rec["status"] == "hypothesis"),
                                 hypothesis_on_abstention=int(abstain and rec["status"] == "hypothesis"),
                                 explicit_abstain=int(rec["status"] == "abstain"),
+                                answerable_cases=int(not abstain), abstention_cases=int(abstain),
+                                answerable_explicit_abstain=int(not abstain and rec["status"] == "abstain"),
+                                answerable_no_hypothesis=int(not abstain and rec["status"] != "hypothesis"),
                                 over_budget=int(rec["status"] == "over_budget"))
         for name, (before, after) in COMPARISONS.items():
             comparisons[name].update(compare_variants(row["arms"][before], row["arms"][after],

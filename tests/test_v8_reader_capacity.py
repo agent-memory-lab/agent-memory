@@ -105,9 +105,10 @@ def test_native_repack_uses_target_render_and_bound_source_coordinates(tmp_path)
     sources = turns(record)
     for name, plan in plans.items():
         assert plan["spans"] and 0 < plan["tokens"] <= 256
-        date = qdate if name == "dated_native" else None
+        date = qdate if name != "compact_native" else None
         assert plan["tokens"] == encode(native_text(question, plan["spans"], sources,
-                                                     question_date=date))[1]
+                                                     question_date=date,
+                                                     indexed_dates=name == "indexed_native"))[1]
     assert plans["dated_native"]["tokens"] > plans["compact_native"]["tokens"]
     plan = plans["compact_native"]
     with pytest.raises(ValueError):
@@ -116,3 +117,45 @@ def test_native_repack_uses_target_render_and_bound_source_coordinates(tmp_path)
         check_native_plan({**plan, "spans": [[pool[0], 0, 99999]]}, sources, pool)
     with pytest.raises(ValueError):
         check_native_plan({**plan, "spans": plan["spans"] * 2}, sources, pool)
+
+
+def test_indexed_dates_preserve_exact_values_and_nonadjacent_source_order():
+    qdate = "2025-01-03T12:00:00+00:00"
+    # Same instant as the first, different local date and UTC offset.
+    a = "2025-01-01T00:10:01.123456+00:00"
+    b = "2024-12-31T19:10:01.123456-05:00"
+    pieces = ("user: original", "assistant: update", "user: exception")
+    result = compact_prompt("When?", pieces, question_date=qdate,
+                            session_dates=(a, b, a), indexed_dates=True)
+    assert result.count(a) == result.count(b) == 1
+    assert f"T1={a}; T2={b}" in result
+    assert "[T1] user: original\n\n[T2] assistant: update\n\n[T1] user: exception" in result
+    assert result.endswith(f"Question: As of {qdate}: When?")
+    empty = compact_prompt("When?", (), question_date=qdate, session_dates=())
+    assert compact_prompt("When?", (), question_date=qdate, session_dates=(),
+                          indexed_dates=True) == empty
+    with pytest.raises(ValueError):
+        compact_prompt("When?", pieces, indexed_dates=True)
+
+
+def test_indexed_dates_charge_table_and_never_dispatch_over_budget():
+    qdate = "2025-01-03T12:00:00+00:00"
+    dates = ("2025-01-01T10:00:00+00:00",) * 6
+    pieces = ("user: x",) * 6
+    old = compact_prompt("When?", pieces, question_date=qdate, session_dates=dates)
+    new = compact_prompt("When?", pieces, question_date=qdate, session_dates=dates,
+                         indexed_dates=True)
+    assert len(new) < len(old)  # Character-count fixture, not real token evidence.
+    blocked = observe(old, lambda s: (s, len(s)), lambda _: pytest.fail("dispatched"))
+    assert blocked["status"] == "over_budget"
+    rec = observe(new, lambda s: (s, len(s)), lambda _: ("ABSTAIN", 1))
+    assert rec["calls"] == 1 and rec["input"] == len(new) <= 256
+
+
+def test_explicit_abstain_is_distinct_from_no_plan_in_paired_audit():
+    explicit = observe("q", lambda _: (None, 12), lambda _: ("ABSTAIN", 1))
+    blocked = no_plan()
+    pair = compare_variants(blocked, explicit, None, False)
+    assert pair["old_answerable_explicit_abstain"] == 0
+    assert pair["new_answerable_explicit_abstain"] == 1
+    assert compare_variants(blocked, explicit, None, True)["new_answerable_explicit_abstain"] == 0
