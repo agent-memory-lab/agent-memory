@@ -574,6 +574,128 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
                   cases=cases)
     dev.write_new(output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}, sort_keys=True))
+    return report
+
+
+def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
+                                prediction_sha, observation_sha, judge_config_sha):
+    """Aggregate external, independently judged receipts; never invoke a model.
+
+    Caller verifies frozen data/coordinates and private predictions first.
+    A digest is an integrity binding, not proof of the judge's independence.
+    Empty and unexecuted requests count as failures, not successful refusals.
+    """
+    if (batch.get("schema") != "v8-semantic-receipts/1"
+            or batch.get("prediction_sha") != prediction_sha
+            or batch.get("observation_sha") != observation_sha
+            or batch.get("judge_config_sha") != judge_config_sha
+            or len(judge_config_sha) != 64
+            or any(c not in "0123456789abcdef" for c in judge_config_sha)):
+        raise ValueError("semantic batch binding mismatch")
+    if literal_report.get("observation_sha") != observation_sha:
+        raise ValueError("semantic literal report drift")
+    cases = literal_report["cases"]
+    if [c["case_id"] for c in cases] != [r["case_id"] for r in trace["rows"]]:
+        raise ValueError("semantic cohort drift")
+    expected = {(r["case_id"], arm) for r in trace["rows"]
+                for arm, rec in r["arms"].items()
+                if rec["status"] in ("hypothesis", "abstain")}
+    judged = {}
+    for receipt in batch["receipts"]:
+        key = receipt["case_id"], receipt["arm"]
+        if key in judged or key not in expected or key not in captured:
+            raise ValueError("unexpected or duplicate semantic receipt")
+        digest = hashlib.sha256(captured[key].encode("utf-8")).hexdigest()
+        if receipt["answer_sha256"] != digest:
+            raise ValueError("semantic answer binding mismatch")
+        if (receipt["decision"] not in ("correct", "incorrect")
+                or any(type(receipt[k]) is not int or receipt[k] < 0
+                       for k in ("calls", "input", "output"))
+                or receipt["calls"] < 1
+                or type(receipt["ms"]) not in (int, float)
+                or not isfinite(receipt["ms"]) or receipt["ms"] < 0
+                or (receipt["cost_microusd"] is not None
+                    and (type(receipt["cost_microusd"]) is not int
+                         or receipt["cost_microusd"] < 0))):
+            raise ValueError("invalid semantic receipt")
+        judged[key] = receipt
+    if set(judged) != expected:
+        raise ValueError("missing semantic receipt")
+    totals = {arm: Counter() for arm in ARMS}
+    comparisons = {name: Counter() for name in COMPARISONS}
+    unknown_cost = set()
+    details = []
+    for row, case in zip(trace["rows"], cases, strict=True):
+        cid = row["case_id"]
+        abstain = case["is_abstention"]
+        item = dict(case_id=cid, category=case["category"],
+                    is_abstention=abstain, arms={})
+        for arm, rec in row["arms"].items():
+            receipt = judged.get((cid, arm))
+            correct = bool(receipt and receipt["decision"] == "correct")
+            total = totals[arm]
+            total.update(cases=1, correct=int(correct),
+                         answerable_cases=int(not abstain),
+                         correct_answerable=int(correct and not abstain),
+                         abstention_cases=int(abstain),
+                         correct_abstention=int(correct and abstain),
+                         unscored_execution_failure=int(receipt is None),
+                         answerable_explicit_abstain=int(not abstain and rec["status"] == "abstain"),
+                         abstention_hypothesis=int(abstain and rec["status"] == "hypothesis"),
+                         reader_calls=rec["calls"], reader_input=rec["input"],
+                         reader_output=rec["output"])
+            if receipt:
+                total.update(judge_calls=receipt["calls"], judge_input=receipt["input"],
+                             judge_output=receipt["output"], judge_ms=receipt["ms"])
+                if receipt["cost_microusd"] is None:
+                    unknown_cost.add(arm)
+                else:
+                    total.update(judge_cost_microusd=receipt["cost_microusd"])
+            item["arms"][arm] = dict(correct=correct, status=rec["status"],
+                                     judged=receipt is not None)
+        for name, (before, after) in COMPARISONS.items():
+            old, new = (item["arms"][a]["correct"] for a in (before, after))
+            comparisons[name].update(cases=1, gained=int(new and not old),
+                                     lost=int(old and not new))
+        details.append(item)
+    summaries = {}
+    for arm, total in totals.items():
+        n = total["correct_answerable"]
+        summaries[arm] = dict(total, accuracy=total["correct"] / total["cases"],
+                              reader_tokens_per_correct_answerable=(
+                                  (total["reader_input"] + total["reader_output"]) / n if n else None),
+                              judge_cost_microusd=(None if arm in unknown_cost
+                                                   else total["judge_cost_microusd"]))
+    return dict(schema="v8-development-semantic-report/1",
+                observation_sha=observation_sha, prediction_sha=prediction_sha,
+                judge_config_sha=judge_config_sha, totals=summaries,
+                comparisons=comparisons, cases=details, citation_entailment=None,
+                scope="development only; externally supplied verdicts; no SOTA claim")
+
+
+def score_semantic(prepared, frozen, expected_sha, observations, observation_sha,
+                   data, output, *, predictions, prediction_sha, receipts,
+                   receipt_sha, judge_config_sha):
+    """Offline import only. No network, judge credentials, or default CLI path.
+
+    The receipt producer must independently freeze its model, rubric, config,
+    spend cap and blinded predictions. The trusted caller supplies its hashes.
+    """
+    if sha(observations) != observation_sha or sha(receipts) != receipt_sha:
+        raise ValueError("semantic input digest mismatch")
+    trace = json.loads(observations.read_text(encoding="utf-8"))
+    cases = tuple(row["case_id"] for row in trace["rows"])
+    captured = validate_private_predictions(trace, predictions, prediction_sha, cases)
+    with tempfile.TemporaryDirectory() as root:
+        literal = score(prepared, frozen, expected_sha, observations, observation_sha,
+                        data, Path(root) / "literal.json")
+    batch = json.loads(receipts.read_text(encoding="utf-8"))
+    report = aggregate_semantic_receipts(
+        trace, literal, captured, batch, prediction_sha=prediction_sha,
+        observation_sha=observation_sha, judge_config_sha=judge_config_sha)
+    report["receipt_sha"] = receipt_sha
+    dev.write_new(output, report)
+    return report
 
 
 if __name__ == "__main__":
