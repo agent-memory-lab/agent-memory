@@ -444,3 +444,20 @@ def test_anchored_native_reuses_reader_budget_and_rejects_frozen_rank_drift(tmp_
     assert COMPARISONS["anchored_vs_bm25"] == ("bm25_compact_native", "anchored_compact_native")
     with pytest.raises(ValueError, match="anchor role pool drift"):
         anchored_capacity_pool({**row, "ranking": role[::-1]}, question, record)
+
+
+def test_anchor_delivery_audit_separates_retention_from_sent_full_turns():
+    from experiments.public_longmemeval.public_retrieval import BlindSession
+    from experiments.public_longmemeval.v8_reader_capacity import anchor_delivery_audit
+    rows = [BlindSession(str(i), "2025-01-01T00:00:00+00:00", "user: evidence")
+            for i in range(8)]
+    n = len(rows[0].text)
+    old = [("0", 0, n), ("1", 0, n), ("5", 0, n)]
+    new = [("0", 1, n), ("2", 0, n), ("6", 0, n)]
+    audit = anchor_delivery_audit(rows, {"0", "1", "2", "5", "6"}, old, new)
+    assert audit == dict(prefix=4, eligible=3, ineligible=1,
+                         bm25_sent=2, fused_sent=2, sent_shared=1,
+                         sent_lost=1, sent_gained=1, bm25_full=2,
+                         fused_full=1, full_lost=2, full_gained=1)
+    blocked = anchor_delivery_audit(rows, {"0", "1", "2"}, old, [])
+    assert blocked["fused_sent"] == 0 and blocked["sent_lost"] == 2
