@@ -278,3 +278,48 @@ def test_rescue_ordinary_keeps_baseline_and_qualified_turns(tmp_path):
                 text = next(m.text for m in bundle.relevant_memories if m.id == ref.source_id)
                 assert ref.span.start == 0 and "Atlas" in text[:ref.span.end]
     asyncio.run(check())
+
+
+def test_bm25_native_control_independent_rank_and_frozen_receipt(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from examples.v8_span_selector import SpanQAReader
+    from experiments.public_longmemeval import v8_reader_delivery as delivery
+
+    sent, audit = [], []
+    s = session("session-0000", *["Atlas opens Monday."] * 16)
+    for turn in s["turns"][:8]:
+        turn["role"] = "assistant"
+    record = dict(case_id="case-bm25", sessions=[s])
+    query = dict(case_id="case-bm25", question="What did I say about Atlas?", question_date="2025-03-01")
+    monkeypatch.setattr(delivery, "bm25", lambda question, rows, depth: [r.source_id for r in rows[:depth]])
+    raw = delivery.ranked(query["question"], record, role_aware=False)
+    promoted = delivery.ranked(query["question"], record)
+    assert raw != promoted and all(r.text.startswith("assistant: ") for r in raw)
+
+    async def discriminate(packet, allowance):
+        sent.append(json.loads(packet))
+        return 1, "Monday", len(packet.split())
+
+    qa = SpanQAReader(discriminate, count_output=lambda s: len(s.split()), audit=audit.append)
+    _, bound_qa = bound(qa, grant, budget=512, count=lambda s: len(s.split()))
+    trace = asyncio.run(delivery.bm25_native_control(
+        tmp_path / "bm25.db", query, record, bound_qa, sent, audit))
+    assert trace["ranking"] == [r.source_id for r in raw]
+    assert trace["reader"]["calls"] == 1
+    assert trace["reader"]["input"] == trace["plan"]["tokens"] <= 256
+    assert trace["reader"]["output"] == 0
+    assert "Monday" not in json.dumps(trace)
+    first = raw[0]
+    gold = {first.source_id: (len("assistant: "), len(first.text))}
+    scored = delivery.score_bm25_native(trace, raw, gold, literal_digest("Monday"), False)
+    assert scored["exact"] == 1 and scored["pool_all"] == 1
+    for field in ("ranking", "count", "citation"):
+        altered = deepcopy(trace)
+        if field == "ranking":
+            altered["ranking"].reverse()
+        elif field == "count":
+            altered["reader"]["input"] += 1
+        else:
+            altered["reader"]["declared"] = [["foreign", 0, 1]]
+        with pytest.raises(ValueError):
+            delivery.score_bm25_native(altered, raw, gold, literal_digest("Monday"), False)

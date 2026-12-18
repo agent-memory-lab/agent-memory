@@ -36,7 +36,7 @@ from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/14"
+PROTOCOL = "v8-development-turn-reader/15"
 PAIR_BUDGET = 256
 PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa", "native256", "native256_rescue")
 FALLBACK = 384
@@ -76,12 +76,13 @@ def speaker_order(question, candidates):
     return (preferred + [r for r in candidates if r.source_id not in chosen])[:DEPTH]
 
 
-def ranked(question, record, *, baseline=None):
+def ranked(question, record, *, baseline=None, role_aware=True):
     rows = turns(record)
     order = bm25(question, list(rows.values()), 2 * DEPTH)
     if baseline is not None:
         baseline.extend(order[:DEPTH])
-    return speaker_order(question, [rows[k] for k in order])
+    candidates = [rows[k] for k in order]
+    return speaker_order(question, candidates) if role_aware else candidates[:DEPTH]
 
 
 class FrozenPool:
@@ -229,7 +230,7 @@ def rescue_ordinary(question, bundle, baseline, count):
     return best
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit, bundle, scope):
+async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit, bundle, scope, *, native_only=False):
     """Shared FLAN plan plus native MiniLM 256-token control and rescue.
 
     Use 384 only if the 256-token plan exceeded budget, before any dispatch.
@@ -237,10 +238,12 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     The plan is not a declaration of semantic sufficiency.
     """
     shared = packet
-    planned = coordinates(packet.citations)
-    result = dict(plan_status=packet.status, planned=planned, arms={})
+    planned = coordinates(packet.citations) if packet is not None else []
+    result = dict(plan_status=packet.status if packet is not None else None, planned=planned, arms={})
     native = None
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa, spanqa, spanqa), strict=True):
+    arms = (("native256", spanqa),) if native_only else zip(
+        PAIR_ARMS, (reader, generative, compact, span, spanqa, spanqa, spanqa), strict=True)
+    for name, bound_reader in arms:
         sent.clear()
         audit.clear()
         start = perf_counter()
@@ -380,6 +383,27 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
         return result
 
 
+async def bm25_native_control(db, query, record, spanqa, sent, audit):
+    """Independent BM25 Top 8, same guarded path, exact tokenizer and cap."""
+    if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
+        raise ValueError("invalid blind control query")
+    question = query["question"]
+    rows = ranked(question, record, role_aware=False)
+    scope = MemoryScope("development", session_id=query["case_id"])
+    pipeline = await seed(db, scope, question, rows)
+    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipeline,
+                                 limits=CANDIDATE_LIMITS) as memory:
+        bundle = await memory.recall(question)
+        pool = {m.id: m.text for m in bundle.relevant_memories}
+        expected = {r.source_id: r.text for r in rows if len(r.text) <= MAX_SOURCE_WINDOW_CHARS}
+        if pool != expected:
+            raise ValueError("frozen BM25 eligible candidates changed")
+        result = await paired_read(memory, question, None, pool, None, None, None, None,
+                                   spanqa, sent, audit, bundle, scope, native_only=True)
+        return dict(ranking=[r.source_id for r in rows], pool=list(pool),
+                    plan=result["native_plan"], reader=result["arms"]["native256"])
+
+
 async def run(prepared, model_dir, output, selector_dir):
     from transformers import AutoTokenizer
 
@@ -399,10 +423,14 @@ async def run(prepared, model_dir, output, selector_dir):
         return len(tokenizer(ExtractiveEvidenceReader.render(prompt), truncation=False).input_ids)
 
     with tempfile.TemporaryDirectory() as root:
-        rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
-                             generative=readers["generative"], generative_audit=audit,
-                             compact=readers["compact"], span=readers["span"], spanqa=spanqa)
-                for cid in sorted(selected)]
+        rows = []
+        for cid in sorted(selected):
+            row = await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
+                               generative=readers["generative"], generative_audit=audit,
+                               compact=readers["compact"], span=readers["span"], spanqa=spanqa)
+            row["bm25_native256"] = await bm25_native_control(
+                Path(root) / f"{cid}.bm25.db", queries[cid], records[cid], spanqa, sent, audit)
+            rows.append(row)
     dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, spanqa=SPANQA_REVISION, rows=rows))
 
 
@@ -428,6 +456,42 @@ def coverage(spans, gold):
     return dict(any_turns=hit, full_turns=full, all_full=int(bool(gold) and full == len(gold)))
 
 
+def score_bm25_native(control, order, gold, reference, abstain):
+    """Check independent ranking, source coordinates and actual input before scoring."""
+    sizes = {r.source_id: len(r.text) for r in order}
+    eligible = {k for k, n in sizes.items() if n <= MAX_SOURCE_WINDOW_CHARS}
+    pool = control["pool"]
+    if control["ranking"] != list(sizes) or len(pool) != len(eligible) or set(pool) != eligible:
+        raise ValueError("invalid frozen BM25 ranking")
+    plan, rec = control["plan"], control["reader"]
+    spans, tokens = plan["spans"], plan["tokens"]
+    if (type(tokens) is not int or not 0 <= tokens <= PAIR_BUDGET
+            or bool(spans) != (plan["status"] == "partial") or bool(spans) != bool(tokens)
+            or len({k for k, _, _ in spans}) != len(spans)
+            or any(k not in eligible or not 0 <= i < j <= sizes[k] for k, i, j in spans)):
+        raise ValueError("invalid frozen BM25 plan")
+    if (type(rec["calls"]) is not int or rec["calls"] not in (0, 1)
+            or bool(rec["sent"]) != bool(rec["calls"])
+            or (rec["calls"] and (rec["input"] != tokens or rec["sent"] != spans))
+            or (not rec["calls"] and rec["input"] != 0) or rec["output"] != 0
+            or (rec["delivered"] and rec["delivered"] != rec["sent"])
+            or any(ref not in rec["delivered"] for ref in rec["declared"])
+            or len(rec["declared"]) != int(bool(rec["delivered"]))
+            or (rec["delivered"] and rec["status"] != "proposed")
+            or bool(rec["literal"]) != bool(rec["delivered"])
+            or rec["literal"] != rec["reader_literal"]):
+        raise ValueError("invalid frozen BM25 Reader receipt")
+    validate_generation_audit(rec["generation_audit"], rec["calls"], rec["output"], rec["delivered"])
+    cov = {stage: coverage(rec[stage], gold) for stage in ("sent", "delivered", "declared")}
+    exact = int(bool(reference) and rec["literal"] == reference)
+    return dict(pool_turns=len(gold.keys() & eligible), pool_all=int(bool(gold) and gold.keys() <= eligible),
+                **cov, comparable=int(bool(reference)), exact=exact,
+                exact_all_sources=int(exact and cov["declared"]["all_full"]),
+                calls=rec["calls"], input=rec["input"], output=rec["output"],
+                proposal=int(bool(rec["delivered"])), returns_on_abstention=int(abstain and bool(rec["delivered"])),
+                status=rec["status"], ms=rec["ms"])
+
+
 def score(prepared, frozen, data, output, expected_sha):
     if sha(frozen) != expected_sha:
         raise ValueError("frozen Reader trace digest mismatch")
@@ -449,6 +513,7 @@ def score(prepared, frozen, data, output, expected_sha):
     paired = {a: {k: Counter() for k in ("sent", "delivered", "declared", "status", "usage", "literal")}
               for a in PAIR_ARMS}
     pair_counts = Counter()
+    bm25_totals, bm25_comparison = Counter(), Counter()
     guarded = Counter()
     generation_reasons = {a: Counter() for a in PAIR_ARMS if a != "extractive"}
     generation_caps = {a: Counter() for a in generation_reasons}
@@ -627,10 +692,35 @@ def score(prepared, frozen, data, output, expected_sha):
             detail["paired_" + arm] = {k: rec[k] for k in (
                 "status", "calls", "input", "output", "ms", "generation_audit"
             )}
+        control = score_bm25_native(row["bm25_native256"],
+                                    ranked(queries[key]["question"], records[key], role_aware=False),
+                                    gold, reference, abstain)
+        bm25_totals.update({k: control[k] for k in (
+            "pool_turns", "pool_all", "comparable", "exact", "exact_all_sources",
+            "calls", "input", "output", "proposal", "returns_on_abstention")})
+        bm25_totals.update({stage + "_" + k: v for stage in ("sent", "delivered", "declared")
+                            for k, v in control[stage].items()})
+        target = pair["arms"]["native256"]
+        hit = int(bool(reference) and target["literal"] == reference)
+        complete = detail["paired_native256_sent"]["all_full"]
+        old = control["exact"]
+        old_complete = control["sent"]["all_full"]
+        bm25_comparison.update(gained_exact=int(hit and not old), lost_exact=int(old and not hit),
+                               gained_complete=int(complete and not old_complete),
+                               lost_complete=int(old_complete and not complete),
+                               input_delta=target["input"] - control["input"],
+                               calls_delta=target["calls"] - control["calls"],
+                               abstention_returns_delta=int(abstain and bool(target["delivered"]))
+                               - control["returns_on_abstention"])
+        detail["bm25_native256"] = control
+        detail["native256_literal_exact"] = hit
         per_case.append(detail)
     report = dict(protocol=PROTOCOL, split="development", trace_sha256=sha(frozen), totals=totals,
                   arms=arms, evidence_only=handoff, selection_branches=branches,
                   budget_failures=budget_failures,
+                  bm25_native256=dict(totals=bm25_totals, comparison=bm25_comparison,
+                                      reader=SPANQA_REVISION, input_cap=PAIR_BUDGET,
+                                      answer_accuracy=None, scope="fixed Top 8 turn replay, not full-store latency"),
                   paired_reader=dict(plan_budget=PAIR_BUDGET, fallback_budget=FALLBACK, span_shadow_gate=guarded, input_cap=INPUT, output_cap=48,
                                      counts=pair_counts, arms=paired, answer_accuracy=None,
                                      generation_outcomes=generation_reasons["generative"],
