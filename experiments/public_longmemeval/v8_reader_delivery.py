@@ -26,14 +26,15 @@ from agent_memory.retrieval.minimum_evidence import EvidenceAnswer, minimum_evid
 from agent_memory.retrieval.premise_discovery import focused_premises, ranked_evidence
 from agent_memory.sqlite import SQLiteMemoryRepository
 from examples.v8_evidence_answer import REVISION, offline_readers
+from examples.v8_span_selector import REVISION as SPANQA_REVISION, offline_span_reader
 
 from . import development_retrieval as dev
 from .public_retrieval import BlindSession, DATASET_SHA256, blind_sessions, bm25, sha, stable
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-PROTOCOL = "v8-development-turn-reader/11"
+PROTOCOL = "v8-development-turn-reader/12"
 PAIR_BUDGET = 256
-PAIR_ARMS = ("extractive", "generative", "compact", "span")
+PAIR_ARMS = ("extractive", "generative", "compact", "span", "spanqa")
 FALLBACK = 384
 BUDGETS = (128, 256, FALLBACK, 512)
 ARMS = ("whole", "discover", "focused")
@@ -166,7 +167,7 @@ def span_supported(question, answer, source):
     return bool(anchors) and len(anchors & terms(source)) * 3 >= 2 * len(anchors)
 
 
-async def paired_read(memory, question, packet, pool, reader, generative, compact, span, sent, audit):
+async def paired_read(memory, question, packet, pool, reader, generative, compact, span, spanqa, sent, audit):
     """Same frozen spans, model revision and limits; measure adapter differences only.
 
     Use 384 only if the 256-token plan exceeded budget, before any dispatch.
@@ -175,7 +176,7 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     """
     planned = coordinates(packet.citations)
     result = dict(plan_status=packet.status, planned=planned, arms={})
-    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span), strict=True):
+    for name, bound_reader in zip(PAIR_ARMS, (reader, generative, compact, span, spanqa), strict=True):
         sent.clear()
         audit.clear()
         start = perf_counter()
@@ -216,8 +217,8 @@ async def paired_read(memory, question, packet, pool, reader, generative, compac
     return result
 
 
-async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None, compact=None, span=None):
-    if len({x is None for x in (generative, compact, span)}) != 1 or (generative is not None and generative_audit is None):
+async def replay(db, query, record, reader, sent, count, generative=None, generative_audit=None, compact=None, span=None, spanqa=None):
+    if len({x is None for x in (generative, compact, span, spanqa)}) != 1 or (generative is not None and generative_audit is None):
         raise ValueError("paired generation requires both adapters and a host audit")
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
@@ -294,11 +295,11 @@ async def replay(db, query, record, reader, sent, count, generative=None, genera
                                                  diagnostics=diagnostics)
         if generative is not None:
             result["paired"] = await paired_read(memory, question, pair_packet, pool,
-                                                  reader, generative, compact, span, sent, generative_audit)
+                                                  reader, generative, compact, span, spanqa, sent, generative_audit)
         return result
 
 
-async def run(prepared, model_dir, output):
+async def run(prepared, model_dir, output, selector_dir):
     from transformers import AutoTokenizer
 
     verify_protocol(PROTOCOL_DIR)
@@ -311,6 +312,7 @@ async def run(prepared, model_dir, output):
     readers = offline_readers(model_dir, sent, include_generative=True,
                               generative_audit=audit.append)
     reader = readers["text"]
+    spanqa = offline_span_reader(selector_dir, sent, audit.append)
 
     def count(prompt):
         return len(tokenizer(ExtractiveEvidenceReader.render(prompt), truncation=False).input_ids)
@@ -318,9 +320,9 @@ async def run(prepared, model_dir, output):
     with tempfile.TemporaryDirectory() as root:
         rows = [await replay(Path(root) / f"{cid}.db", queries[cid], records[cid], reader, sent, count,
                              generative=readers["generative"], generative_audit=audit,
-                             compact=readers["compact"], span=readers["span"])
+                             compact=readers["compact"], span=readers["span"], spanqa=spanqa)
                 for cid in sorted(selected)]
-    dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, rows=rows))
+    dev.write_new(output, dict(protocol=PROTOCOL, dataset=DATASET_SHA256, reader=REVISION, spanqa=SPANQA_REVISION, rows=rows))
 
 
 def labels(raw):
@@ -352,7 +354,7 @@ def score(prepared, frozen, data, output, expected_sha):
     selected, _ = dev.pinned_inputs(prepared)
     trace = json.loads(frozen.read_text(encoding="utf-8"))
     if (trace["protocol"] != PROTOCOL or trace["dataset"] != DATASET_SHA256 or sha(data) != DATASET_SHA256
-            or trace["reader"] != REVISION or [r["case_id"] for r in trace["rows"]] != sorted(selected)):
+            or trace["reader"] != REVISION or trace["spanqa"] != SPANQA_REVISION or [r["case_id"] for r in trace["rows"]] != sorted(selected)):
         raise ValueError("unexpected evidence run identity or cohort")
     raw = {key: row for row in json.loads(data.read_text(encoding="utf-8"))
            if (key := "case-" + stable(row["question_id"])[:24]) in selected}
@@ -470,6 +472,8 @@ def score(prepared, frozen, data, output, expected_sha):
                     or (rec["calls"] and not (0 < rec["input"] <= INPUT and 0 <= rec["output"] <= 48))
                     or (not rec["calls"] and (rec["input"] or rec["output"]))):
                 raise ValueError("invalid paired Reader trace")
+            if arm == "spanqa" and rec["output"] != 0:
+                raise ValueError("discriminative Reader generated tokens")
             observation = rec["generation_audit"]
             if arm != "extractive":
                 validate_generation_audit(observation, rec["calls"], rec["output"], rec["delivered"])
@@ -519,6 +523,10 @@ def score(prepared, frozen, data, output, expected_sha):
                                      span_generation_outcomes=generation_reasons["span"],
                                      span_output_cap_by_outcome=generation_caps["span"],
                                      span_attribution="host_unique_source_match",
+                                     spanqa_outcomes=generation_reasons["spanqa"],
+                                     spanqa_model=SPANQA_REVISION,
+                                     spanqa_attribution="host_context_offset",
+                                     spanqa_input_accounting="MiniLM tokenizer, not FLAN tokenizer",
                                      citation_entailment=None),
                   answer_accuracy=None, official_score_equivalent=False)
     print(json.dumps(report, sort_keys=True))
@@ -528,12 +536,14 @@ def score(prepared, frozen, data, output, expected_sha):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["run", "score"])
-    for name in ("prepared", "output", "model", "frozen", "data"):
+    for name in ("prepared", "output", "model", "selector", "frozen", "data"):
         parser.add_argument("--" + name, type=Path, required=name in ("prepared", "output"))
     parser.add_argument("--frozen-sha256")
     args = parser.parse_args()
     if args.stage == "run":
-        asyncio.run(run(args.prepared, args.model, args.output))
+        if not args.selector:
+            parser.error("run requires the pinned selector model directory")
+        asyncio.run(run(args.prepared, args.model, args.output, args.selector))
     else:
         if not args.frozen_sha256:
             parser.error("score requires a digest frozen before label access")

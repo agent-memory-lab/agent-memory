@@ -140,6 +140,14 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     generative = Generative(generate, count_output=lambda s: len(s.split()), audit=audit.append)
     span = Span(extract, count_output=lambda s: len(s.split()), audit=audit.append)
     _, span_reader = bound(span, grant, budget=512, count=lambda s: len(span.render(s).split()))
+    from examples.v8_span_selector import SpanQAReader
+
+    async def discriminate(packet, allowance):
+        sent.append(json.loads(packet))
+        return 1, "Monday", len(packet.split())
+
+    qa = SpanQAReader(discriminate, count_output=lambda s: len(s.split()), audit=audit.append)
+    _, qa_reader = bound(qa, grant, budget=512, count=lambda s: len(s.split()))
     compact = Compact(compact_generate, count_output=lambda s: len(s.split()), audit=audit.append)
     _, compact_reader = bound(compact, grant, budget=512,
                               count=lambda s: len(compact.render(s).split()))
@@ -152,12 +160,14 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
         session("session-0000", "Atlas opens Monday."),
     ])
     result = asyncio.run(replay(tmp_path / "paired.db", query, record, reader, sent,
-                                count, generative=generator, generative_audit=audit, compact=compact_reader, span=span_reader))
+                                count, generative=generator, generative_audit=audit, compact=compact_reader, span=span_reader, spanqa=qa_reader))
     pair = result["paired"]
     assert pair["planned"] == result["handoff"]["256"]["spans"]
     for arm in pair["arms"].values():
         assert arm["calls"] == 1 and arm["sent"] == pair["planned"] == arm["delivered"]
     assert pair["arms"]["span"]["declared"] == pair["planned"]
+    assert pair["arms"]["spanqa"]["declared"] == pair["planned"]
+    assert pair["arms"]["spanqa"]["output"] == 0
     assert pair["arms"]["extractive"]["declared"] == []
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
@@ -214,3 +224,19 @@ def test_speaker_order_preserves_alternate_sources_and_neutral_queries():
     assert speaker_order("What did I say?", rows) == rows[8:14] + rows[:2]
     assert speaker_order("What did you tell me?", rows) == rows[:8]
     assert speaker_order("Can you recall my plans?", rows) == rows[8:14] + rows[:2]
+
+
+def test_spanqa_legal_context_and_null():
+    from examples.v8_span_selector import best_context_span
+
+    offsets = [(0, 0), (0, 1), (0, 0), (0, 3), (4, 7), (9, 12)]
+    sequence = [None, 0, None, 1, 1, 1]
+    regions = [(0, 7), (9, 12)]
+    # Highest start/end are on different sources. Neither may cross a boundary.
+    start = [0, 99, 0, 9, 1, 0]
+    end = [0, 99, 0, 1, 6, 10]
+    assert best_context_span(start, end, offsets, sequence, regions) == (1, 0, 7)
+    assert best_context_span(start, end, offsets, sequence, regions, max_span=1) is None
+    assert best_context_span([20] + start[1:], end, offsets, sequence, regions) is None
+    with pytest.raises(ValueError):
+        best_context_span([float("nan")] + start[1:], end, offsets, sequence, regions)

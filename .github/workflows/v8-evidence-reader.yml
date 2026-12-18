@@ -133,6 +133,7 @@ jobs:
         run: |
           python -m experiments.public_longmemeval.v8_reader_delivery run \
             --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/reader" \
+            --selector "$RUNNER_TEMP/selector" \
             --output "$RUNNER_TEMP/trace.json"
           echo "digest=$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Score the frozen spans by labelled turn occurrence
