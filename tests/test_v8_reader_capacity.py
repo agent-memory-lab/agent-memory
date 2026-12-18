@@ -357,3 +357,43 @@ def test_bm25_capacity_native_is_independent_and_uses_same_compact_budget(tmp_pa
                     dict(ranking=lexical, pool=lexical[:-1])):
         with pytest.raises(ValueError, match="BM25 capacity pool drift"):
             bm25_capacity_pool({**row, "bm25_native256": invalid}, question, record)
+
+
+def test_labelled_turn_probe_preserves_source_order_role_and_text():
+    from types import SimpleNamespace
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    sources = {
+        "session-0001.t0000": SimpleNamespace(text="assistant: Friday."),
+        "session-0000.t0001": SimpleNamespace(text="user: Not Monday."),
+    }
+    gold = {"session-0001.t0000": (11, 18), "session-0000.t0001": (6, 17)}
+    seen = []
+    def encode(text):
+        seen.append(text)
+        return None, 256
+    rec = cap.labelled_turn_probe("When?", sources, gold, encode, lambda _: ("Friday.", 2))
+    assert rec["input"] == 256 and rec["calls"] == 1
+    assert seen == [cap.compact_prompt("When?", ["user: Not Monday.", "assistant: Friday."])]
+    assert rec["literal"] == cap.literal_digest("Friday.")
+
+
+def test_labelled_turn_probe_never_truncates_or_dispatches_over_budget():
+    from types import SimpleNamespace
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    sources = {"session-0000.t0000": SimpleNamespace(text="user: Monday.")}
+    gold = {"session-0000.t0000": (6, 13)}
+    rec = cap.labelled_turn_probe("When?", sources, gold, lambda _: (None, 257),
+                                  lambda _: pytest.fail("dispatched"))
+    assert rec["status"] == "over_budget" and rec["calls"] == 0
+    assert rec["planned_input"] == 257 and rec["input"] == 0
+
+
+def test_labelled_turn_probe_rejects_partial_missing_or_empty_coordinates():
+    from types import SimpleNamespace
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    sources = {"session-0000.t0000": SimpleNamespace(text="user: Monday.")}
+    for gold in ({}, {"missing": (6, 13)}, {"session-0000.t0000": (7, 13)},
+                 {"session-0000.t0000": (6, 12)}):
+        with pytest.raises(ValueError):
+            cap.labelled_turn_probe("When?", sources, gold, lambda _: pytest.fail("encoded"),
+                                     lambda _: pytest.fail("dispatched"))
