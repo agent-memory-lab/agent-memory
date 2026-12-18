@@ -168,6 +168,9 @@ def test_paired_reader_same_plan_and_separate_model_citations(tmp_path):
     assert pair["arms"]["span"]["declared"] == pair["planned"]
     assert pair["arms"]["spanqa"]["declared"] == pair["planned"]
     assert pair["arms"]["spanqa"]["output"] == 0
+    assert pair["native_plan"]["spans"] == pair["arms"]["native256"]["sent"]
+    assert 0 < pair["native_plan"]["tokens"] == pair["arms"]["native256"]["input"] <= 256
+    assert pair["arms"]["native256"]["output"] == 0
     assert pair["arms"]["extractive"]["declared"] == []
     assert pair["arms"]["generative"]["declared"] == pair["planned"]
     assert pair["arms"]["generative"]["status"] == "proposed"
