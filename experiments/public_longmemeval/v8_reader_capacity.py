@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import tempfile
 from collections import Counter
+from math import isfinite
 import json
 from pathlib import Path
 from time import perf_counter
@@ -23,7 +24,7 @@ from .v8_reader_delivery import (
     ranked, seed, CANDIDATE_LIMITS, DEPTH, MAX_SOURCE_WINDOW_CHARS,
 )
 
-SCHEMA = "v8-reader-capacity/4"
+SCHEMA = "v8-reader-capacity/5"
 INPUT = 256
 OUTPUT = 48
 ARMS = ("no_memory", "fixed_evidence", "compact_no_memory", "compact_fixed",
@@ -223,13 +224,60 @@ async def repack_native(db, row, question, question_date, record, encode):
     return plans
 
 
-def observe(rendered, encode, generate):
+def normalized_literal(value):
+    return " ".join(value.casefold().split())
+
+
+def literal_witnesses(pieces, digest, chars):
+    """Exact normalized substring diagnostic, NOT entailment or original coordinates.
+
+    Scan only the actual evidence pieces, never the question, template, or an
+    unselected candidate. Recompute the witness list from the frozen digest
+    and normalized character length without exporting the prediction.
+    Word boundaries intentionally make this an English development control.
+    """
+    if digest is None:
+        if chars != 0:
+            raise ValueError("missing literal digest")
+        return []
+    if (type(chars) is not int or chars <= 0 or not isinstance(digest, str)
+            or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("invalid literal commitment")
+
+    def word(c):
+        return c.isalnum() or c == "_"
+
+    matches = []
+    for i, piece in enumerate(pieces):
+        text = normalized_literal(piece)
+        for start in range(len(text) - chars + 1):
+            end = start + chars
+            if (start and word(text[start - 1]) and word(text[start])):
+                continue
+            if end < len(text) and word(text[end - 1]) and word(text[end]):
+                continue
+            segment = text[start:end]
+            # Exclude surrounding spaces: the committed length is normalized.
+            if segment == segment.strip() and literal_digest(segment) == digest:
+                matches.append([i, start, end])
+    return matches
+
+
+def check_literal_witnesses(rec, pieces):
+    expected = literal_witnesses(pieces, rec["literal"], rec["literal_chars"])
+    if rec["literal_witnesses"] != expected:
+        raise ValueError("literal witness drift")
+    return bool(expected)
+
+
+def observe(rendered, encode, generate, *, pieces=()):
     ids, tokens = encode(rendered)
     if type(tokens) is not int or tokens <= 0:
         raise ValueError("invalid prompt count")
     if tokens > INPUT:
         return dict(status="over_budget", planned_input=tokens, calls=0, input=0,
-                    output=0, literal=None, ms=0.0)
+                    output=0, literal=None, ms=0.0, literal_chars=0,
+                    literal_witnesses=[], witness_ms=0.0)
     started = perf_counter()
     answer, output = generate(ids)
     if type(output) is not int or not 0 <= output <= OUTPUT:
@@ -237,14 +285,21 @@ def observe(rendered, encode, generate):
     digest = literal_digest(answer)
     status = ("empty" if digest is None else
               "abstain" if answer.strip().casefold() == "abstain" else "hypothesis")
+    ms = round(1000 * (perf_counter() - started), 2)
+    digest = digest if status == "hypothesis" else None
+    chars = len(normalized_literal(answer)) if digest is not None else 0
+    witness_started = perf_counter()
+    witnesses = literal_witnesses(pieces, digest, chars)
+    witness_ms = round(1000 * (perf_counter() - witness_started), 2) if digest else 0.0
     return dict(status=status, planned_input=tokens, calls=1, input=tokens,
-                output=output, literal=digest if status == "hypothesis" else None,
-                ms=round(1000 * (perf_counter() - started), 2))
+                output=output, literal=digest, ms=ms, literal_chars=chars,
+                literal_witnesses=witnesses, witness_ms=witness_ms)
 
 
 def no_plan():
     return dict(status="no_plan", planned_input=0, calls=0, input=0,
-                output=0, literal=None, ms=0.0)
+                output=0, literal=None, ms=0.0, literal_chars=0,
+                literal_witnesses=[], witness_ms=0.0)
 
 
 def run(prepared, frozen, expected_sha, model_dir, output):
@@ -292,13 +347,15 @@ def run(prepared, frozen, expected_sha, model_dir, output):
             native = asyncio.run(repack_native(Path(root) / "case.db", row, question,
                                                question_date, records[cid], encode))
         arms = {name: (no_plan() if name in FIXED_ARMS and not spans
-                       else observe(rendered[name], encode, generate))
+                       else observe(rendered[name], encode, generate,
+                                    pieces=pieces if name in FIXED_ARMS else ()))
                 for name in ARMS if name not in NATIVE_ARMS}
         for name, plan in native.items():
             date = question_date if name != "compact_native" else None
             arms[name] = (observe(native_text(question, plan["spans"], source_map,
                                               question_date=date, indexed_dates=name == "indexed_native"),
-                                  encode, generate)
+                                  encode, generate,
+                                  pieces=[source_map[k].text[a:b] for k, a, b in plan["spans"]])
                           if plan["spans"] else no_plan())
             if arms[name]["input"] != plan["tokens"]:
                 raise ValueError("native model receipt drift")
@@ -317,6 +374,16 @@ def check_receipt(rec, *, missing=False):
             or type(rec["output"]) is not int or type(rec["planned_input"]) is not int
             or not 0 <= rec["output"] <= OUTPUT or rec["ms"] < 0):
         raise ValueError("invalid receipt")
+    if (type(rec["literal_chars"]) is not int or rec["literal_chars"] < 0
+            or not isinstance(rec["literal_witnesses"], list)
+            or type(rec["witness_ms"]) not in (int, float)
+            or not isfinite(rec["witness_ms"]) or rec["witness_ms"] < 0):
+        raise ValueError("invalid witness receipt")
+    if rec["status"] == "hypothesis":
+        if not rec["literal_chars"]:
+            raise ValueError("missing hypothesis length")
+    elif rec["literal_chars"] or rec["literal_witnesses"] or rec["witness_ms"]:
+        raise ValueError("unexpected witness without hypothesis")
     if rec["status"] == "over_budget":
         if not (rec["planned_input"] > INPUT and rec["calls"] == rec["input"] == rec["output"] == 0
                 and rec["literal"] is None):
@@ -360,16 +427,19 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
         no_memory = row["arms"]["no_memory"]
         detail = dict(case_id=cid, category=raw["question_type"], complete=complete,
                       is_abstention=abstain, literal_comparable=bool(reference), arms={})
+        source_map = turns(records[cid])
         for name, rec in row["arms"].items():
             arm_spans = spans if name in FIXED_ARMS else []
             if name in NATIVE_ARMS:
                 plan = row["native_plans"][name]
-                check_native_plan(plan, turns(records[cid]), baseline["pool"])
+                check_native_plan(plan, source_map, baseline["pool"])
                 arm_spans = plan["spans"]
                 if rec["input"] != plan["tokens"]:
                     raise ValueError("native input differs from frozen plan")
                 totals[name]["native_no_plan"] += int(not arm_spans)
             check_receipt(rec, missing=(name in EVIDENCE_ARMS and not arm_spans))
+            sent_pieces = [source_map[k].text[a:b] for k, a, b in arm_spans] if rec["calls"] else []
+            witnessed = check_literal_witnesses(rec, sent_pieces)
             cov = coverage(arm_spans if rec["calls"] else [], gold)
             totals[name].update(sent_full_turns=cov["full_turns"],
                                 sent_any_turns=cov["any_turns"],
@@ -377,6 +447,7 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
             exact = int(bool(reference) and rec["literal"] == reference)
             detail["arms"][name] = dict(status=rec["status"], exact=exact, input=rec["input"],
                                        output=rec["output"], ms=rec["ms"],
+                                       literal_witness=witnessed, witness_ms=rec["witness_ms"],
                                        sent_all_full=cov["all_full"], sent_full_turns=cov["full_turns"])
             totals[name].update(cases=1, comparable=int(bool(reference)), calls=rec["calls"],
                                 input=rec["input"], output=rec["output"], exact=exact,
@@ -386,7 +457,14 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
                                 answerable_cases=int(not abstain), abstention_cases=int(abstain),
                                 answerable_explicit_abstain=int(not abstain and rec["status"] == "abstain"),
                                 answerable_no_hypothesis=int(not abstain and rec["status"] != "hypothesis"),
-                                over_budget=int(rec["status"] == "over_budget"))
+                                over_budget=int(rec["status"] == "over_budget"),
+                                witnessed_hypotheses=int(witnessed),
+                                witnessed_exact=int(witnessed and exact),
+                                witnessed_hypothesis_on_abstention=int(witnessed and abstain),
+                                filtered_answerable_hypothesis=int(not abstain and rec["status"] == "hypothesis" and not witnessed),
+                                filtered_exact=int(exact and not witnessed),
+                                filtered_abstention_hypothesis=int(abstain and rec["status"] == "hypothesis" and not witnessed),
+                                witness_ms=rec["witness_ms"])
         for name, (before, after) in COMPARISONS.items():
             comparisons[name].update(compare_variants(row["arms"][before], row["arms"][after],
                                                        reference, abstain))
@@ -408,7 +486,9 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
     report = dict(schema=SCHEMA, observation_sha=observation_sha, baseline_sha=expected_sha,
                   totals=totals, comparisons=comparisons, common_dispatch=paired,
                   common_dispatch_full_labelled_turns=sufficient,
-                  answer_accuracy=None, citation_entailment=None, cases=cases)
+                  answer_accuracy=None, citation_entailment=None,
+                  literal_witness_control="post-generation normalized substring; no semantic support claim; no extra model calls",
+                  cases=cases)
     dev.write_new(output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}, sort_keys=True))
 
