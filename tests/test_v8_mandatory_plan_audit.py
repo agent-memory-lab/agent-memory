@@ -73,3 +73,30 @@ def test_split_update_audit_respects_span_limit():
     split = next(p for p in result["plans"] if p["primary"] == "0")["split_update_plan"]
     assert split["status"] == "over_budget"
     assert split["spans"] == []
+
+
+def test_whole_turn_oracle_separates_missing_selection_and_budget():
+    from experiments.public_longmemeval.v8_turn_budget_oracle import classify, costs
+
+    texts = ("Atlas opens Monday.", "Atlas moved to Friday.", "Other note.")
+    row = costs("When does Atlas open?", fixture(*texts), size)
+    assert len(row["costs"]) == 7
+    gold = {"0": (0, len(texts[0])), "1": (0, len(texts[1]))}
+    assert classify(row, gold)["all_gold_whole_turn_min_tokens"] == len(texts[0]) + len(texts[1])
+    row["selected"] = [["0", 0, len(texts[0])]]
+    row["input"] = len(texts[0])
+    assert classify(row, gold)["category"] == "whole_turn_feasible_not_selected"
+    assert classify(row, {"missing": (0, 1)})["category"] == "candidate_missing"
+    row["costs"] = [300] * 7
+    assert classify(row, gold)["category"] == "whole_turn_infeasible"
+    assert classify(row, {})["category"] == "unscored"
+
+
+def test_whole_turn_oracle_does_not_assume_monotone_token_cost():
+    from experiments.public_longmemeval.v8_turn_budget_oracle import classify
+
+    row = dict(pool=[["a", 10], ["b", 10]], costs=[300, 300, 250],
+               selected=[], input=0)
+    result = classify(row, {"a": (0, 10)})
+    assert result["category"] == "whole_turn_feasible_not_selected"
+    assert result["all_gold_whole_turn_min_tokens"] == 250

@@ -6,6 +6,7 @@ on:
       - .github/workflows/v8-mandatory-plan-audit.yml
       - experiments/public_longmemeval/v8_mandatory_plan_audit.py
       - tests/test_v8_mandatory_plan_audit.py
+      - experiments/public_longmemeval/v8_turn_budget_oracle.py
       - experiments/public_longmemeval/v8_reader_delivery.py
       - src/agent_memory/retrieval/premise_discovery.py
       - src/agent_memory/retrieval/minimum_evidence.py
@@ -62,10 +63,41 @@ jobs:
           python -m experiments.public_longmemeval.v8_mandatory_plan_audit audit \
             --blind "$RUNNER_TEMP/blind.json" --blind-sha256 "$BLIND_SHA256" \
             --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/audit.json"
+      - name: Freeze whole-turn subset costs under the exact MiniLM tokenizer (no weights)
+        id: oracle
+        env:
+          BLIND_SHA256: ${{ steps.freeze.outputs.digest }}
+        run: |
+          dir="$RUNNER_TEMP/minilm-tokenizer"
+          mkdir -p "$dir"
+          rev=8a0111575f579698cae155af069d4b4db6fbe6a7
+          echo "$rev" > "$dir/revision"
+          for f in config.json tokenizer_config.json special_tokens_map.json vocab.txt
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 \
+              "https://huggingface.co/deepset/minilm-uncased-squad2/resolve/$rev/$f" -o "$dir/$f"
+          done
+          python -m experiments.public_longmemeval.v8_turn_budget_oracle freeze \
+            --blind "$RUNNER_TEMP/blind.json" --digest "$BLIND_SHA256" \
+            --tokenizer "$dir" --output "$RUNNER_TEMP/oracle.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/oracle.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           rm -f "$RUNNER_TEMP/blind.json"
+      - name: Score only frozen development subset costs
+        env:
+          ORACLE_SHA256: ${{ steps.oracle.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_turn_budget_oracle score \
+            --frozen "$RUNNER_TEMP/oracle.json" --digest "$ORACLE_SHA256" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/oracle-score.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: v8-mandatory-plan-audit
-          path: ${{ runner.temp }}/audit.json
+          path: |
+            ${{ runner.temp }}/audit.json
+            ${{ runner.temp }}/oracle.json
+            ${{ runner.temp }}/oracle-score.json
           if-no-files-found: error
           retention-days: 14
