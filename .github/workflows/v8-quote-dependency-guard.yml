@@ -1,0 +1,22 @@
+name: V8 quote dependency guard (isolated regression)
+on:
+  push:
+    branches: [codex/v8-quote-dependency-guard-20261220]
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Run new counterexamples and existing exact packing tests
+        run: python -m unittest experiments.public_longmemeval.tests.test_v8_asof_quote_packing experiments.public_longmemeval.tests.test_v8_asof_reader_capacity
