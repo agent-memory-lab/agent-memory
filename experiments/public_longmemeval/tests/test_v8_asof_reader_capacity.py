@@ -102,3 +102,13 @@ class AsOfReaderCapacityTests(unittest.TestCase):
                                            lambda _: (None, 100)))
         with self.assertRaises(ValueError):
             reuse_observation(row, row, "role", prior, lambda _: (None, 101))
+
+    def test_explicit_512_diagnostic_does_not_change_default_cap(self):
+        row = frozen_arms(self.q, self.c, self.old)
+        encoders = {name: (lambda _: (None, 400)) for name in ("flan", "qwen")}
+        self.assertEqual(select_shared(row, "role", encoders)["spans"], [])
+        self.assertEqual(select_shared(row, "role", encoders, 512)["spans"], self.span)
+        self.assertEqual(observe("p", encoders["flan"], lambda _: ("x", 1))["calls"], 0)
+        self.assertEqual(observe("p", encoders["flan"], lambda _: ("x", 1), 512)["calls"], 1)
+        with self.assertRaises(ValueError):
+            select_shared(row, "role", encoders, 513)
