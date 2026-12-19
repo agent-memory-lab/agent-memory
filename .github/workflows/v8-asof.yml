@@ -1,0 +1,69 @@
+name: V8 conversation cutoff and arrival-time sensitivity
+on:
+  push:
+    branches: [codex/v8-asof-20261219]
+    paths: [.github/workflows/v8-asof.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-asof-20261219
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test clock boundaries and missing history
+        run: python -m unittest experiments.public_longmemeval.tests.test_v8_asof_probe
+      - name: Rebuild the same development-only inventory
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+          python -m experiments.public_longmemeval.v8_native_handoff_probe prepare "$RUNNER_TEMP"
+          rm -rf "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Recover frozen candidate pools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17308974465/zip > "$RUNNER_TEMP/native.zip"
+          echo '80c6a5b011cbb843084578df47be5581dcfb73a90983aa8024453c871b267f7e  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/native.zip" native-plans.json > "$RUNNER_TEMP/native-plans.json"
+      - name: Freeze time-filtered rankings before scoring
+        id: freeze
+        run: |
+          python -m experiments.public_longmemeval.v8_asof_probe freeze "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/asof.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -f "$RUNNER_TEMP/blind.json"
+      - name: Score both arms with identical labels
+        env:
+          DIGEST: ${{ steps.freeze.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_asof_probe score "$RUNNER_TEMP" \
+            experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$DIGEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-asof
+          path: |
+            ${{ runner.temp }}/asof.json
+            ${{ runner.temp }}/asof-score.json
+          if-no-files-found: error
+          retention-days: 14
