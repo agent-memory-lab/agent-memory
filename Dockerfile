@@ -6,7 +6,7 @@ FROM python:3.13-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a0
 RUN set -eu; \
     mirror=https://mirrors.edge.kernel.org/alpine/v3.24/main; \
     apk add --no-cache -X "$mirror" \
-        'busybox>=1.37.0-r33' 'busybox-binsh>=1.37.0-r33' 'ssl_client>=1.37.0-r33' \
+        'busybox>=1.37.0-r35' 'busybox-binsh>=1.37.0-r35' 'ssl_client>=1.37.0-r35' \
         libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 'sqlite-libs>=3.54.1-r1' || \
         { apk policy --no-cache -X "$mirror" busybox sqlite-libs libcrypto3; exit 1; }; \
     apk info -v | grep -Eq '^busybox-1[.]37[.]0-r[0-9]+$'; \
