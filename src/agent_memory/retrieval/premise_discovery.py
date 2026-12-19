@@ -281,6 +281,11 @@ def _context_interval(item, terms):
 
 
 def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit, diagnostics=None):
+    return _ranked_evidence(question, bundle, count_input=count_input, input_budget=input_budget,
+                            item_limit=item_limit, diagnostics=diagnostics, amendment=_update_interval)
+
+
+def _ranked_evidence(question, bundle, *, count_input, input_budget, item_limit, diagnostics, amendment):
     """Preserve feasible whole turns; optional diagnostics contain only IDs and counts.
 
     Diagnostics do not change selection, authorize delivery or establish sufficiency.
@@ -353,7 +358,7 @@ def ranked_evidence(question, bundle, *, count_input, input_budget, item_limit, 
 
     # Keep the original whole-turn plan whenever no change is missing.
     full, best = fill({})
-    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    updates = {m.id: ref for m in rows if (ref := amendment(m, terms))}
     record(initial_ids=list(full), update_ids=list(updates))
     if updates.keys() - full.keys():
         record(branch="mandatory_update")

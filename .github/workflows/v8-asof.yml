@@ -1,4 +1,4 @@
-name: V8 guarded as-of Reader and strict 256 comparison
+name: V8 speaker-specific amendment sensitivity at strict 256
 on:
   push:
     branches: [codex/v8-asof-20261219]
@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Test clock boundaries and missing history
-        run: python -m unittest experiments.public_longmemeval.tests.test_v8_asof_probe
+        run: python -m unittest experiments.public_longmemeval.tests.test_v8_asof_probe experiments.public_longmemeval.tests.test_v8_speaker_policy
       - name: Install pinned CPU runtime
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
@@ -58,27 +58,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17308974465/zip > "$RUNNER_TEMP/native.zip"
-          echo '80c6a5b011cbb843084578df47be5581dcfb73a90983aa8024453c871b267f7e  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
-          unzip -p "$RUNNER_TEMP/native.zip" native-plans.json > "$RUNNER_TEMP/native-plans.json"
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17314338697/zip > "$RUNNER_TEMP/native.zip"
+          echo '1192f544b1f77805ad9c1e6ed25822c26d1170f07320babc962ae1d85cd8b467  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/native.zip" past.json > "$RUNNER_TEMP/past.json"
       - name: Dispatch through the native guarded Reader after cutoff
         id: freeze
         run: |
-          python -m experiments.public_longmemeval.v8_past_reader freeze "$RUNNER_TEMP"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/past.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          python -m experiments.public_longmemeval.v8_scope_reader freeze "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/scope.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           rm -f "$RUNNER_TEMP/blind.json"
       - name: Score both arms with identical labels
         env:
           DIGEST: ${{ steps.freeze.outputs.digest }}
         run: |
           python -m experiments.public_longmemeval.download_full
-          python -m experiments.public_longmemeval.v8_past_reader score "$RUNNER_TEMP" \
+          python -m experiments.public_longmemeval.v8_scope_reader score "$RUNNER_TEMP" \
             experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$DIGEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-reader
+          name: v8-speaker-256
           path: |
-            ${{ runner.temp }}/past.json
-            ${{ runner.temp }}/past-score.json
+            ${{ runner.temp }}/scope.json
+            ${{ runner.temp }}/scope-score.json
           if-no-files-found: error
           retention-days: 14
