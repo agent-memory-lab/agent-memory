@@ -277,9 +277,12 @@ def test_private_predictions_reject_missing_duplicate_extra_and_mismatched_recei
                 (*private, (cases[3], "compact_native", "extra")),
                 ((cases[0], "compact_native", "Friday"), *private[1:])]
     for variant in variants:
+        digest = cap.private_prediction_digest(variant)
+        # Exercise the structural checks even when a malformed trace and its
+        # private capture have matching commitments.
+        committed = {**trace, "private_prediction_sha256": digest}
         with pytest.raises(ValueError):
-            cap.validate_private_predictions(trace, variant,
-                                             cap.private_prediction_digest(variant), cases)
+            cap.validate_private_predictions(committed, variant, digest, cases)
     with pytest.raises(ValueError, match="cohort"):
         cap.validate_private_predictions(trace, private,
                                          cap.private_prediction_digest(private), cases[::-1])
