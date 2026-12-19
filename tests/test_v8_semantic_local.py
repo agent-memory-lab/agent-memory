@@ -1,0 +1,106 @@
+import json
+
+import pytest
+
+from experiments.public_longmemeval import v8_semantic_local as local
+
+
+def model_fixture(tmp_path):
+    root = tmp_path / "model"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    (root / "model.safetensors").write_bytes(b"synthetic test fixture")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(dict(
+        model_id="test/independent", revision="b" * 40,
+        files={p.name: local.file_digest(p) for p in root.iterdir()})))
+    return root, manifest, local.file_digest(manifest)
+
+
+def limits():
+    return dict(max_calls=100, max_input_tokens=10000, max_output_tokens=1000,
+                max_input_per_request=100, max_output_per_request=8)
+
+
+def test_model_manifest_rejects_modified_weights_and_extra_files(tmp_path):
+    root, manifest, digest = model_fixture(tmp_path)
+    assert local.verify_model_manifest(root, manifest, digest)["revision"] == "b" * 40
+    (root / "extra").write_text("unexpected")
+    with pytest.raises(ValueError, match="file set mismatch"):
+        local.verify_model_manifest(root, manifest, digest)
+    (root / "extra").unlink()
+    (root / "model.safetensors").write_bytes(b"modified")
+    with pytest.raises(ValueError, match="artifact digest mismatch"):
+        local.verify_model_manifest(root, manifest, digest)
+
+
+def test_calibration_reserves_budget_and_rejects_bad_judge():
+    decisions = iter(row[-1] for row in local.CALIBRATION)
+    remaining, report = local.calibrate(
+        lambda *_: (next(decisions), 10, 1), lambda _: 10, limits())
+    n = len(local.CALIBRATION)
+    assert report == dict(cases=n, correct=n, input=n * 10,
+                          output=n, reserved_output=n * 8)
+    assert remaining["max_calls"] == 100 - n
+    assert remaining["max_input_tokens"] == 10000 - n * 10
+    assert remaining["max_output_tokens"] == 1000 - n * 8
+    with pytest.raises(ValueError, match="calibration failed"):
+        local.calibrate(lambda *_: ("incorrect", 10, 1), lambda _: 10, limits())
+    calls = []
+    with pytest.raises(ValueError):
+        local.calibrate(lambda *_: calls.append(1), lambda _: 10,
+                        {**limits(), "max_calls": n})
+    assert calls == []
+
+
+def test_offline_runner_freezes_predictions_before_label_access(tmp_path, monkeypatch):
+    root, manifest, digest = model_fixture(tmp_path)
+    decisions = iter(row[-1] for row in local.CALIBRATION)
+    monkeypatch.setattr(local, "load_local_judge",
+                        lambda _: (lambda *_: (next(decisions), 10, 1),
+                                   lambda _: 10, {"torch": "test", "transformers": "test"}))
+    observations = tmp_path / "trace.json"
+    output = tmp_path / "report.json"
+    data = tmp_path / "private-labels.json"
+    order = []
+
+    def reader(prepared, frozen, frozen_sha, model, trace, *, capture_predictions):
+        assert capture_predictions and not data.exists()
+        trace.write_text("{}")
+        data.write_text("private reference")
+        order.append("freeze")
+        return (("case", "compact_native", "private prediction"),), "prediction-sha"
+
+    def judge(prepared, frozen, frozen_sha, trace, observation_sha, labels, report, **kwargs):
+        assert order == ["freeze"]
+        assert observation_sha == local.file_digest(trace)
+        assert kwargs["prediction_sha"] == "prediction-sha"
+        assert labels.read_text() == "private reference"
+        assert kwargs["max_calls"] == 100 - len(local.CALIBRATION)
+        order.append("judge")
+        return {"totals": {}, "answer_accuracy": None}
+
+    monkeypatch.setattr(local.cap, "run", reader)
+    monkeypatch.setattr(local.cap, "judge_development_local", judge)
+    result = local.run_local(None, None, "baseline", None, observations, data, output,
+                             root, manifest, digest, **limits())
+    assert order == ["freeze", "judge"]
+    assert result["offline_judge_config"]["manifest_sha"] == digest
+    assert "private prediction" not in output.read_text()
+    assert "private reference" not in output.read_text()
+    with pytest.raises(ValueError, match="fresh distinct outputs"):
+        local.run_local(None, None, "baseline", None, observations, data, output,
+                        root, manifest, digest, **limits())
+
+
+def test_failed_calibration_never_runs_reader(tmp_path, monkeypatch):
+    root, manifest, digest = model_fixture(tmp_path)
+    monkeypatch.setattr(local, "load_local_judge",
+                        lambda _: (lambda *_: ("incorrect", 10, 1),
+                                   lambda _: 10, {}))
+    monkeypatch.setattr(local.cap, "run", lambda *a, **k: pytest.fail("Reader called"))
+    trace, output = tmp_path / "trace.json", tmp_path / "report.json"
+    with pytest.raises(ValueError, match="calibration failed"):
+        local.run_local(None, None, "baseline", None, trace, None, output,
+                        root, manifest, digest, **limits())
+    assert not trace.exists() and not output.exists()
