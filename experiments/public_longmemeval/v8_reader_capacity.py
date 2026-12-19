@@ -489,12 +489,17 @@ def run(prepared, frozen, expected_sha, model_dir, output, *, capture_prediction
             if arms[name]["input"] != plan["tokens"]:
                 raise ValueError("native model receipt drift")
         observations.append(dict(case_id=cid, spans=spans, native_plans=native, arms=arms))
-    dev.write_new(output, dict(schema=SCHEMA, dataset=DATASET_SHA256, reader=REVISION,
-                               baseline_sha=expected_sha, input_cap=INPUT, output_cap=OUTPUT,
-                               rows=observations))
+    trace = dict(schema=SCHEMA, dataset=DATASET_SHA256, reader=REVISION,
+                 baseline_sha=expected_sha, input_cap=INPUT, output_cap=OUTPUT,
+                 rows=observations)
     if capture_predictions:
         private = tuple(predictions)
-        return private, private_prediction_digest(private)
+        # Bind exact private predictions to the public observation commitment
+        # before any label access. Do not export prediction text.
+        trace["private_prediction_sha256"] = private_prediction_digest(private)
+    dev.write_new(output, trace)
+    if capture_predictions:
+        return private, trace["private_prediction_sha256"]
 
 
 def private_prediction_digest(predictions):
@@ -528,6 +533,8 @@ def validate_private_predictions(trace, predictions, expected_sha, expected_case
         raise ValueError("private predictions must be frozen")
     if private_prediction_digest(predictions) != expected_sha:
         raise ValueError("private prediction digest mismatch")
+    if trace.get("private_prediction_sha256") != expected_sha:
+        raise ValueError("private prediction trace commitment mismatch")
     captured = {}
     for entry in predictions:
         if (not isinstance(entry, tuple) or len(entry) != 3
@@ -722,6 +729,8 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
             or len(judge_config_sha) != 64
             or any(c not in "0123456789abcdef" for c in judge_config_sha)):
         raise ValueError("semantic batch binding mismatch")
+    if trace.get("private_prediction_sha256") != prediction_sha:
+        raise ValueError("semantic prediction trace commitment mismatch")
     if literal_report.get("observation_sha") != observation_sha:
         raise ValueError("semantic literal report drift")
     cases = literal_report["cases"]
