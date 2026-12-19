@@ -1,4 +1,4 @@
-name: V8 as-of frozen-pool extractive quote 256 diagnostic
+name: V8 as-of quote dependency closure 256 diagnostic
 on:
   push:
     branches: [codex/v8-asof-reader-capacity-20261219]
@@ -87,16 +87,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/prior"
-          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17323723908/zip > "$RUNNER_TEMP/prior.zip"
-          echo 'b6a8dec8595376f080db36b94c4027ea015044fc9d8f47dc9771a1e0d2e31210  '"$RUNNER_TEMP/prior.zip" | sha256sum -c -
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17333630243/zip > "$RUNNER_TEMP/prior.zip"
+          echo '92f67c160477df7995c3466a72bed3312b2e92dd9bf6b526e74e4347076c396b  '"$RUNNER_TEMP/prior.zip" | sha256sum -c -
           for name in flan qwen
           do
             unzip -p "$RUNNER_TEMP/prior.zip" "$name.json" > "$RUNNER_TEMP/prior/$name.json"
           done
-          python -m experiments.public_longmemeval.v8_asof_reader_capacity shared-prepare "$RUNNER_TEMP"
-          echo '33bffd1eb9d467953d666a76b9a5b451b8b9ad41702d7050ad5635a214d5465a  '"$RUNNER_TEMP/reader-inputs-shared.json" | sha256sum -c -
-          mv "$RUNNER_TEMP/reader-inputs-shared.json" "$RUNNER_TEMP/prior/reader-inputs-shared.json"
           python -m experiments.public_longmemeval.v8_asof_quote_packing "$RUNNER_TEMP"
+          echo '2cc503f56f33646d25c3ba1ed846f25a15fc4de3bfcdc30a5d5228475a82d879  '"$RUNNER_TEMP/reader-inputs-shared.json" | sha256sum -c -
+          mv "$RUNNER_TEMP/reader-inputs-shared.json" "$RUNNER_TEMP/prior/reader-inputs-shared.json"
+          python -m experiments.public_longmemeval.v8_asof_quote_packing "$RUNNER_TEMP" --dependency-closure
           rm -rf "$RUNNER_TEMP/prepared"
           echo "digest=$(sha256sum "$RUNNER_TEMP/reader-inputs-shared.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Run FLAN blind on the fixed text
@@ -111,7 +111,7 @@ jobs:
       - name: Preserve FLAN trace before the slow Reader
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-frozen-pool-quote-256-frozen-flan
+          name: v8-asof-quote-closure-256-frozen-flan
           path: ${{ runner.temp }}/flan.json
           if-no-files-found: error
           retention-days: 14
@@ -128,7 +128,7 @@ jobs:
       - name: Preserve Qwen trace before scoring
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-frozen-pool-quote-256-frozen-qwen
+          name: v8-asof-quote-closure-256-frozen-qwen
           path: ${{ runner.temp }}/qwen.json
           if-no-files-found: error
           retention-days: 14
@@ -144,7 +144,7 @@ jobs:
             --input-sha "$BLIND" --flan-sha "$FLAN" --qwen-sha "$QWEN" --cap 256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-frozen-pool-quote-256-capacity
+          name: v8-asof-quote-closure-256-capacity
           path: |
             ${{ runner.temp }}/flan.json
             ${{ runner.temp }}/qwen.json

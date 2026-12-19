@@ -17,11 +17,16 @@ BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n+")
 DEPENDENT = re.compile(r"^(?:but|however|instead|actually|rather|except|unless|although|because|therefore|so|also|then|it|they|this|that|these|those|he|she)\b", re.I)
 
 
+# These connectives may revise or restrict the immediately preceding claim.
+# This is a conservative same-turn heuristic, not semantic conflict detection.
+CORRECTIVE = re.compile(r"^(?:but|however|instead|actually|rather|except|unless|although|correction|to clarify|i meant)\b", re.I)
+
+
 def terms(text):
     return set(WORD.findall(text.casefold())) - STOP
 
 
-def quote_options(text):
+def quote_options(text, *, dependency_closure=False):
     """Whole turn, then exact contiguous sentence windows (no paraphrasing).
 
     Do not separate a sentence starting with an obvious connective/anaphor
@@ -42,15 +47,33 @@ def quote_options(text):
         left = i
         while left > 0 and DEPENDENT.match(text[cuts[left][0]:cuts[left][1]].lstrip()):
             left -= 1
-        ranges.add((cuts[left][0], b))
-        if i+1 < len(cuts):
-            ranges.add((cuts[left][0], cuts[i+1][1]))
+        if not dependency_closure:
+            ranges.add((cuts[left][0], b))
+            if i+1 < len(cuts):
+                ranges.add((cuts[left][0], cuts[i+1][1]))
+            continue
+        # A corrective/qualifying sentence and its predecessor are inseparable.
+        # Other anaphors retain the previous backward-only dependency.
+        # Close both ends of each contiguous candidate, including chains.
+        for right in range(i, min(i + 2, len(cuts))):
+            start_index, end_index = i, right
+            while start_index > 0:
+                first = text[cuts[start_index][0]:cuts[start_index][1]].lstrip()
+                if not (DEPENDENT.match(first) or CORRECTIVE.match(first)):
+                    break
+                start_index -= 1
+            while end_index + 1 < len(cuts):
+                following = text[cuts[end_index+1][0]:cuts[end_index+1][1]].lstrip()
+                if not CORRECTIVE.match(following):
+                    break
+                end_index += 1
+            ranges.add((cuts[start_index][0], cuts[end_index][1]))
     for a, b in sorted(ranges):
         if a < b:
             yield a, b, text[a:b] if a == 0 else text[:prefix] + "[excerpt] " + text[a:b]
 
 
-def pack(row, arm, sources, ranking, pool, encoders):
+def pack(row, arm, sources, ranking, pool, encoders, *, dependency_closure=False):
     if set(encoders) != set(base.MODELS) or len(set(ranking)) != len(ranking):
         raise ValueError("invalid packing inputs")
     if not set(pool) <= set(ranking) <= sources.keys():
@@ -61,7 +84,7 @@ def pack(row, arm, sources, ranking, pool, encoders):
         if key not in pool:
             continue
         when, text = sources[key]
-        for a, b, quote in quote_options(text):
+        for a, b, quote in quote_options(text, dependency_closure=dependency_closure):
             hit = terms(text[a:b]) & qterms
             # Keep full turns and the lexical sentence alternatives; do not
             # search answer labels or expand beyond the given pool.
@@ -106,7 +129,7 @@ def pack(row, arm, sources, ranking, pool, encoders):
                 dropped_spans=len(set(pool))-len(used))
 
 
-def prepare(root):
+def prepare(root, *, dependency_closure=False):
     from transformers import AutoTokenizer
 
     original = root / "reader-inputs.json"
@@ -138,11 +161,13 @@ def prepare(root):
         arms = {"empty": base.select_shared(row, "empty", encoders)}
         for arm in ("bm25", "role"):
             p = prior["arms"][arm]
-            arms[arm] = pack(row, arm, sources, p["ranking"], p["pool"], encoders)
+            arms[arm] = pack(row, arm, sources, p["ranking"], p["pool"], encoders,
+                             dependency_closure=dependency_closure)
         rows.append(dict(row, arms=arms))
     dev.write_new(root / "reader-inputs-shared.json",
                   dict(payload, rows=rows, original_input_sha=sha(original),
-                       packing="shared-frozen-pool-extractive-v1"))
+                       packing=("shared-frozen-pool-extractive-closure-v2"
+                                if dependency_closure else "shared-frozen-pool-extractive-v1")))
 
 
 if __name__ == "__main__":
@@ -150,4 +175,6 @@ if __name__ == "__main__":
     from pathlib import Path
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    prepare(p.parse_args().root)
+    p.add_argument("--dependency-closure", action="store_true")
+    args = p.parse_args()
+    prepare(args.root, dependency_closure=args.dependency_closure)

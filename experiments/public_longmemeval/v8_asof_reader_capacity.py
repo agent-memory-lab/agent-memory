@@ -292,7 +292,8 @@ def run(root, name, model_dir, expected, prior_dir=None, cap=CAP):
         if prior_input.exists():
             prior_payload = json.loads(prior_input.read_bytes())
             if (prior_payload["original_input_sha"] != original_sha
-                    or prior_payload["packing"] != "shared-whole-span-greedy-v1"
+                    or prior_payload["packing"] not in (
+                        "shared-whole-span-greedy-v1", "shared-frozen-pool-extractive-v1")
                     or prior_payload["control"] != PAST):
                 raise ValueError("prior shared plan drift")
             prior_input_sha = sha(prior_input)
