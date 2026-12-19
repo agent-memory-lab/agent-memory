@@ -117,8 +117,10 @@ def render(row, arm):
             + evidence + "\nQuestion: " + row["question"])
 
 
-def select_shared(row, arm, encoders):
+def select_shared(row, arm, encoders, cap=CAP):
     """Retain whole frozen spans in original order, without labels or new candidates."""
+    if cap not in (CAP, 512):
+        raise ValueError("unsupported diagnostic capacity")
     old = row["arms"][arm]
     if len(old["spans"]) != len(old["pieces"]):
         raise ValueError("span/piece mismatch")
@@ -135,7 +137,7 @@ def select_shared(row, arm, encoders):
         return ns
 
     def fits(ns):
-        return all(n <= CAP for n in ns.values())
+        return all(n <= cap for n in ns.values())
 
     n = len(old["spans"])
     all_indices = list(range(n))
@@ -164,7 +166,7 @@ def encoder_for(tok, name):
     return encode
 
 
-def shared_prepare(root):
+def shared_prepare(root, cap=CAP):
     from transformers import AutoTokenizer
 
     original = root / "reader-inputs.json"
@@ -180,11 +182,12 @@ def shared_prepare(root):
         encoders[name] = encoder_for(tok, name)
     rows = []
     for row in payload["rows"]:
-        arms = {arm: select_shared(row, arm, encoders) for arm in ARMS}
+        arms = {arm: select_shared(row, arm, encoders, cap) for arm in ARMS}
         rows.append(dict(row, arms=arms))
     dev.write_new(root / "reader-inputs-shared.json",
                   dict(payload, rows=rows, original_input_sha=sha(original),
-                       packing="shared-whole-span-greedy-v1"))
+                       packing=("shared-whole-span-greedy-v1" if cap == CAP else
+                                "shared-whole-span-greedy-v1-cap512")))
 
 
 def reuse_observation(old_row, row, arm, prior, encode):
@@ -215,14 +218,14 @@ def reference_literal(value):
     return None, "unsupported"
 
 
-def observe(prompt, encode, generate):
+def observe(prompt, encode, generate, cap=CAP):
     record = dict(calls=0, input=0, output=0, literal=None, ms=0)
     if prompt is None:
         return dict(record, status="no_plan", required=0)
     inputs, n = encode(prompt)
     if type(n) is not int or n <= 0:
         raise ValueError("invalid tokenizer count")
-    if n > CAP:
+    if n > cap:
         return dict(record, status="over_budget", required=n)
     start = perf_counter()
     answer, out = generate(inputs)
@@ -269,7 +272,7 @@ def load_model(name, folder):
                                   torch=str(torch.__version__), transformers=transformers.__version__)
 
 
-def run(root, name, model_dir, expected, prior_dir=None):
+def run(root, name, model_dir, expected, prior_dir=None, cap=CAP):
     path = root / ("reader-inputs-shared.json" if prior_dir else "reader-inputs.json")
     if sha(path) != expected:
         raise ValueError("blind input changed")
@@ -285,9 +288,20 @@ def run(root, name, model_dir, expected, prior_dir=None):
         original_sha = sha(original)
         if payload["original_input_sha"] != original_sha:
             raise ValueError("packing source drift")
-        original_rows = {r["case_id"]: r for r in json.loads(original.read_bytes())["rows"]}
+        prior_input = prior_dir / "reader-inputs-shared.json"
+        if prior_input.exists():
+            prior_payload = json.loads(prior_input.read_bytes())
+            if (prior_payload["original_input_sha"] != original_sha
+                    or prior_payload["packing"] != "shared-whole-span-greedy-v1"
+                    or prior_payload["control"] != PAST):
+                raise ValueError("prior shared plan drift")
+            prior_input_sha = sha(prior_input)
+        else:
+            prior_payload = json.loads(original.read_bytes())
+            prior_input_sha = original_sha
+        original_rows = {r["case_id"]: r for r in prior_payload["rows"]}
         prior = json.loads((prior_dir / f"{name}.json").read_bytes())
-        if (prior["input_sha"] != original_sha or prior["control"] != PAST
+        if (prior["input_sha"] != prior_input_sha or prior["control"] != PAST
                 or prior["cap"] != CAP or prior["output_cap"] != OUTPUT or prior["model"] != model):
             raise ValueError("prior Reader identity drift")
         prior_rows = {r["case_id"]: r for r in prior["rows"]}
@@ -308,7 +322,7 @@ def run(root, name, model_dir, expected, prior_dir=None):
                                            prior_rows[cid]["arms"][arm], encode)
             if result is None:
                 result = dict(observe(render(row, arm) if spans or arm == "empty" else None,
-                                      encode, generate), reused=0)
+                                      encode, generate, cap), reused=0)
             if prior_dir and spans and (not result["calls"] or result["input"] != plan["counts"][name]):
                 raise ValueError("planned Reader token count drift")
             recs[arm] = dict(result, spans=spans if result["calls"] else [],
@@ -319,7 +333,7 @@ def run(root, name, model_dir, expected, prior_dir=None):
         if len(rows) % 10 == 0:
             print("completed", name, len(rows), flush=True)
     dev.write_new(root / f"{name}.json", dict(rows=rows, model=model, input_sha=expected,
-                     cap=CAP, output_cap=OUTPUT, control=PAST))
+                     cap=cap, output_cap=OUTPUT, control=PAST))
 
 
 def label_spans(raw):
@@ -351,7 +365,7 @@ def paired(values):
                 gained=sum(x > 0 for x in values), lost=sum(x < 0 for x in values))
 
 
-def score(root, data, expected, flan_sha, qwen_sha):
+def score(root, data, expected, flan_sha, qwen_sha, cap=CAP):
     if sha(data) != DATASET_SHA256:
         raise ValueError("dataset drift")
     reports = {}
@@ -361,7 +375,7 @@ def score(root, data, expected, flan_sha, qwen_sha):
             raise ValueError("answer trace changed")
         reports[name] = json.loads(path.read_bytes())
         if (reports[name]["input_sha"] != expected or reports[name]["control"] != PAST
-                or reports[name]["cap"] != CAP or reports[name]["output_cap"] != OUTPUT):
+                or reports[name]["cap"] != cap or reports[name]["output_cap"] != OUTPUT):
             raise ValueError("trace identity drift")
     ids = [r["case_id"] for r in reports["flan"]["rows"]]
     if len(ids) != 50 or len(set(ids)) != 50 or ids != [
@@ -374,6 +388,8 @@ def score(root, data, expected, flan_sha, qwen_sha):
              if (key := "case-" + stable(r["question_id"])[:24]) in ids}
     totals, cases = {}, []
     comparisons = {arm: {"all": [], "common": [], "visible": []} for arm in ARMS}
+    selection = {name: {metric: [] for metric in ("literal", "full", "visible_full", "common_literal")}
+                 for name in MODELS}
     for a, b in zip(reports["flan"]["rows"], reports["qwen"]["rows"], strict=True):
         cid = a["case_id"]
         raw = truth[cid]
@@ -397,14 +413,15 @@ def score(root, data, expected, flan_sha, qwen_sha):
                          comparable_numeric=int(bool(reference) and reference_type == "numeric"),
                          noncomparable_answer=int(bool(gold) and not reference),
                          full=full, turns=turns, over_budget=int(rec["status"]=="over_budget"),
-                         comparable=int(bool(reference)), false_proposal=int(abstain and rec["status"]=="hypothesis"),
+                         comparable=int(bool(reference)), output_cap_hit=int(rec["output"] == OUTPUT),
+                         false_proposal=int(abstain and rec["status"]=="hypothesis"),
                          answerable_abstain=int(not abstain and rec["status"]=="abstain"),
                          no_plan=int(rec["status"]=="no_plan"),
                          reused=rec.get("reused", 0), new_calls=rec["calls"]-rec.get("reused", 0),
                          original_spans=rec.get("original_spans", len(rec["spans"])),
                          dropped_spans=rec.get("dropped_spans", 0),
                          packing_empty=int(rec["status"]=="no_plan" and rec.get("original_spans", 0)>0))
-                if not 0 <= rec["input"] <= CAP or not 0 <= rec["output"] <= OUTPUT:
+                if not 0 <= rec["input"] <= cap or not 0 <= rec["output"] <= OUTPUT:
                     raise ValueError("budget violation")
                 key = name+"_"+arm
                 totals.setdefault(key, Counter()).update(m)
@@ -420,27 +437,42 @@ def score(root, data, expected, flan_sha, qwen_sha):
                     comparisons[arm]["visible"].append(diff)
                 if x["calls"] and y["calls"]:
                     comparisons[arm]["common"].append(diff)
+        for name in MODELS:
+            base, trial = results[name+"_bm25"], results[name+"_role"]
+            if reference:
+                selection[name]["literal"].append(trial["exact"] - base["exact"])
+                if base["calls"] and trial["calls"]:
+                    selection[name]["common_literal"].append(trial["exact"] - base["exact"])
+            if gold:
+                selection[name]["full"].append(trial["full"] - base["full"])
+                if visible:
+                    selection[name]["visible_full"].append(trial["full"] - base["full"])
         cases.append(dict(case_id=cid, category=raw["question_type"], abstain=abstain,
                           visible=visible, reference_type=reference_type, arms=results))
     paired_report = {arm: {k: paired(v) for k, v in groups.items()}
                      for arm, groups in comparisons.items()}
+    selection_report = {name: {metric: paired(v) for metric, v in metrics.items()}
+                        for name, metrics in selection.items()}
     for key, total in totals.items():
         ms = sorted(c["arms"][key]["ms"] for c in cases if c["arms"][key]["calls"])
         total["generation_p95_ms"] = ms[(95*len(ms)+99)//100-1] if ms else None
         new_ms = sorted(c["arms"][key]["ms"] for c in cases if c["arms"][key]["new_calls"])
         total["new_generation_p95_ms"] = new_ms[(95*len(new_ms)+99)//100-1] if new_ms else None
     dev.write_new(root / "capacity-score.json", dict(cases=cases, totals=totals,
-                  paired=paired_report, source=PAST, blind_sha=expected, flan_sha=flan_sha,
+                  paired=paired_report, selection_paired=selection_report, cap=cap,
+                  source=PAST, blind_sha=expected, flan_sha=flan_sha,
                   qwen_sha=qwen_sha, answer_accuracy=None, citation_entailment=None,
                   scope="development only; model-specific exact input cap; literal diagnostic; "
                         "numeric scalar labels counted separately from text"))
-    print(json.dumps(dict(totals=totals, paired=paired_report), sort_keys=True))
+    print(json.dumps(dict(cap=cap, totals=totals, paired=paired_report,
+                          selection_paired=selection_report), sort_keys=True))
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("stage", choices=("prepare", "shared-prepare", "run", "score"))
     p.add_argument("root", type=Path)
+    p.add_argument("--cap", type=int, choices=(CAP, 512), default=CAP)
     p.add_argument("--model", choices=MODELS)
     p.add_argument("--model-dir", type=Path)
     p.add_argument("--prior-dir", type=Path)
@@ -452,8 +484,8 @@ if __name__ == "__main__":
     if a.stage == "prepare":
         prepare(a.root)
     elif a.stage == "shared-prepare":
-        shared_prepare(a.root)
+        shared_prepare(a.root, a.cap)
     elif a.stage == "run":
-        run(a.root, a.model, a.model_dir, a.input_sha, a.prior_dir)
+        run(a.root, a.model, a.model_dir, a.input_sha, a.prior_dir, a.cap)
     else:
-        score(a.root, a.data, a.input_sha, a.flan_sha, a.qwen_sha)
+        score(a.root, a.data, a.input_sha, a.flan_sha, a.qwen_sha, a.cap)
