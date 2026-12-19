@@ -1,7 +1,7 @@
 """Development-only paired Reader capacity on fixed, time-visible evidence.
 
-No new ranking or packing; both Readers see the same text and have an actual
-256-token input cap including their own model template. No raw answers or
+Original fixed-plan replay and an explicit shared-capacity packing diagnostic.
+Both Readers see the same text under their own actual 256-token input caps. No raw answers or
 corpus are exported. Literal hits are not semantic QA or citation support.
 """
 import argparse
@@ -117,6 +117,91 @@ def render(row, arm):
             + evidence + "\nQuestion: " + row["question"])
 
 
+def select_shared(row, arm, encoders):
+    """Retain whole frozen spans in original order, without labels or new candidates."""
+    old = row["arms"][arm]
+    if len(old["spans"]) != len(old["pieces"]):
+        raise ValueError("span/piece mismatch")
+
+    def subset(indices):
+        return {key: [old[key][i] for i in indices] for key in ("spans", "pieces")}
+
+    def counts(indices):
+        view = dict(row, arms={arm: subset(indices)})
+        prompt = render(view, arm)
+        ns = {name: encode(prompt)[1] for name, encode in encoders.items()}
+        if set(ns) != set(MODELS) or any(type(n) is not int or n <= 0 for n in ns.values()):
+            raise ValueError("invalid joint tokenizer count")
+        return ns
+
+    def fits(ns):
+        return all(n <= CAP for n in ns.values())
+
+    n = len(old["spans"])
+    all_indices = list(range(n))
+    if fits(counts(all_indices)):
+        selected = all_indices
+    else:
+        selected = []
+        for i in all_indices:
+            if fits(counts(selected + [i])):
+                selected.append(i)
+    final = counts(selected)
+    if selected and not fits(final):
+        raise ValueError("shared capacity invariant")
+    return dict(subset(selected), original_spans=n, dropped_spans=n-len(selected),
+                counts=final)
+
+
+def encoder_for(tok, name):
+    def encode(prompt):
+        if name == "flan":
+            inputs = tok(prompt, return_tensors="pt", truncation=False)
+        else:
+            inputs = tok.apply_chat_template([{"role": "user", "content": prompt}],
+                tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt")
+        return inputs, int(inputs["input_ids"].shape[-1])
+    return encode
+
+
+def shared_prepare(root):
+    from transformers import AutoTokenizer
+
+    original = root / "reader-inputs.json"
+    payload = json.loads(original.read_bytes())
+    if payload["control"] != PAST or payload["dataset"] != DATASET_SHA256:
+        raise ValueError("control mismatch")
+    encoders = {}
+    for name, (_, revision) in MODELS.items():
+        folder = root / name
+        if (folder / "revision").read_text().strip() != revision:
+            raise ValueError("tokenizer revision mismatch")
+        tok = AutoTokenizer.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
+        encoders[name] = encoder_for(tok, name)
+    rows = []
+    for row in payload["rows"]:
+        arms = {arm: select_shared(row, arm, encoders) for arm in ARMS}
+        rows.append(dict(row, arms=arms))
+    dev.write_new(root / "reader-inputs-shared.json",
+                  dict(payload, rows=rows, original_input_sha=sha(original),
+                       packing="shared-whole-span-greedy-v1"))
+
+
+def reuse_observation(old_row, row, arm, prior, encode):
+    """Only reuse an actual call on exactly the same rendered input."""
+    if not prior["calls"] or old_row["arms"][arm]["spans"] != row["arms"][arm]["spans"]:
+        return None
+    old_prompt, new_prompt = render(old_row, arm), render(row, arm)
+    if old_prompt != new_prompt:
+        return None
+    n = encode(new_prompt)[1]
+    if (prior["spans"] != row["arms"][arm]["spans"] or prior["calls"] != 1
+            or prior["required"] != n or prior["input"] != n or not 0 < n <= CAP
+            or not 0 < prior["output"] <= OUTPUT):
+        raise ValueError("prior call receipt mismatch")
+    return dict(prior, reused=1)
+
+
 def literal(value):
     return stable("literal/" + " ".join(value.casefold().split())) if value.strip() else None
 
@@ -170,13 +255,7 @@ def load_model(name, folder):
     model = cls.from_pretrained(folder, local_files_only=True, trust_remote_code=False,
                                use_safetensors=True, torch_dtype="auto").eval()
 
-    def encode(prompt):
-        if name == "flan":
-            inputs = tok(prompt, return_tensors="pt", truncation=False)
-        else:
-            inputs = tok.apply_chat_template([{"role": "user", "content": prompt}],
-                tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt")
-        return inputs, int(inputs["input_ids"].shape[-1])
+    encode = encoder_for(tok, name)
 
     def generate(inputs):
         with torch.inference_mode():
@@ -190,8 +269,8 @@ def load_model(name, folder):
                                   torch=str(torch.__version__), transformers=transformers.__version__)
 
 
-def run(root, name, model_dir, expected):
-    path = root / "reader-inputs.json"
+def run(root, name, model_dir, expected, prior_dir=None):
+    path = root / ("reader-inputs-shared.json" if prior_dir else "reader-inputs.json")
     if sha(path) != expected:
         raise ValueError("blind input changed")
     payload = json.loads(path.read_bytes())
@@ -200,14 +279,41 @@ def run(root, name, model_dir, expected):
     if len(payload["rows"]) != 50 or len({r["case_id"] for r in payload["rows"]}) != 50:
         raise ValueError("invalid cohort")
     encode, generate, model = load_model(name, model_dir)
+    prior_rows, original_rows = {}, {}
+    if prior_dir:
+        original = root / "reader-inputs.json"
+        original_sha = sha(original)
+        if payload["original_input_sha"] != original_sha:
+            raise ValueError("packing source drift")
+        original_rows = {r["case_id"]: r for r in json.loads(original.read_bytes())["rows"]}
+        prior = json.loads((prior_dir / f"{name}.json").read_bytes())
+        if (prior["input_sha"] != original_sha or prior["control"] != PAST
+                or prior["cap"] != CAP or prior["output_cap"] != OUTPUT or prior["model"] != model):
+            raise ValueError("prior Reader identity drift")
+        prior_rows = {r["case_id"]: r for r in prior["rows"]}
+        if len(prior_rows) != 50 or set(prior_rows) != set(original_rows):
+            raise ValueError("prior cohort drift")
     rows = []
     for row in payload["rows"]:
         recs = {}
         for arm in ARMS:
-            spans = row["arms"][arm]["spans"]
-            result = observe(render(row, arm) if spans or arm == "empty" else None,
-                             encode, generate)
-            recs[arm] = dict(result, spans=spans if result["calls"] else [])
+            plan = row["arms"][arm]
+            spans = plan["spans"]
+            result = None
+            if prior_dir:
+                cid = row["case_id"]
+                if prior_rows[cid]["unavailable"] != row["unavailable"]:
+                    raise ValueError("prior cutoff drift")
+                result = reuse_observation(original_rows[cid], row, arm,
+                                           prior_rows[cid]["arms"][arm], encode)
+            if result is None:
+                result = dict(observe(render(row, arm) if spans or arm == "empty" else None,
+                                      encode, generate), reused=0)
+            if prior_dir and spans and (not result["calls"] or result["input"] != plan["counts"][name]):
+                raise ValueError("planned Reader token count drift")
+            recs[arm] = dict(result, spans=spans if result["calls"] else [],
+                             original_spans=plan.get("original_spans", len(spans)),
+                             dropped_spans=plan.get("dropped_spans", 0))
         rows.append(dict(case_id=row["case_id"], arms=recs,
                          unavailable=row["unavailable"]))
         if len(rows) % 10 == 0:
@@ -293,7 +399,11 @@ def score(root, data, expected, flan_sha, qwen_sha):
                          full=full, turns=turns, over_budget=int(rec["status"]=="over_budget"),
                          comparable=int(bool(reference)), false_proposal=int(abstain and rec["status"]=="hypothesis"),
                          answerable_abstain=int(not abstain and rec["status"]=="abstain"),
-                         no_plan=int(rec["status"]=="no_plan"))
+                         no_plan=int(rec["status"]=="no_plan"),
+                         reused=rec.get("reused", 0), new_calls=rec["calls"]-rec.get("reused", 0),
+                         original_spans=rec.get("original_spans", len(rec["spans"])),
+                         dropped_spans=rec.get("dropped_spans", 0),
+                         packing_empty=int(rec["status"]=="no_plan" and rec.get("original_spans", 0)>0))
                 if not 0 <= rec["input"] <= CAP or not 0 <= rec["output"] <= OUTPUT:
                     raise ValueError("budget violation")
                 key = name+"_"+arm
@@ -317,6 +427,8 @@ def score(root, data, expected, flan_sha, qwen_sha):
     for key, total in totals.items():
         ms = sorted(c["arms"][key]["ms"] for c in cases if c["arms"][key]["calls"])
         total["generation_p95_ms"] = ms[(95*len(ms)+99)//100-1] if ms else None
+        new_ms = sorted(c["arms"][key]["ms"] for c in cases if c["arms"][key]["new_calls"])
+        total["new_generation_p95_ms"] = new_ms[(95*len(new_ms)+99)//100-1] if new_ms else None
     dev.write_new(root / "capacity-score.json", dict(cases=cases, totals=totals,
                   paired=paired_report, source=PAST, blind_sha=expected, flan_sha=flan_sha,
                   qwen_sha=qwen_sha, answer_accuracy=None, citation_entailment=None,
@@ -327,10 +439,11 @@ def score(root, data, expected, flan_sha, qwen_sha):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=("prepare", "run", "score"))
+    p.add_argument("stage", choices=("prepare", "shared-prepare", "run", "score"))
     p.add_argument("root", type=Path)
     p.add_argument("--model", choices=MODELS)
     p.add_argument("--model-dir", type=Path)
+    p.add_argument("--prior-dir", type=Path)
     p.add_argument("--data", type=Path)
     p.add_argument("--input-sha")
     p.add_argument("--flan-sha")
@@ -338,7 +451,9 @@ if __name__ == "__main__":
     a = p.parse_args()
     if a.stage == "prepare":
         prepare(a.root)
+    elif a.stage == "shared-prepare":
+        shared_prepare(a.root)
     elif a.stage == "run":
-        run(a.root, a.model, a.model_dir, a.input_sha)
+        run(a.root, a.model, a.model_dir, a.input_sha, a.prior_dir)
     else:
         score(a.root, a.data, a.input_sha, a.flan_sha, a.qwen_sha)

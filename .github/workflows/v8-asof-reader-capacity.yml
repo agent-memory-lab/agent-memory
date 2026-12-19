@@ -1,4 +1,4 @@
-name: V8 as-of fixed evidence Reader capacity
+name: V8 as-of shared actual Reader capacity
 on:
   push:
     branches: [codex/v8-asof-reader-capacity-20261219]
@@ -80,23 +80,38 @@ jobs:
           done
           echo '67347b23fb4165b652eb6611f5e1f2a06dfcddba8e909df1b2b0b1857bee06c2  '"$dir/model-00001-of-00002.safetensors" | sha256sum -c -
           echo 'a40d941d0e7e0b966ad8b62bb6d6b7c88cce1299197b599d9d0a4ce59aabfc1d  '"$dir/model-00002-of-00002.safetensors" | sha256sum -c -
+      - name: Recover immutable earlier calls and freeze shared-capacity plan
+        id: shared
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prior"
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17318041534/zip > "$RUNNER_TEMP/prior.zip"
+          echo '1b3959a85fe456b2b4ce860a33e8e6a330b44c305500f90511ad9ab9be771188  '"$RUNNER_TEMP/prior.zip" | sha256sum -c -
+          for name in flan qwen
+          do
+            unzip -p "$RUNNER_TEMP/prior.zip" "$name.json" > "$RUNNER_TEMP/prior/$name.json"
+          done
+          python -m experiments.public_longmemeval.v8_asof_reader_capacity shared-prepare "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/reader-inputs-shared.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Run both Readers blind on the same fixed text
         id: freeze
         env:
-          BLIND: ${{ steps.prepare.outputs.digest }}
+          BLIND: ${{ steps.shared.outputs.digest }}
         run: |
           set -euo pipefail
           for name in flan qwen
           do
             python -m experiments.public_longmemeval.v8_asof_reader_capacity run "$RUNNER_TEMP" \
-              --model "$name" --model-dir "$RUNNER_TEMP/$name" --input-sha "$BLIND"
+              --model "$name" --model-dir "$RUNNER_TEMP/$name" --input-sha "$BLIND" --prior-dir "$RUNNER_TEMP/prior"
             echo "$name=$(sha256sum "$RUNNER_TEMP/$name.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           done
-          rm -f "$RUNNER_TEMP/reader-inputs.json"
+          rm -f "$RUNNER_TEMP/reader-inputs.json" "$RUNNER_TEMP/reader-inputs-shared.json"
       - name: Preserve frozen answer traces before scoring
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-reader-capacity-frozen
+          name: v8-asof-shared-reader-frozen
           path: |
             ${{ runner.temp }}/flan.json
             ${{ runner.temp }}/qwen.json
@@ -104,7 +119,7 @@ jobs:
           retention-days: 14
       - name: Score only after both traces freeze
         env:
-          BLIND: ${{ steps.prepare.outputs.digest }}
+          BLIND: ${{ steps.shared.outputs.digest }}
           FLAN: ${{ steps.freeze.outputs.flan }}
           QWEN: ${{ steps.freeze.outputs.qwen }}
         run: |
@@ -114,7 +129,7 @@ jobs:
             --input-sha "$BLIND" --flan-sha "$FLAN" --qwen-sha "$QWEN"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof-reader-capacity
+          name: v8-asof-shared-reader-capacity
           path: |
             ${{ runner.temp }}/flan.json
             ${{ runner.temp }}/qwen.json

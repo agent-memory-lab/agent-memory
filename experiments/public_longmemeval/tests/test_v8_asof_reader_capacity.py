@@ -2,6 +2,7 @@ import unittest
 
 from experiments.public_longmemeval.v8_asof_reader_capacity import (
     frozen_arms, literal, observe, paired, reference_literal, render,
+    reuse_observation, select_shared,
 )
 
 
@@ -64,3 +65,40 @@ class AsOfReaderCapacityTests(unittest.TestCase):
         self.assertEqual(paired([1, 0, -1])["delta"], 0)
         self.assertEqual(paired([1, 0, -1])["gained"], 1)
         self.assertIsNone(paired([])["ci95"])
+
+
+    def test_shared_whole_spans_and_both_template_limits(self):
+        row = frozen_arms(self.q, self.c, self.old)
+        row["arms"]["role"] = dict(spans=[["s.t0000", 0, 10], ["s.t0001", 0, 4]],
+                                   pieces=[["t", "Oslo"], ["t", "Bergen"]])
+        def encoder(offset):
+            return lambda prompt: (None, offset + 70*("Oslo" in prompt) + 60*("Bergen" in prompt))
+        plan = select_shared(row, "role", {"flan": encoder(100), "qwen": encoder(186)})
+        self.assertEqual(plan["spans"], [row["arms"]["role"]["spans"][0]])
+        self.assertEqual(plan["pieces"], [["t", "Oslo"]])
+        self.assertEqual(plan["counts"]["qwen"], 256)
+        self.assertEqual(plan["dropped_spans"], 1)
+        plan = select_shared(row, "role", {"flan": encoder(100), "qwen": encoder(197)})
+        self.assertEqual(plan["spans"], [])
+        self.assertEqual(plan["dropped_spans"], 2)
+
+    def test_shared_skips_oversize_first_without_truncating_second(self):
+        row = frozen_arms(self.q, self.c, self.old)
+        row["arms"]["role"] = dict(spans=[["s.t0000", 0, 10], ["s.t0001", 0, 4]],
+                                   pieces=[["t", "Oslo"], ["t", "Bergen"]])
+        def encode(prompt):
+            return None, 100 + 180*("Oslo" in prompt) + 40*("Bergen" in prompt)
+        plan = select_shared(row, "role", {"flan": encode, "qwen": encode})
+        self.assertEqual(plan["pieces"], [["t", "Bergen"]])
+        self.assertEqual(plan["spans"], [["s.t0001", 0, 4]])
+        self.assertEqual(plan["dropped_spans"], 1)
+
+    def test_reuse_requires_identical_prompt_and_receipt(self):
+        row = frozen_arms(self.q, self.c, self.old)
+        prior = dict(calls=1, input=100, required=100, output=2, spans=self.span)
+        self.assertEqual(reuse_observation(row, row, "role", prior,
+                                           lambda _: (None, 100))["reused"], 1)
+        self.assertIsNone(reuse_observation(row, dict(row, question="When?"), "role", prior,
+                                           lambda _: (None, 100)))
+        with self.assertRaises(ValueError):
+            reuse_observation(row, row, "role", prior, lambda _: (None, 101))
