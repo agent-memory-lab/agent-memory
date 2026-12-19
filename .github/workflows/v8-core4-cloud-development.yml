@@ -1,4 +1,4 @@
-name: V8 core4 pinned 3B judge calibration and scoring
+name: V8 core4 ordered-field 3B semantic calibration and scoring
 on:
   push:
     branches: [codex/v8-core4-cloud-20261219]
