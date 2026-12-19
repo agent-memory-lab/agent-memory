@@ -404,6 +404,8 @@ def score(root, data, expected, flan_sha, qwen_sha, cap=CAP):
         for name, row in (("flan", a), ("qwen", b)):
             for arm, rec in row["arms"].items():
                 turns, full = coverage(rec["spans"], gold)
+                touched = sum(any(k == key and i < b and j > a for k, i, j in rec["spans"])
+                              for key, (a, b) in gold.items())
                 exact = int(bool(reference) and reference == rec["literal"])
                 m = dict(calls=rec["calls"], input=rec["input"], output=rec["output"],
                          exact=exact,
@@ -412,7 +414,9 @@ def score(root, data, expected, flan_sha, qwen_sha, cap=CAP):
                          comparable_text=int(bool(reference) and reference_type == "text"),
                          comparable_numeric=int(bool(reference) and reference_type == "numeric"),
                          noncomparable_answer=int(bool(gold) and not reference),
-                         full=full, turns=turns, over_budget=int(rec["status"]=="over_budget"),
+                         full=full, turns=turns, touched=touched,
+                         all_touched=int(bool(gold) and touched == len(gold)),
+                         over_budget=int(rec["status"]=="over_budget"),
                          comparable=int(bool(reference)), output_cap_hit=int(rec["output"] == OUTPUT),
                          false_proposal=int(abstain and rec["status"]=="hypothesis"),
                          answerable_abstain=int(not abstain and rec["status"]=="abstain"),
