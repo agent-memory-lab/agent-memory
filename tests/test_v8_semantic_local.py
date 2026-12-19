@@ -77,15 +77,18 @@ def test_offline_runner_freezes_predictions_before_label_access(tmp_path, monkey
         assert kwargs["prediction_sha"] == "prediction-sha"
         assert labels.read_text() == "private reference"
         assert kwargs["max_calls"] == 100 - len(local.CALIBRATION)
+        assert kwargs["arm_scope"] == "core4"
         order.append("judge")
         return {"totals": {}, "answer_accuracy": None}
 
     monkeypatch.setattr(local.cap, "run", reader)
     monkeypatch.setattr(local.cap, "judge_development_local", judge)
     result = local.run_local(None, None, "baseline", None, observations, data, output,
-                             root, manifest, digest, **limits())
+                             root, manifest, digest, arm_scope="core4", **limits())
     assert order == ["freeze", "judge"]
     assert result["offline_judge_config"]["manifest_sha"] == digest
+    assert result["offline_judge_config"]["arm_scope"] == "core4"
+    assert result["offline_judge_config"]["evaluated_arms"] == list(local.cap.CORE_JUDGE_ARMS)
     assert "private prediction" not in output.read_text()
     assert "private reference" not in output.read_text()
     with pytest.raises(ValueError, match="fresh distinct outputs"):

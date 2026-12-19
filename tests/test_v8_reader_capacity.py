@@ -585,3 +585,50 @@ def test_local_semantic_judge_dispatch_and_fail_closed(tmp_path, monkeypatch):
     assert report["totals"]["compact_native"]["judge_cost_microusd"] is None
     assert "Monday." not in output.read_text() and "Reference" not in output.read_text()
 
+
+
+def test_core_judge_scope_keeps_cohort_and_rejects_other_arms():
+    cap, trace, literal, captured, batch, kwargs = _semantic_fixture()
+    core = cap.CORE_JUDGE_ARMS
+    assert set(core) == {"compact_no_memory", "bm25_compact_native",
+                         "compact_native", "anchored_compact_native"}
+    selected = [r for r in batch["receipts"] if r["arm"] in core]
+    scoped = {**batch, "arm_scope": "core4", "receipts": selected}
+    report = cap.aggregate_semantic_receipts(
+        trace, literal, captured, scoped, arm_scope="core4", **kwargs)
+    assert set(report["totals"]) == set(core)
+    assert set(report["out_of_scope_arms"]) == set(cap.ARMS) - set(core)
+    assert len(report["cases"]) == 50
+    assert all(t["cases"] == 50 for t in report["totals"].values())
+    assert report["totals"]["compact_native"]["correct"] == 1
+    assert all(set(c["arms"]) == set(core) for c in report["cases"])
+    assert set(report["comparisons"]) == {
+        name for name, pair in cap.COMPARISONS.items() if set(pair) <= set(core)}
+    for bad in ({**scoped, "receipts": batch["receipts"]},
+                {**scoped, "receipts": []},
+                {**scoped, "arm_scope": "all"}):
+        with pytest.raises(ValueError):
+            cap.aggregate_semantic_receipts(
+                trace, literal, captured, bad, arm_scope="core4", **kwargs)
+    with pytest.raises(ValueError):
+        cap.aggregate_semantic_receipts(trace, literal, captured, scoped, **kwargs)
+
+
+def test_core_judge_preflight_counts_only_fixed_core_arms():
+    cap, trace, literal, captured, _, _ = _semantic_fixture()
+    ids = [row["case_id"] for row in trace["rows"]]
+    questions = {cid: "Question?" for cid in ids}
+    refs = {cid: "Reference" for cid in ids}
+    limits = dict(max_calls=1, max_input_tokens=20, max_output_tokens=4,
+                  max_input_per_request=20, max_output_per_request=4)
+    plan = cap.plan_local_semantic_judge(
+        trace, literal, captured, questions, refs, lambda _: 20,
+        arm_scope="core4", **limits)
+    assert len(plan) == 1 and plan[0][1] == "compact_native"
+    with pytest.raises(ValueError, match="aggregate budget"):
+        cap.plan_local_semantic_judge(
+            trace, literal, captured, questions, refs, lambda _: 20, **limits)
+    with pytest.raises(ValueError, match="arm scope"):
+        cap.plan_local_semantic_judge(
+            trace, literal, captured, questions, refs, lambda _: 20,
+            arm_scope="choose_after_scoring", **limits)

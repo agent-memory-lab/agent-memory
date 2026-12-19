@@ -126,7 +126,8 @@ def calibrate(judge, count, limits):
 
 
 def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, output,
-              judge_model, judge_manifest, manifest_sha, **limits):
+              judge_model, judge_manifest, manifest_sha, *, arm_scope="all", **limits):
+    arms = cap.semantic_arms(arm_scope)
     if observations.exists() or output.exists() or observations.resolve() == output.resolve():
         raise ValueError("offline judge requires fresh distinct outputs")
     metadata = verify_model_manifest(judge_model, judge_manifest, manifest_sha)
@@ -137,6 +138,7 @@ def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, ou
                   adapter_sha=file_digest(Path(__file__)),
                   rubric_sha=file_digest(Path(cap.__file__)),
                   limits=limits, calibration=calibration,
+                  arm_scope=arm_scope, evaluated_arms=list(arms),
                   calibration_sha=hashlib.sha256(json.dumps(CALIBRATION).encode()).hexdigest())
     config_sha = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     # No reference file is passed into the Reader. Private predictions never
@@ -148,7 +150,7 @@ def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, ou
             prepared, frozen, frozen_sha, observations, file_digest(observations),
             data, Path(root) / "semantic.json", predictions=predictions,
             prediction_sha=prediction_sha, judge_config_sha=config_sha,
-            judge=judge, count_tokens=count, **remaining)
+            judge=judge, count_tokens=count, arm_scope=arm_scope, **remaining)
     report["offline_judge_config"] = config
     report["calibration_scope"] = "synthetic smoke gate; not human or official judge validation"
     cap.dev.write_new(output, report)
@@ -162,6 +164,8 @@ if __name__ == "__main__":
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--frozen-sha", required=True)
     p.add_argument("--manifest-sha", required=True)
+    p.add_argument("--arm-scope", choices=("all", "core4"), default="all",
+                   help="Freeze all 12 arms or the four core controls before execution.")
     for name in ("max-calls", "max-input-tokens", "max-output-tokens",
                  "max-input-per-request", "max-output-per-request"):
         p.add_argument("--" + name, type=int, required=True)

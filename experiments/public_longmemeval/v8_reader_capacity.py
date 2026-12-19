@@ -49,6 +49,8 @@ COMPARISONS = {
     "bm25_vs_no_memory_compact": ("compact_no_memory", "bm25_compact_native"),
     "role_vs_no_memory_compact": ("compact_no_memory", "compact_native"),
 }
+CORE_JUDGE_ARMS = ("compact_no_memory", "bm25_compact_native", "compact_native",
+                   "anchored_compact_native")
 FIXED_ARMS = ("fixed_evidence", "compact_fixed", "dated_fixed", "indexed_fixed")
 ROLE_NATIVE_ARMS = ("compact_native", "dated_native", "indexed_native")
 NATIVE_ARMS = ROLE_NATIVE_ARMS + ("bm25_compact_native", "anchored_compact_native")
@@ -714,15 +716,27 @@ def score(prepared, frozen, expected_sha, observations, observation_sha, data, o
     return report
 
 
+def semantic_arms(arm_scope):
+    """Fixed, predeclared judge scopes; never select arms from gold or scores."""
+    if arm_scope == "all":
+        return ARMS
+    if arm_scope == "core4":
+        return CORE_JUDGE_ARMS
+    raise ValueError("unknown semantic judge arm scope")
+
+
 def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
-                                prediction_sha, observation_sha, judge_config_sha):
+                                prediction_sha, observation_sha, judge_config_sha,
+                                arm_scope="all"):
     """Aggregate external, independently judged receipts; never invoke a model.
 
     Caller verifies frozen data/coordinates and private predictions first.
     A digest is an integrity binding, not proof of the judge's independence.
     Empty and unexecuted requests count as failures, not successful refusals.
     """
-    if (batch.get("schema") != "v8-semantic-receipts/1"
+    arms = semantic_arms(arm_scope)
+    if (batch.get("arm_scope", "all") != arm_scope
+            or batch.get("schema") != "v8-semantic-receipts/1"
             or batch.get("prediction_sha") != prediction_sha
             or batch.get("observation_sha") != observation_sha
             or batch.get("judge_config_sha") != judge_config_sha
@@ -738,7 +752,7 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
         raise ValueError("semantic cohort drift")
     expected = {(r["case_id"], arm) for r in trace["rows"]
                 for arm, rec in r["arms"].items()
-                if rec["status"] in ("hypothesis", "abstain")}
+                if arm in arms and rec["status"] in ("hypothesis", "abstain")}
     judged = {}
     for receipt in batch["receipts"]:
         key = receipt["case_id"], receipt["arm"]
@@ -760,8 +774,10 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
         judged[key] = receipt
     if set(judged) != expected:
         raise ValueError("missing semantic receipt")
-    totals = {arm: Counter() for arm in ARMS}
-    comparisons = {name: Counter() for name in COMPARISONS}
+    totals = {arm: Counter() for arm in arms}
+    paired = {name: pair for name, pair in COMPARISONS.items()
+              if all(arm in arms for arm in pair)}
+    comparisons = {name: Counter() for name in paired}
     unknown_cost = set()
     details = []
     for row, case in zip(trace["rows"], cases, strict=True):
@@ -769,7 +785,8 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
         abstain = case["is_abstention"]
         item = dict(case_id=cid, category=case["category"],
                     is_abstention=abstain, arms={})
-        for arm, rec in row["arms"].items():
+        for arm in arms:
+            rec = row["arms"][arm]
             receipt = judged.get((cid, arm))
             correct = bool(receipt and receipt["decision"] == "correct")
             total = totals[arm]
@@ -792,7 +809,7 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
                     total.update(judge_cost_microusd=receipt["cost_microusd"])
             item["arms"][arm] = dict(correct=correct, status=rec["status"],
                                      judged=receipt is not None)
-        for name, (before, after) in COMPARISONS.items():
+        for name, (before, after) in paired.items():
             old, new = (item["arms"][a]["correct"] for a in (before, after))
             comparisons[name].update(cases=1, gained=int(new and not old),
                                      lost=int(old and not new))
@@ -808,18 +825,21 @@ def aggregate_semantic_receipts(trace, literal_report, captured, batch, *,
     return dict(schema="v8-development-semantic-report/1",
                 observation_sha=observation_sha, prediction_sha=prediction_sha,
                 judge_config_sha=judge_config_sha, totals=summaries,
+                arm_scope=arm_scope, evaluated_arms=list(arms),
+                out_of_scope_arms=[arm for arm in ARMS if arm not in arms],
                 comparisons=comparisons, cases=details, citation_entailment=None,
                 scope="development only; externally supplied verdicts; no SOTA claim")
 
 
 def score_semantic(prepared, frozen, expected_sha, observations, observation_sha,
                    data, output, *, predictions, prediction_sha, receipts,
-                   receipt_sha, judge_config_sha):
+                   receipt_sha, judge_config_sha, arm_scope="all"):
     """Offline import only. No network, judge credentials, or default CLI path.
 
     The receipt producer must independently freeze its model, rubric, config,
     spend cap and blinded predictions. The trusted caller supplies its hashes.
     """
+    semantic_arms(arm_scope)
     if sha(observations) != observation_sha or sha(receipts) != receipt_sha:
         raise ValueError("semantic input digest mismatch")
     trace = json.loads(observations.read_text(encoding="utf-8"))
@@ -831,7 +851,8 @@ def score_semantic(prepared, frozen, expected_sha, observations, observation_sha
     batch = json.loads(receipts.read_text(encoding="utf-8"))
     report = aggregate_semantic_receipts(
         trace, literal, captured, batch, prediction_sha=prediction_sha,
-        observation_sha=observation_sha, judge_config_sha=judge_config_sha)
+        observation_sha=observation_sha, judge_config_sha=judge_config_sha,
+        arm_scope=arm_scope)
     report["receipt_sha"] = receipt_sha
     dev.write_new(output, report)
     return report
@@ -840,13 +861,14 @@ def score_semantic(prepared, frozen, expected_sha, observations, observation_sha
 
 def plan_local_semantic_judge(trace, literal, captured, questions, references, count_tokens, *,
                               max_calls, max_input_tokens, max_output_tokens,
-                              max_input_per_request, max_output_per_request):
+                              max_input_per_request, max_output_per_request, arm_scope="all"):
     """Private, all-or-nothing preflight for an explicitly authorized local judge.
 
     The adapter must count the exact model input including its chat template.
     No network, model loading, labels exported, or paid dispatch is provided here.
     The host must independently pin the judge and enforce its own resource limits.
     """
+    arms = semantic_arms(arm_scope)
     limits = (max_calls, max_input_tokens, max_output_tokens,
               max_input_per_request, max_output_per_request)
     if any(type(x) is not int or x <= 0 for x in limits):
@@ -859,7 +881,7 @@ def plan_local_semantic_judge(trace, literal, captured, questions, references, c
     jobs = []
     for row, case in zip(trace["rows"], cases, strict=True):
         cid = row["case_id"]
-        for arm in ARMS:
+        for arm in arms:
             if row["arms"][arm]["status"] not in ("hypothesis", "abstain"):
                 continue
             if (cid, arm) not in captured:
@@ -892,7 +914,8 @@ def plan_local_semantic_judge(trace, literal, captured, questions, references, c
 def judge_development_local(prepared, frozen, expected_sha, observations, observation_sha,
                             data, output, *, predictions, prediction_sha, judge_config_sha,
                             judge, count_tokens, max_calls, max_input_tokens,
-                            max_output_tokens, max_input_per_request, max_output_per_request):
+                            max_output_tokens, max_input_per_request, max_output_per_request,
+                            arm_scope="all"):
     """Run a host-supplied independent LOCAL judge after verified blind execution.
 
     judge(prompt, max_new_tokens) -> (decision, actual_input, actual_output).
@@ -901,6 +924,7 @@ def judge_development_local(prepared, frozen, expected_sha, observations, observ
     inference, and is intentionally absent from the default CLI. Failed or
     incomplete evaluation must not be published as an accuracy result.
     """
+    semantic_arms(arm_scope)
     if (not isinstance(judge_config_sha, str) or len(judge_config_sha) != 64
             or any(c not in "0123456789abcdef" for c in judge_config_sha)):
         raise ValueError("invalid local judge configuration digest")
@@ -925,7 +949,7 @@ def judge_development_local(prepared, frozen, expected_sha, observations, observ
         trace, literal, captured, {cid: queries[cid]["question"] for cid in cases},
         refs, count_tokens, max_calls=max_calls, max_input_tokens=max_input_tokens,
         max_output_tokens=max_output_tokens, max_input_per_request=max_input_per_request,
-        max_output_per_request=max_output_per_request)
+        max_output_per_request=max_output_per_request, arm_scope=arm_scope)
     receipts = []
     for cid, arm, rendered, planned in jobs:
         started = perf_counter()
@@ -943,10 +967,11 @@ def judge_development_local(prepared, frozen, expected_sha, observations, observ
             cost_microusd=None))
     batch = dict(schema="v8-semantic-receipts/1", prediction_sha=prediction_sha,
                  observation_sha=observation_sha, judge_config_sha=judge_config_sha,
-                 receipts=receipts)
+                 arm_scope=arm_scope, receipts=receipts)
     report = aggregate_semantic_receipts(
         trace, literal, captured, batch, prediction_sha=prediction_sha,
-        observation_sha=observation_sha, judge_config_sha=judge_config_sha)
+        observation_sha=observation_sha, judge_config_sha=judge_config_sha,
+        arm_scope=arm_scope)
     report["judge_scope"] = "host-supplied local adapter; independence requires external attestation"
     report["judge_limits"] = dict(calls=max_calls, input=max_input_tokens,
                                   output=max_output_tokens,
