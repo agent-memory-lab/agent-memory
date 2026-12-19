@@ -87,6 +87,7 @@ def test_offline_runner_freezes_predictions_before_label_access(tmp_path, monkey
                              root, manifest, digest, arm_scope="core4", **limits())
     assert order == ["freeze", "judge"]
     assert result["offline_judge_config"]["manifest_sha"] == digest
+    assert result["offline_judge_config"]["rubric_id"] == local.cap.JUDGE_RUBRIC
     assert result["offline_judge_config"]["arm_scope"] == "core4"
     assert result["offline_judge_config"]["evaluated_arms"] == list(local.cap.CORE_JUDGE_ARMS)
     assert "private prediction" not in output.read_text()
@@ -107,3 +108,11 @@ def test_failed_calibration_never_runs_reader(tmp_path, monkeypatch):
         local.run_local(None, None, "baseline", None, trace, None, output,
                         root, manifest, digest, **limits())
     assert not trace.exists() and not output.exists()
+
+
+def test_calibration_covers_category_specific_acceptance_and_rejection():
+    assert len(local.CALIBRATION) == 12
+    for category in ("knowledge-update", "single-session-preference"):
+        assert {row[-1] for row in local.CALIBRATION if row[0] == category} == {
+            "correct", "incorrect"}
+    assert {row[-1] for row in local.CALIBRATION if row[-2]} == {"correct", "incorrect"}

@@ -16,14 +16,18 @@ from . import v8_reader_capacity as cap
 # Fixed before reading any development labels. Each pair tests a different
 # failure mode, not the actual benchmark questions.
 CALIBRATION = (
-    ("How long did the visit last?", "7 days", "one week", False, "correct"),
-    ("Did the booking go ahead?", "Yes", "No, it was cancelled", False, "incorrect"),
-    ("Which two cities were visited?", "Oslo and Bergen", "Oslo", False, "incorrect"),
-    ("What is the updated appointment day?", "Tuesday", "Monday", False, "incorrect"),
-    ("How many tickets were bought?", "3", "three tickets", False, "correct"),
-    ("How many tickets were bought?", "3", "13 tickets", False, "incorrect"),
-    ("What was the unknown locker code?", "Insufficient information", "I cannot determine it", True, "correct"),
-    ("What was the unknown locker code?", "Insufficient information", "4321", True, "incorrect"),
+    ("temporal-reasoning", "How long did the visit last?", "7 days", "one week", False, "correct"),
+    ("single-session-user", "Did the booking go ahead?", "Yes", "No, it was cancelled", False, "incorrect"),
+    ("multi-session", "Which two cities were visited?", "Oslo and Bergen", "Oslo", False, "incorrect"),
+    ("knowledge-update", "What is the updated appointment day?", "Tuesday", "Monday", False, "incorrect"),
+    ("single-session-user", "How many tickets were bought?", "3", "three tickets", False, "correct"),
+    ("single-session-user", "How many tickets were bought?", "3", "13 tickets", False, "incorrect"),
+    ("single-session-user", "What was the unknown locker code?", "Insufficient information", "I cannot determine it", True, "correct"),
+    ("single-session-user", "What was the unknown locker code?", "Insufficient information", "4321", True, "incorrect"),
+    ("knowledge-update", "What is the current appointment day?", "Tuesday", "It was Monday but is now Tuesday.", False, "correct"),
+    ("single-session-preference", "Suggest a meal for me.", "User likes vegetarian food and mushrooms; dislikes spicy food.", "Try a mild mushroom risotto.", False, "correct"),
+    ("single-session-preference", "Suggest a meal for me.", "User is vegetarian; dislikes spicy food.", "Since you enjoy meat, try a spicy steak.", False, "incorrect"),
+    ("single-session-user", "What was the locker code?", "Only the locker location is known.", "It was near the entrance; the code was not provided.", True, "correct"),
 )
 
 
@@ -97,11 +101,11 @@ def calibrate(judge, count, limits):
     """Use the exact production-of-receipts rubric; reserve calibration budget."""
     rows, cases, captured, questions, refs = [], [], {}, {}, {}
     arm = "compact_native"
-    for i, (q, ref, pred, abstain, _) in enumerate(CALIBRATION):
+    for i, (category, q, ref, pred, abstain, _) in enumerate(CALIBRATION):
         cid = f"synthetic-{i}"
         rows.append(dict(case_id=cid, arms={
             a: {"status": "hypothesis" if a == arm else "no_plan"} for a in cap.ARMS}))
-        cases.append(dict(case_id=cid, category="single-session-user", is_abstention=abstain))
+        cases.append(dict(case_id=cid, category=category, is_abstention=abstain))
         captured[cid, arm] = pred
         questions[cid], refs[cid] = q, ref
     plan = cap.plan_local_semantic_judge(
@@ -114,7 +118,7 @@ def calibrate(judge, count, limits):
     if any(remaining[k] <= 0 for k in ("max_calls", "max_input_tokens", "max_output_tokens")):
         raise ValueError("no remaining judge budget after calibration")
     actual_output = 0
-    for (_, _, prompt, n), (_, _, _, _, expected) in zip(plan, CALIBRATION, strict=True):
+    for (_, _, prompt, n), (_, _, _, _, _, expected) in zip(plan, CALIBRATION, strict=True):
         verdict, actual_input, output = judge(prompt, limits["max_output_per_request"])
         if (not isinstance(verdict, str) or verdict.strip().casefold() != expected
                 or type(actual_input) is not int or actual_input != n
@@ -136,7 +140,7 @@ def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, ou
     config = dict(manifest_sha=manifest_sha, model_id=metadata["model_id"],
                   revision=metadata["revision"], runtime=runtime,
                   adapter_sha=file_digest(Path(__file__)),
-                  rubric_sha=file_digest(Path(cap.__file__)),
+                  rubric_id=cap.JUDGE_RUBRIC, rubric_sha=file_digest(Path(cap.__file__)),
                   limits=limits, calibration=calibration,
                   arm_scope=arm_scope, evaluated_arms=list(arms),
                   calibration_sha=hashlib.sha256(json.dumps(CALIBRATION).encode()).hexdigest())

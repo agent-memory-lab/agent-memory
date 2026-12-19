@@ -296,7 +296,7 @@ def _semantic_fixture():
     captured = cap.validate_private_predictions(trace, private, pred_sha, cases)
     obs_sha, judge_sha = "a" * 64, "b" * 64
     literal = dict(observation_sha=obs_sha, cases=[
-        dict(case_id=cid, category="synthetic", is_abstention=i == 1)
+        dict(case_id=cid, category="single-session-user", is_abstention=i == 1)
         for i, cid in enumerate(cases)])
     batch = dict(schema="v8-semantic-receipts/1", prediction_sha=pred_sha,
                  observation_sha=obs_sha, judge_config_sha=judge_sha, receipts=[
@@ -632,3 +632,27 @@ def test_core_judge_preflight_counts_only_fixed_core_arms():
         cap.plan_local_semantic_judge(
             trace, literal, captured, questions, refs, lambda _: 20,
             arm_scope="choose_after_scoring", **limits)
+
+
+def test_local_judge_rubric_handles_update_preference_and_abstention():
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    import json
+    render = cap.render_semantic_prompt
+    update = render("Current day?", "Tuesday", "Monday before; Tuesday now.",
+                    "knowledge-update", False)
+    pref = render("Meal?", "Vegetarian; mushrooms.", "Mushroom risotto.",
+                  "single-session-preference", False)
+    abst = render("Unknown code?", "No code.", "Not provided.",
+                  "single-session-preference", True)
+    assert "clearly identified as previous" in update
+    assert "need not include every rubric point" in pref
+    assert "asked information as unavailable" in abst
+    assert "personalization rubric" not in abst
+    data = json.loads(update.split("\n", 1)[1])
+    assert data["prediction"] == "Monday before; Tuesday now."
+    for category in cap.JUDGE_CATEGORIES:
+        assert "Return exactly correct or incorrect." in render("q", "r", "p", category, False)
+    with pytest.raises(ValueError, match="unknown local judge"):
+        render("q", "r", "p", "unknown", False)
+    with pytest.raises(ValueError, match="unknown local judge"):
+        render("q", "r", "p", "single-session-user", 1)
