@@ -25,7 +25,8 @@ def quote_options(text):
     """Whole turn, then exact contiguous sentence windows (no paraphrasing).
 
     Do not separate a sentence starting with an obvious connective/anaphor
-    from its immediate predecessor. This is only a conservative heuristic.
+    from its immediate predecessor, including when quoting the predecessor.
+    This is only a conservative heuristic.
     """
     prefix = text.find(": ") + 2
     if prefix < 2:
@@ -37,14 +38,20 @@ def quote_options(text):
         start = m.end()
     if start < len(text):
         cuts.append((start, len(text)))
+    # A detected dependency is indivisible in both directions. The original
+    # antecedent must not be offered alone when the following sentence qualifies
+    # or corrects it, even if the shorter quote wins the lexical cost objective.
+    groups = []
+    for a, b in cuts:
+        if groups and DEPENDENT.match(text[a:b].lstrip()):
+            groups[-1] = (groups[-1][0], b)
+        else:
+            groups.append((a, b))
     ranges = {(0, len(text))}
-    for i, (a, b) in enumerate(cuts):
-        left = i
-        while left > 0 and DEPENDENT.match(text[cuts[left][0]:cuts[left][1]].lstrip()):
-            left -= 1
-        ranges.add((cuts[left][0], b))
-        if i+1 < len(cuts):
-            ranges.add((cuts[left][0], cuts[i+1][1]))
+    for i, (a, b) in enumerate(groups):
+        ranges.add((a, b))
+        if i+1 < len(groups):
+            ranges.add((a, groups[i+1][1]))
     for a, b in sorted(ranges):
         if a < b:
             yield a, b, text[a:b] if a == 0 else text[:prefix] + "[excerpt] " + text[a:b]
