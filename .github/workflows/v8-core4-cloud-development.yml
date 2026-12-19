@@ -1,0 +1,106 @@
+name: V8 core4 cloud semantic development
+on:
+  push:
+    branches: [codex/v8-core4-cloud-20261219]
+    paths: [.github/workflows/v8-core4-cloud-development.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-core4-cloud-development-20261219
+  cancel-in-progress: false
+jobs:
+  core4:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install CPU dependencies and fetch pinned public reader
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+          reader="$RUNNER_TEMP/reader"
+          mkdir -p "$reader"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$reader/revision"
+          for f in config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
+          do
+            curl -fsSL --retry 3 --max-time 300 --max-filesize 400000000 \
+              "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$reader/$f"
+          done
+      - name: Recover the completed frozen development trace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17297480630/zip > "$RUNNER_TEMP/frozen.zip"
+          echo '354b510539d56b6e08d1033023d7900dab89ee317f325e27c7c16f64b9e1fe76  '"$RUNNER_TEMP/frozen.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/frozen.zip" trace.json > "$RUNNER_TEMP/trace.json"
+          test -s "$RUNNER_TEMP/trace.json"
+      - name: Rebuild the same development-only inventory
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Acquire pinned judge and verify model files before loading
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/judge"
+          mkdir -p "$dir"
+          rev=fb163acb387a011a0cd205b259aa1b253299a05d
+          base="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/$rev"
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 "$base/$f" -o "$dir/$f"
+          done
+          curl -fsSL --retry 2 --max-time 600 --max-filesize 3200000000 "$base/model.safetensors" -o "$dir/model.safetensors"
+          echo 'dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee  '"$dir/model.safetensors" | sha256sum -c -
+          python - "$dir" "$rev" "$RUNNER_TEMP/judge-manifest.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from experiments.public_longmemeval.v8_semantic_local import file_digest
+          root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          manifest = dict(model_id="Qwen/Qwen2.5-1.5B-Instruct", revision=rev,
+                          files={p.name: file_digest(p) for p in sorted(root.iterdir())})
+          output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+          print(json.dumps(manifest, sort_keys=True))
+          PY
+      - name: Calibrate then independently judge four frozen development arms
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_semantic_local \
+            --prepared "$RUNNER_TEMP/prepared" \
+            --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha "$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" \
+            --reader-model "$RUNNER_TEMP/reader" \
+            --observations "$RUNNER_TEMP/core4-observations.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/core4-report.json" \
+            --judge-model "$RUNNER_TEMP/judge" \
+            --judge-manifest "$RUNNER_TEMP/judge-manifest.json" \
+            --manifest-sha "$(sha256sum "$RUNNER_TEMP/judge-manifest.json" | cut -d ' ' -f1)" \
+            --arm-scope core4 --max-calls 212 --max-input-tokens 220000 \
+            --max-output-tokens 1696 --max-input-per-request 2048 --max-output-per-request 8
+          python - "$RUNNER_TEMP/core4-report.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          assert report["arm_scope"] == "core4" and len(report["cases"]) == 50
+          assert len(report["totals"]) == 4
+          # This report contains only anonymous identifiers, scores, status and usage.
+          # Do not publish raw predictions, benchmark input or reference labels.
+          print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+          PY
