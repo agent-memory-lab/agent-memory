@@ -118,13 +118,23 @@ def calibrate(judge, count, limits):
     if any(remaining[k] <= 0 for k in ("max_calls", "max_input_tokens", "max_output_tokens")):
         raise ValueError("no remaining judge budget after calibration")
     actual_output = 0
-    for (_, _, prompt, n), (_, _, _, _, _, expected) in zip(plan, CALIBRATION, strict=True):
+    outcomes = []
+    for index, ((_, _, prompt, n), (category, _, _, _, _, expected)) in enumerate(
+            zip(plan, CALIBRATION, strict=True), start=1):
         verdict, actual_input, output = judge(prompt, limits["max_output_per_request"])
-        if (not isinstance(verdict, str) or verdict.strip().casefold() != expected
-                or type(actual_input) is not int or actual_input != n
+        label = verdict.strip().casefold() if isinstance(verdict, str) else ""
+        valid = label in {"correct", "incorrect"}
+        if (type(actual_input) is not int or actual_input != n
                 or type(output) is not int or not 0 < output <= limits["max_output_per_request"]):
-            raise ValueError("local judge synthetic calibration failed; no development scoring")
+            raise ValueError(f"calibration metering failure at {index}")
         actual_output += output
+        result = dict(index=index, category=category, input=n, output=output,
+                      label=label if valid else None,
+                      reason="format" if not valid else "match" if label == expected else "mismatch")
+        outcomes.append(result)
+        print("SYNTHETIC", json.dumps(result, sort_keys=True), flush=True)
+    if any(row["reason"] != "match" for row in outcomes):
+        raise ValueError("local judge synthetic calibration failed; no development scoring")
     return remaining, dict(cases=len(plan), correct=len(plan), input=used_input,
                            output=actual_output, reserved_output=reserved_output)
 
