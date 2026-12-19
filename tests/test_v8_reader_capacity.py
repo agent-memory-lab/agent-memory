@@ -238,7 +238,8 @@ def _private_fixture():
                (cases[1], "dated_native", "ABSTAIN"),
                (cases[2], "indexed_native", ""))
     trace = dict(schema=cap.SCHEMA, dataset=cap.DATASET_SHA256, reader=cap.REVISION,
-                 input_cap=cap.INPUT, output_cap=cap.OUTPUT, rows=rows)
+                 input_cap=cap.INPUT, output_cap=cap.OUTPUT, rows=rows,
+                 private_prediction_sha256=cap.private_prediction_digest(private))
     return trace, private, cases
 
 
@@ -252,6 +253,21 @@ def test_private_predictions_freeze_exact_text_and_all_dispatches():
     changed = ((cases[0], "compact_native", "monday."), *private[1:])
     with pytest.raises(ValueError, match="digest mismatch"):
         cap.validate_private_predictions(trace, changed, digest, cases)
+
+
+def test_private_predictions_reject_recommitted_normalization_equivalent_tampering():
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    trace, private, cases = _private_fixture()
+    # Case changes have the same literal digest but a different exact digest.
+    changed = ((cases[0], "compact_native", "monday."), *private[1:])
+    assert cap.literal_digest(changed[0][2]) == cap.literal_digest(private[0][2])
+    with pytest.raises(ValueError, match="trace commitment mismatch"):
+        cap.validate_private_predictions(
+            trace, changed, cap.private_prediction_digest(changed), cases)
+    legacy = {k: v for k, v in trace.items() if k != "private_prediction_sha256"}
+    with pytest.raises(ValueError, match="trace commitment mismatch"):
+        cap.validate_private_predictions(
+            legacy, private, cap.private_prediction_digest(private), cases)
 
 
 def test_private_predictions_reject_missing_duplicate_extra_and_mismatched_receipts():
@@ -318,6 +334,10 @@ def test_semantic_receipts_reject_missing_duplicate_or_wrong_answer():
 
 def test_semantic_receipts_bind_trace_prediction_and_judge_config():
     cap, trace, literal, captured, batch, kwargs = _semantic_fixture()
+    with pytest.raises(ValueError, match="trace commitment mismatch"):
+        cap.aggregate_semantic_receipts(
+            {**trace, "private_prediction_sha256": "0" * 64},
+            literal, captured, batch, **kwargs)
     for field in ("observation_sha", "prediction_sha", "judge_config_sha"):
         with pytest.raises(ValueError):
             cap.aggregate_semantic_receipts(trace, literal, captured,
