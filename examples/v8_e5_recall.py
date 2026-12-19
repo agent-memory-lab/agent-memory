@@ -6,6 +6,7 @@ Both policies deliver up to three whole events and 1,024 estimated content token
 """
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import math
@@ -116,14 +117,19 @@ class Corpus:
         return tuple(GovernedCandidate(scope, c) for c in candidates)
 
 
-async def collect(db, adaptive, corpus, mode):
+def recall_pipeline(adaptive, mode):
     primary = "hybrid" if mode == "joint" else mode
 
     def needs(query):
         focus = JointFocus.from_query(query.text) if mode == "joint" else None
         return RetrievalNeeds(primary=primary, joint_focus=focus)
 
-    pipeline = adaptive.as_recall_pipeline(select_needs=needs)
+    return adaptive.as_recall_pipeline(select_needs=needs)
+
+
+async def collect(db, adaptive, corpus, mode):
+    primary = "hybrid" if mode == "joint" else mode
+    pipeline = recall_pipeline(adaptive, mode)
     results = []
     async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
         for question in QUESTIONS:
@@ -179,7 +185,9 @@ def score(arms):
     }
 
 
-async def run(db, model_dir, reader_dir=None):
+@asynccontextmanager
+async def indexed_corpus(db, model_dir):
+    """Use one immutable fixture, bound embedding runtime and authorized resolver."""
     runtime, encoder = deployment(model_dir)
     repo, corpus = SQLiteMemoryRepository(db), Corpus()
     await repo.initialize()
@@ -202,9 +210,14 @@ async def run(db, model_dir, reader_dir=None):
                 request_id=name,
             ))
         adaptive = AdaptiveRetriever(loader.loaded, corpus)
-        arms = {mode: await collect(db, adaptive, corpus, mode) for mode in ("lexical", "dense", "hybrid", "joint")}
+        yield adaptive, corpus, runtime, encoder, build_calls
     finally:
         await loader.close()
+
+
+async def run(db, model_dir, reader_dir=None):
+    async with indexed_corpus(db, model_dir) as (adaptive, corpus, runtime, encoder, build_calls):
+        arms = {mode: await collect(db, adaptive, corpus, mode) for mode in ("lexical", "dense", "hybrid", "joint")}
     if any(a["pool"] != b["pool"] for a, b in zip(arms["hybrid"], arms["joint"], strict=True)):
         raise RuntimeError("joint comparison requires identical pools")
     reader = None

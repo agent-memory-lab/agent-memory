@@ -716,6 +716,11 @@ class MemoryKernel:
             legacy = await history.claims_at(scope, valid_at=valid_at, known_at=known_at)
             return (await self._legacy_state(scope, legacy)) + atoms
 
+    async def guard_native_delivery(self, query: MemoryQuery, bundle: MemoryBundle) -> MemoryBundle:
+        """Recheck every event against this store, without external resolver delegation."""
+        async with self.serving_access(query.scope):
+            return await self._finalize_retrieval(query, bundle)
+
     async def guard_pipeline_delivery(
         self, query: MemoryQuery, bundle: MemoryBundle,
     ) -> MemoryBundle:
@@ -772,6 +777,10 @@ class MemoryKernel:
 
     async def retrieve(self, query: MemoryQuery) -> MemoryBundle:
         return await self._guarded_retrieve(query)
+
+    async def retrieve_event_candidates(self, query: MemoryQuery) -> MemoryBundle:
+        """Try bounded question anchors on an empty primary event search."""
+        return await self._guarded_retrieve(query, event_fallback=True)
 
     async def _guarded_retrieve(self, query, **options):
         # Registered fact questions use the fact store's own temporal route.
@@ -888,7 +897,7 @@ class MemoryKernel:
         }
 
     async def _retrieve(
-        self, query, *, history, plan=None, reader_budget=None, contract_id=None,
+        self, query, *, history, plan=None, reader_budget=None, contract_id=None, event_fallback=False,
     ) -> MemoryBundle:
         group = self._fact_questions.get(query.text.strip())
         bundle_id = (
@@ -945,6 +954,9 @@ class MemoryKernel:
         if historical_state is None:
             requirements = plan.requirements if plan else QueryContract.independent_requirements(query)
             discovered = await self._repository.search(query, query.limit * 6)
+            if event_fallback and not discovered and not requirements:
+                from .retrieval.question_packing import search_event_anchors
+                discovered = await search_event_anchors(self._repository, query)
             candidates = await self._guard_atom_candidates(query.scope, discovered)
             if MemoryChannel.SEMANTIC in query.channels:
                 atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6))

@@ -53,7 +53,7 @@ def test_json_adapter_calls_once_with_reserved_prompt_and_reports_host_usage(tmp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("attack", ["scope", "duplicate", "output_tokens", "body", "failure"])
+@pytest.mark.parametrize("attack", ["scope", "duplicate", "output_tokens", "body", "failure", "empty"])
 def test_bad_model_response_or_provider_failure_never_retries_and_retains_reservation(
     tmp_path, attack
 ):
@@ -64,6 +64,8 @@ def test_bad_model_response_or_provider_failure_never_retries_and_retains_reserv
             seen.append(allowance)
             if attack == "failure":
                 raise RuntimeError("provider rejected")
+            if attack == "empty":
+                return ResearchModelReply("", 1, 1)
             if attack == "duplicate":
                 return ResearchModelReply('{"answer":"","answer":"x","supports":[],"gaps":[]}')
             if attack == "output_tokens":
