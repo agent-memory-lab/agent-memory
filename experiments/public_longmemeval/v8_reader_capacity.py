@@ -363,10 +363,19 @@ def check_literal_witnesses(rec, pieces):
 
 
 def observe(rendered, encode, generate, *, pieces=(), capture=None):
+    # Blind experiments always retain the strict 256-token research cap.
+    return _observe(rendered, encode, generate, pieces=pieces, capture=capture,
+                    input_cap=INPUT)
+
+
+def _observe(rendered, encode, generate, *, pieces=(), capture=None,
+             input_cap, min_input=0):
     ids, tokens = encode(rendered)
     if type(tokens) is not int or tokens <= 0:
         raise ValueError("invalid prompt count")
-    if tokens > INPUT:
+    if tokens <= min_input:
+        raise ValueError("capacity recovery requires previously over-budget input")
+    if tokens > input_cap:
         return dict(status="over_budget", planned_input=tokens, calls=0, input=0,
                     output=0, literal=None, ms=0.0, literal_chars=0,
                     literal_witnesses=[], witness_ms=0.0)
@@ -819,12 +828,14 @@ def score_semantic(prepared, frozen, expected_sha, observations, observation_sha
     return report
 
 
-def labelled_turn_probe(question, sources, gold, encode, generate):
+def labelled_turn_probe(question, sources, gold, encode, generate, *, recovery_only=False):
     """Development-only oracle: use labelled full turns, not reference answers.
 
     This is NOT a retrieval policy or proof of semantic sufficiency. Original
     turn order, roles and text are retained; the actual compact prompt must fit
-    the same 256-token cap. No truncation or label-guided extraction.
+    the same 256-token cap in the primary probe. Only the separate post-freeze
+    recovery diagnostic may use 512 on inputs already over 256.
+    No truncation or label-guided extraction.
     """
     if not gold:
         raise ValueError("labelled-turn probe requires labelled evidence")
@@ -839,7 +850,11 @@ def labelled_turn_probe(question, sources, gold, encode, generate):
             raise ValueError("labelled occurrence coordinate drift")
         spans.append((key, 0, len(text)))
     pieces = [sources[k].text[a:b] for k, a, b in spans]
-    return observe(compact_prompt(question, pieces), encode, generate, pieces=pieces)
+    rendered = compact_prompt(question, pieces)
+    if recovery_only:
+        return _observe(rendered, encode, generate, pieces=pieces,
+                        input_cap=512, min_input=INPUT)
+    return observe(rendered, encode, generate, pieces=pieces)
 
 
 def score_labelled_turns(prepared, frozen, expected_sha, observations,
@@ -866,6 +881,7 @@ def score_labelled_turns(prepared, frozen, expected_sha, observations,
     counts, paired, cases = Counter(), {a: Counter() for a in
                                        ("bm25_compact_native", "compact_native",
                                         "anchored_compact_native")}, []
+    recovery = Counter()
     for blind in baseline["cases"]:
         cid = blind["case_id"]
         if blind["is_abstention"]:
@@ -893,6 +909,23 @@ def score_labelled_turns(prepared, frozen, expected_sha, observations,
                       planned_input=rec["planned_input"], input=rec["input"],
                       output=rec["output"], ms=rec["ms"], literal_hit=hit,
                       labelled_turn_count=len(gold), literal_comparable=bool(reference))
+        if rec["status"] == "over_budget":
+            extra = labelled_turn_probe(queries[cid]["question"], turns(records[cid]),
+                                        gold, encode, generate, recovery_only=True)
+            if extra["planned_input"] != rec["planned_input"]:
+                raise ValueError("capacity recovery render drift")
+            extra_hit = int(bool(reference) and extra["literal"] == reference)
+            recovery.update(cases=1, calls=extra["calls"], input=extra["input"],
+                            output=extra["output"], over_budget=int(extra["status"] == "over_budget"),
+                            comparable=int(bool(reference)),
+                            comparable_dispatched=int(bool(reference) and bool(extra["calls"])),
+                            literal_hit=extra_hit,
+                            explicit_abstain=int(extra["status"] == "abstain"),
+                            empty=int(extra["status"] == "empty"))
+            detail["recovery_512"] = dict(status=extra["status"], input=extra["input"],
+                                          output=extra["output"], ms=extra["ms"],
+                                          planned_input=extra["planned_input"],
+                                          literal_hit=extra_hit)
         for arm, total in paired.items():
             old = blind["arms"][arm]
             shared = bool(rec["calls"] and old["input"] and reference)
@@ -906,11 +939,16 @@ def score_labelled_turns(prepared, frozen, expected_sha, observations,
         cases.append(detail)
     if counts["answerable"] + counts["excluded_abstention"] != len(rows):
         raise ValueError("labelled probe denominator drift")
+    if recovery["cases"] != counts["over_budget"]:
+        raise ValueError("capacity recovery denominator drift")
     report = dict(schema="v8-labelled-turn-diagnostic/1", dataset=DATASET_SHA256,
                   baseline_sha=expected_sha, observation_sha=observation_sha,
                   reader=REVISION, input_cap=INPUT, output_cap=OUTPUT,
                   scope="development only; label-assisted full-turn diagnostic, not a retrieval policy",
                   counts=counts, comparisons=paired, cases=cases,
+                  recovery_512=dict(input_cap=512, output_cap=OUTPUT,
+                                    scope="development only; previously over-budget labelled cases; excluded from 256 results",
+                                    counts=dict(recovery), answer_accuracy=None),
                   answer_accuracy=None, citation_entailment=None)
     dev.write_new(output, report)
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}, sort_keys=True))

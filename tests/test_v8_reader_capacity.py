@@ -461,3 +461,27 @@ def test_anchor_delivery_audit_separates_retention_from_sent_full_turns():
                          fused_full=1, full_lost=2, full_gained=1)
     blocked = anchor_delivery_audit(rows, {"0", "1", "2"}, old, [])
     assert blocked["fused_sent"] == 0 and blocked["sent_lost"] == 2
+
+
+def test_labelled_recovery_is_separate_bounded_and_never_relaxes_blind_cap():
+    from types import SimpleNamespace
+    from experiments.public_longmemeval import v8_reader_capacity as cap
+    sources = {"session-0000.t0000": SimpleNamespace(text="user: Monday.")}
+    gold = {"session-0000.t0000": (6, 13)}
+    calls = []
+    def generate(ids):
+        calls.append(ids)
+        return "Monday.", 2
+    for n in (257, 512):
+        encode = lambda _: (n, n)
+        assert cap.labelled_turn_probe("When?", sources, gold, encode, generate)["calls"] == 0
+        assert cap.observe("blind", encode, generate)["calls"] == 0
+        rec = cap.labelled_turn_probe("When?", sources, gold, encode, generate, recovery_only=True)
+        assert rec["calls"] == 1 and rec["input"] == n
+    rec = cap.labelled_turn_probe("When?", sources, gold, lambda _: (513, 513),
+                                  generate, recovery_only=True)
+    assert rec["status"] == "over_budget" and rec["calls"] == 0
+    with pytest.raises(ValueError, match="previously over-budget"):
+        cap.labelled_turn_probe("When?", sources, gold, lambda _: (256, 256),
+                                generate, recovery_only=True)
+    assert calls == [257, 512]
