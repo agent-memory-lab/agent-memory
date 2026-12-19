@@ -181,6 +181,8 @@
     "tests/test_v8_premise_discovery.py": "3db3221f9cebee69baec19eba763ec17166711f0",
     "tests/test_v8_question_refresh.py": "5c1a56114ec8c3db14eb61b90e44ad71fa16db95",
     "tests/test_v8_reader_capacity.py": "7579904a66bead92e95c90c3ca7e64c423c919e5",
+    "experiments/public_longmemeval/v8_semantic_local.py": "5af6950deed5e6cc1168376a36d08aea8ec7d317",
+    "tests/test_v8_semantic_local.py": "3827b236f388b968e1e41cfc6e1e48443a44d9aa",
     "tests/test_v8_reader_probe_observations.py": "8300c70c833267b8727bd1234606e04149bdaf94",
     "tests/test_v8_registered_date_binding.py": "37fc67a8b3dddbae3894055025cf719664b765f0",
     "tests/test_v8_registered_source_origin.py": "e243bf0d78c698d5407d3f0726640de0883ef98f",
