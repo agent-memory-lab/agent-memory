@@ -1,4 +1,4 @@
-name: V8 conversation cutoff and arrival-time sensitivity
+name: V8 guarded as-of Reader and strict 256 comparison
 on:
   push:
     branches: [codex/v8-asof-20261219]
@@ -30,6 +30,21 @@ jobs:
           python-version: '3.13'
       - name: Test clock boundaries and missing history
         run: python -m unittest experiments.public_longmemeval.tests.test_v8_asof_probe
+      - name: Install pinned CPU runtime
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+      - name: Prepare the pinned extractive selector for the separate assisted arm
+        run: |
+          dir="$RUNNER_TEMP/selector"
+          mkdir -p "$dir"
+          rev=8a0111575f579698cae155af069d4b4db6fbe6a7
+          echo "$rev" > "$dir/revision"
+          for f in config.json model.safetensors tokenizer_config.json special_tokens_map.json vocab.txt
+          do
+            curl -fsSL --retry 3 --max-time 240 --max-filesize 160000000 \
+              "https://huggingface.co/deepset/minilm-uncased-squad2/resolve/$rev/$f" -o "$dir/$f"
+          done
       - name: Rebuild the same development-only inventory
         run: |
           python -m experiments.public_longmemeval.download_full
@@ -46,24 +61,24 @@ jobs:
           gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17308974465/zip > "$RUNNER_TEMP/native.zip"
           echo '80c6a5b011cbb843084578df47be5581dcfb73a90983aa8024453c871b267f7e  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
           unzip -p "$RUNNER_TEMP/native.zip" native-plans.json > "$RUNNER_TEMP/native-plans.json"
-      - name: Freeze time-filtered rankings before scoring
+      - name: Dispatch through the native guarded Reader after cutoff
         id: freeze
         run: |
-          python -m experiments.public_longmemeval.v8_asof_probe freeze "$RUNNER_TEMP"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/asof.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          python -m experiments.public_longmemeval.v8_past_reader freeze "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/past.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           rm -f "$RUNNER_TEMP/blind.json"
       - name: Score both arms with identical labels
         env:
           DIGEST: ${{ steps.freeze.outputs.digest }}
         run: |
           python -m experiments.public_longmemeval.download_full
-          python -m experiments.public_longmemeval.v8_asof_probe score "$RUNNER_TEMP" \
+          python -m experiments.public_longmemeval.v8_past_reader score "$RUNNER_TEMP" \
             experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$DIGEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-asof
+          name: v8-asof-reader
           path: |
-            ${{ runner.temp }}/asof.json
-            ${{ runner.temp }}/asof-score.json
+            ${{ runner.temp }}/past.json
+            ${{ runner.temp }}/past-score.json
           if-no-files-found: error
           retention-days: 14
