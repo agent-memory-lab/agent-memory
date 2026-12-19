@@ -485,3 +485,80 @@ def test_labelled_recovery_is_separate_bounded_and_never_relaxes_blind_cap():
         cap.labelled_turn_probe("When?", sources, gold, lambda _: (256, 256),
                                 generate, recovery_only=True)
     assert calls == [257, 512]
+
+def test_local_semantic_judge_plan_blinds_treatment_and_preflights_all_budgets():
+    cap, trace, literal, captured, _, _ = _semantic_fixture()
+    ids = [r["case_id"] for r in trace["rows"]]
+    questions = {cid: "Question?" for cid in ids}
+    refs = {cid: "Reference" for cid in ids}
+    limits = dict(max_calls=2, max_input_tokens=40, max_output_tokens=8,
+                  max_input_per_request=20, max_output_per_request=4)
+    plan = cap.plan_local_semantic_judge(
+        trace, literal, captured, questions, refs, lambda _: 20, **limits)
+    assert len(plan) == 2
+    assert [row[3] for row in plan] == [20, 20]
+    assert all(arm not in rendered and cid not in rendered
+               for cid, arm, rendered, _ in plan)
+    assert "Monday." in plan[0][2] and "Reference" in plan[0][2]
+    for key, value in (("max_calls", 1), ("max_input_tokens", 39),
+                       ("max_output_tokens", 7), ("max_input_per_request", 19),
+                       ("max_calls", True)):
+        with pytest.raises(ValueError):
+            cap.plan_local_semantic_judge(
+                trace, literal, captured, questions, refs, lambda _: 20,
+                **{**limits, key: value})
+    with pytest.raises(ValueError, match="cohort drift"):
+        cap.plan_local_semantic_judge(
+            trace, literal, captured, questions, {}, lambda _: 20, **limits)
+
+
+def test_local_semantic_judge_dispatch_and_fail_closed(tmp_path, monkeypatch):
+    import json
+    cap, trace, literal, captured, _, kwargs = _semantic_fixture()
+    ids = [r["case_id"] for r in trace["rows"]]
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps([dict(question_id=cid, answer="Reference")
+                                for cid in ids]), encoding="utf-8")
+    monkeypatch.setattr(cap, "DATASET_SHA256", cap.sha(data))
+    trace["dataset"] = cap.DATASET_SHA256
+    observations = tmp_path / "observations.json"
+    observations.write_text(json.dumps(trace), encoding="utf-8")
+    obs_sha = cap.sha(observations)
+    literal["observation_sha"] = obs_sha
+    monkeypatch.setattr(cap, "score", lambda *a: literal)
+    monkeypatch.setattr(cap, "frozen_inputs",
+                        lambda *a: (None, {cid: dict(question="Question?") for cid in ids}, None))
+    monkeypatch.setattr(cap, "stable", lambda cid: cid[5:])
+    predictions = tuple((cid, arm, answer) for (cid, arm), answer in captured.items())
+    calls = []
+
+    def judge(prompt, limit):
+        calls.append(limit)
+        return "correct", 20, 2
+
+    args = dict(predictions=predictions, prediction_sha=cap.private_prediction_digest(predictions),
+                judge_config_sha=kwargs["judge_config_sha"], judge=judge, count_tokens=lambda _: 20,
+                max_calls=2, max_input_tokens=40, max_output_tokens=8,
+                max_input_per_request=20, max_output_per_request=4)
+
+    def run(output, **overrides):
+        return cap.judge_development_local(
+            None, None, "frozen", observations, obs_sha, data, output, **{**args, **overrides})
+
+    blocked = tmp_path / "blocked.json"
+    with pytest.raises(ValueError, match="aggregate budget"):
+        run(blocked, max_calls=1)
+    assert not calls and not blocked.exists()
+    bad = tmp_path / "bad.json"
+    with pytest.raises(ValueError, match="execution receipt"):
+        run(bad, judge=lambda *_: ("correct", 21, 2))
+    assert not bad.exists()
+    output = tmp_path / "score.json"
+    report = run(output)
+    assert calls == [4, 4]
+    assert report["totals"]["compact_native"]["cases"] == 50
+    assert report["totals"]["compact_native"]["correct"] == 1
+    assert report["totals"]["dated_native"]["correct_abstention"] == 1
+    assert report["totals"]["compact_native"]["judge_cost_microusd"] is None
+    assert "Monday." not in output.read_text() and "Reference" not in output.read_text()
+
