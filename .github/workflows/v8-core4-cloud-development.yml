@@ -65,8 +65,11 @@ jobs:
           base="https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/$rev"
           for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json model.safetensors.index.json
           do
-            curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 "$base/$f" -o "$dir/$f"
+            cap=10000000
+            if [ "$f" = tokenizer.json ]; then cap=12000000; fi
+            curl -fsSL --retry 2 --max-time 120 --max-filesize "$cap" "$base/$f" -o "$dir/$f"
           done
+          echo 'aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4  '"$dir/tokenizer.json" | sha256sum -c -
           for f in model-00001-of-00003.safetensors model-00002-of-00003.safetensors model-00003-of-00003.safetensors
           do
             curl -fsSL --retry 2 --max-time 600 --max-filesize 5200000000 "$base/$f" -o "$dir/$f"
