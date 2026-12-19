@@ -1,4 +1,4 @@
-name: V8 core4 pinned 4B judge calibration and scoring
+name: V8 core4 pinned 8B GGUF judge calibration and scoring
 on:
   push:
     branches: [codex/v8-core4-cloud-20261219]
@@ -13,7 +13,7 @@ jobs:
   core4:
     if: github.repository == 'agent-memory-lab/agent-memory'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       PYTHONPATH: src:packages/local-models/src
       HF_HUB_OFFLINE: '1'
@@ -31,7 +31,9 @@ jobs:
       - name: Install CPU dependencies and fetch pinned public reader
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
-          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1 pytest==8.4.2
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
           reader="$RUNNER_TEMP/reader"
           mkdir -p "$reader"
           rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
@@ -56,33 +58,22 @@ jobs:
           python -m experiments.public_longmemeval.public_retrieval prepare \
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
             --output "$RUNNER_TEMP/prepared"
-      - name: Acquire pinned judge and verify model files before loading
+      - name: Acquire pinned independent 8B Q6_K judge
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/judge"
           mkdir -p "$dir"
-          rev=cdbee75f17c01a7cc42f958dc650907174af0554
-          base="https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/$rev"
-          for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json model.safetensors.index.json
-          do
-            cap=10000000
-            if [ "$f" = tokenizer.json ]; then cap=12000000; fi
-            curl -fsSL --retry 2 --max-time 120 --max-filesize "$cap" "$base/$f" -o "$dir/$f"
-          done
-          echo 'aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4  '"$dir/tokenizer.json" | sha256sum -c -
-          for f in model-00001-of-00003.safetensors model-00002-of-00003.safetensors model-00003-of-00003.safetensors
-          do
-            curl -fsSL --retry 2 --max-time 600 --max-filesize 5200000000 "$base/$f" -o "$dir/$f"
-          done
-          echo '75311d91bb08cf0b882913da464a1e722a31fb44db35208663487efb7a3d8ed6  '"$dir/model-00001-of-00003.safetensors" | sha256sum -c -
-          echo '0b48adbb1f60e901153d91907ba11ce63bd4b8b584482e730f48808d055dfba1  '"$dir/model-00002-of-00003.safetensors" | sha256sum -c -
-          echo '7dd39ccca5e4de123c74c14af44c9bf2eb75df33b4614382af0134528e060d5d  '"$dir/model-00003-of-00003.safetensors" | sha256sum -c -
+          rev=7c41481f57cb95916b40956ab2f0b139b296d974
+          f=Qwen3-8B-Q6_K.gguf
+          curl -fsSL --retry 2 --max-time 900 --max-filesize 6800000000 \
+            "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo 'cb042ccd76795a8830d6be6bd4165245847cc68e41797b13bd61aed4c2cfbce6  '"$dir/$f" | sha256sum -c -
           python - "$dir" "$rev" "$RUNNER_TEMP/judge-manifest.json" <<'PY'
           import json, sys
           from pathlib import Path
           from experiments.public_longmemeval.v8_semantic_local import file_digest
           root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-          manifest = dict(model_id="Qwen/Qwen3-4B-Instruct-2507", revision=rev,
+          manifest = dict(model_id="Qwen/Qwen3-8B-GGUF", revision=rev,
                           files={p.name: file_digest(p) for p in sorted(root.iterdir())})
           output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
           print(json.dumps(manifest, sort_keys=True))
@@ -101,7 +92,7 @@ jobs:
             --judge-model "$RUNNER_TEMP/judge" \
             --judge-manifest "$RUNNER_TEMP/judge-manifest.json" \
             --manifest-sha "$(sha256sum "$RUNNER_TEMP/judge-manifest.json" | cut -d ' ' -f1)" \
-            --arm-scope core4 --max-calls 212 --max-input-tokens 220000 \
+            --judge-backend gguf --arm-scope core4 --max-calls 212 --max-input-tokens 220000 \
             --max-output-tokens 1696 --max-input-per-request 2048 --max-output-per-request 8
           python - "$RUNNER_TEMP/core4-report.json" <<'PY'
           import json, sys

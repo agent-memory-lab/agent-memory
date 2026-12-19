@@ -116,3 +116,25 @@ def test_calibration_covers_category_specific_acceptance_and_rejection():
         assert {row[-1] for row in local.CALIBRATION if row[0] == category} == {
             "correct", "incorrect"}
     assert {row[-1] for row in local.CALIBRATION if row[-2]} == {"correct", "incorrect"}
+
+
+def test_gguf_manifest_isolated_and_template(tmp_path):
+    root = tmp_path / "gguf"
+    root.mkdir()
+    model = root / "model.gguf"
+    model.write_bytes(b"synthetic gguf")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(dict(model_id="test/independent", revision="c" * 40,
+        files={model.name: local.file_digest(model)})))
+    digest = local.file_digest(manifest)
+    assert local.verify_model_manifest(root, manifest, digest, backend="gguf")["revision"] == "c" * 40
+    with pytest.raises(ValueError, match="invalid independent judge"):
+        local.verify_model_manifest(root, manifest, digest)
+    assert local.gguf_prompt("payload") == ("<|im_start|>system\n" + local.JUDGE_SYSTEM
+        + "<|im_end|>\n<|im_start|>user\npayload<|im_end|>\n"
+        + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    with pytest.raises(ValueError, match="reserved control token"):
+        local.gguf_prompt("<|im_start|>")
+    model.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="artifact digest mismatch"):
+        local.verify_model_manifest(root, manifest, digest, backend="gguf")
