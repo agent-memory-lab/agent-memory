@@ -1,0 +1,161 @@
+"""Opt-in offline semantic judge on an authorized cloud host.
+
+Never downloads models, accesses APIs or exports raw answers. The model manifest
+must be supplied and pinned by the host. Synthetic calibration is a smoke gate,
+not a substitute for independent human/official judge validation.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from . import v8_reader_capacity as cap
+
+
+# Fixed before reading any development labels. Each pair tests a different
+# failure mode, not the actual benchmark questions.
+CALIBRATION = (
+    ("How long did the visit last?", "7 days", "one week", False, "correct"),
+    ("Did the booking go ahead?", "Yes", "No, it was cancelled", False, "incorrect"),
+    ("Which two cities were visited?", "Oslo and Bergen", "Oslo", False, "incorrect"),
+    ("What is the updated appointment day?", "Tuesday", "Monday", False, "incorrect"),
+    ("How many tickets were bought?", "3", "three tickets", False, "correct"),
+    ("How many tickets were bought?", "3", "13 tickets", False, "incorrect"),
+    ("What was the unknown locker code?", "Insufficient information", "I cannot determine it", True, "correct"),
+    ("What was the unknown locker code?", "Insufficient information", "4321", True, "incorrect"),
+)
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_model_manifest(model_dir, manifest, expected_sha):
+    """Verify every local model artifact against an externally pinned manifest."""
+    if file_digest(manifest) != expected_sha:
+        raise ValueError("judge manifest digest mismatch")
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    files = m["files"]
+    revision = m["revision"]
+    if (not isinstance(m["model_id"], str) or not m["model_id"]
+            or not isinstance(revision, str) or len(revision) != 40
+            or any(c not in "0123456789abcdef" for c in revision)
+            or revision == cap.REVISION or not isinstance(files, dict)
+            or "config.json" not in files
+            or not any(p.endswith(".safetensors") for p in files)):
+        raise ValueError("invalid independent judge model manifest")
+    actual = {p.relative_to(model_dir).as_posix() for p in model_dir.rglob("*") if p.is_file()}
+    if actual != set(files):
+        raise ValueError("judge model file set mismatch")
+    for name, digest in files.items():
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or file_digest(model_dir / name) != digest):
+            raise ValueError("judge model artifact digest mismatch")
+    return m
+
+
+def load_local_judge(model_dir):
+    import torch
+    import transformers
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    torch.set_num_threads(2)
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir, local_files_only=True, trust_remote_code=False, use_safetensors=True).to("cpu").eval()
+    if model.config.is_encoder_decoder or not tok.chat_template:
+        raise ValueError("judge must be an independent causal chat model")
+
+    def encode(prompt):
+        return tok.apply_chat_template([{"role": "user", "content": prompt}],
+                                       tokenize=True, add_generation_prompt=True,
+                                       return_dict=True, return_tensors="pt")
+
+    def count(prompt):
+        return int(encode(prompt)["input_ids"].shape[-1])
+
+    def judge(prompt, limit):
+        inputs = encode(prompt)
+        n = int(inputs["input_ids"].shape[-1])
+        with torch.inference_mode():
+            out = model.generate(**inputs, max_new_tokens=limit, do_sample=False,
+                                 num_beams=1, pad_token_id=tok.pad_token_id
+                                 if tok.pad_token_id is not None else tok.eos_token_id)
+        suffix = out[0, n:]
+        return tok.decode(suffix, skip_special_tokens=True), n, int(suffix.numel())
+
+    return judge, count, {"torch": str(torch.__version__), "transformers": transformers.__version__}
+
+
+def calibrate(judge, count, limits):
+    """Use the exact production-of-receipts rubric; reserve calibration budget."""
+    rows, cases, captured, questions, refs = [], [], {}, {}, {}
+    arm = "compact_native"
+    for i, (q, ref, pred, abstain, _) in enumerate(CALIBRATION):
+        cid = f"synthetic-{i}"
+        rows.append(dict(case_id=cid, arms={
+            a: {"status": "hypothesis" if a == arm else "no_plan"} for a in cap.ARMS}))
+        cases.append(dict(case_id=cid, category="single-session-user", is_abstention=abstain))
+        captured[cid, arm] = pred
+        questions[cid], refs[cid] = q, ref
+    plan = cap.plan_local_semantic_judge(
+        {"rows": rows}, {"cases": cases}, captured, questions, refs, count, **limits)
+    used_input = sum(x[3] for x in plan)
+    reserved_output = len(plan) * limits["max_output_per_request"]
+    remaining = {**limits, "max_calls": limits["max_calls"] - len(plan),
+                 "max_input_tokens": limits["max_input_tokens"] - used_input,
+                 "max_output_tokens": limits["max_output_tokens"] - reserved_output}
+    if any(remaining[k] <= 0 for k in ("max_calls", "max_input_tokens", "max_output_tokens")):
+        raise ValueError("no remaining judge budget after calibration")
+    actual_output = 0
+    for (_, _, prompt, n), (_, _, _, _, expected) in zip(plan, CALIBRATION, strict=True):
+        verdict, actual_input, output = judge(prompt, limits["max_output_per_request"])
+        if (not isinstance(verdict, str) or verdict.strip().casefold() != expected
+                or type(actual_input) is not int or actual_input != n
+                or type(output) is not int or not 0 < output <= limits["max_output_per_request"]):
+            raise ValueError("local judge synthetic calibration failed; no development scoring")
+        actual_output += output
+    return remaining, dict(cases=len(plan), correct=len(plan), input=used_input,
+                           output=actual_output, reserved_output=reserved_output)
+
+
+def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, output,
+              judge_model, judge_manifest, manifest_sha, **limits):
+    if observations.exists() or output.exists() or observations.resolve() == output.resolve():
+        raise ValueError("offline judge requires fresh distinct outputs")
+    metadata = verify_model_manifest(judge_model, judge_manifest, manifest_sha)
+    judge, count, runtime = load_local_judge(judge_model)
+    remaining, calibration = calibrate(judge, count, limits)
+    config = dict(manifest_sha=manifest_sha, model_id=metadata["model_id"],
+                  revision=metadata["revision"], runtime=runtime,
+                  adapter_sha=file_digest(Path(__file__)),
+                  rubric_sha=file_digest(Path(cap.__file__)),
+                  limits=limits, calibration=calibration,
+                  calibration_sha=hashlib.sha256(json.dumps(CALIBRATION).encode()).hexdigest())
+    config_sha = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    # No reference file is passed into the Reader. Private predictions never
+    # leave this process. Failed calibration cannot trigger a Reader run.
+    predictions, prediction_sha = cap.run(prepared, frozen, frozen_sha, reader_model,
+                                          observations, capture_predictions=True)
+    return cap.judge_development_local(
+        prepared, frozen, frozen_sha, observations, file_digest(observations),
+        data, output, predictions=predictions, prediction_sha=prediction_sha,
+        judge_config_sha=config_sha, judge=judge, count_tokens=count, **remaining)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("prepared", "frozen", "reader-model", "observations", "data", "output",
+                 "judge-model", "judge-manifest"):
+        p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--frozen-sha", required=True)
+    p.add_argument("--manifest-sha", required=True)
+    for name in ("max-calls", "max-input-tokens", "max-output-tokens",
+                 "max-input-per-request", "max-output-per-request"):
+        p.add_argument("--" + name, type=int, required=True)
+    run_local(**vars(p.parse_args()))
