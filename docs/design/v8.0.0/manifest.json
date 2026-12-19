@@ -15,7 +15,7 @@
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
     ".github/workflows/v8-e5-runtime.yml": "ecadba6bbc45e29f3cabc7f54cfcb0738d83aef0",
-    ".github/workflows/v8-evidence-reader.yml": "e82f463e160aee2753ba15e256591aa3bb41987b",
+    ".github/workflows/v8-evidence-reader.yml": "016e7ab5491f6537f954a96f5a52f850c803297a",
     ".github/workflows/v8-mandatory-plan-audit.yml": "68d6c4e4e6aa1e6bca1d5aac0212d80b750aab75",
     "docs/design/v8.0.0/r11_sqlite_history_probe.py": "b035e709b72a7a8e5a34ac073384149819f25094",
     "examples/v8_e5_recall.py": "d1b839d9b9b548323a1e1673a08709f61bcb8a03",
