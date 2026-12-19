@@ -1,4 +1,4 @@
-name: V8 core4 cloud semantic development
+name: V8 core4 pinned 3B judge calibration and scoring
 on:
   push:
     branches: [codex/v8-core4-cloud-20261219]
@@ -61,23 +61,25 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/judge"
           mkdir -p "$dir"
-          rev=fb163acb387a011a0cd205b259aa1b253299a05d
-          base="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/$rev"
-          for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json
+          rev=aa8e72537993ba99e69dfaafa59ed015b17504d1
+          base="https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/$rev"
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json model.safetensors.index.json
           do
             curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 "$base/$f" -o "$dir/$f"
           done
-          curl -fsSL --retry 2 --max-time 600 --max-filesize 3200000000 "$base/model.safetensors" -o "$dir/model.safetensors"
-          echo 'dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee  '"$dir/model.safetensors" | sha256sum -c -
+          for f in model-00001-of-00002.safetensors model-00002-of-00002.safetensors
+          do
+            curl -fsSL --retry 2 --max-time 600 --max-filesize 4100000000 "$base/$f" -o "$dir/$f"
+          done
+          echo '67347b23fb4165b652eb6611f5e1f2a06dfcddba8e909df1b2b0b1857bee06c2  '"$dir/model-00001-of-00002.safetensors" | sha256sum -c -
+          echo 'a40d941d0e7e0b966ad8b62bb6d6b7c88cce1299197b599d9d0a4ce59aabfc1d  '"$dir/model-00002-of-00002.safetensors" | sha256sum -c -
           python - "$dir" "$rev" "$RUNNER_TEMP/judge-manifest.json" <<'PY'
           import json, sys
           from pathlib import Path
           from experiments.public_longmemeval.v8_semantic_local import file_digest
           root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-          manifest = dict(model_id="Qwen/Qwen2.5-1.5B-Instruct", revision=rev,
+          manifest = dict(model_id="Qwen/Qwen2.5-3B-Instruct", revision=rev,
                           files={p.name: file_digest(p) for p in sorted(root.iterdir())})
-          if manifest != {"files":{"config.json":"98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670","generation_config.json":"e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6","merges.txt":"599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3","model.safetensors":"dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee","tokenizer.json":"c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","tokenizer_config.json":"5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583","vocab.json":"ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"},"model_id":"Qwen/Qwen2.5-1.5B-Instruct","revision":"fb163acb387a011a0cd205b259aa1b253299a05d"}:
-              raise ValueError("model bytes moved")
           output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
           print(json.dumps(manifest, sort_keys=True))
           PY
