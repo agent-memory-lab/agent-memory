@@ -8,6 +8,7 @@ import argparse
 from collections import Counter
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import random
 from time import perf_counter
@@ -118,6 +119,15 @@ def render(row, arm):
 
 def literal(value):
     return stable("literal/" + " ".join(value.casefold().split())) if value.strip() else None
+
+
+def reference_literal(value):
+    """Literal comparison only; never stringify structured labels or booleans."""
+    if isinstance(value, str):
+        return literal(value), "text"
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return literal(str(value)), "numeric"
+    return None, "unsupported"
 
 
 def observe(prompt, encode, generate):
@@ -263,7 +273,8 @@ def score(root, data, expected, flan_sha, qwen_sha):
         raw = truth[cid]
         abstain = "_abs" in raw["question_id"]
         gold = {} if abstain else label_spans(raw)
-        reference = literal(raw["answer"]) if gold else None
+        reference, reference_type = (reference_literal(raw["answer"]) if gold
+                                     else (None, "not_applicable"))
         if a["unavailable"] != b["unavailable"]:
             raise ValueError("time trace drift")
         visible = bool(gold) and not set(gold).intersection(a["unavailable"])
@@ -271,8 +282,14 @@ def score(root, data, expected, flan_sha, qwen_sha):
         for name, row in (("flan", a), ("qwen", b)):
             for arm, rec in row["arms"].items():
                 turns, full = coverage(rec["spans"], gold)
+                exact = int(bool(reference) and reference == rec["literal"])
                 m = dict(calls=rec["calls"], input=rec["input"], output=rec["output"],
-                         exact=int(bool(reference) and reference == rec["literal"]),
+                         exact=exact,
+                         exact_text=exact if reference_type == "text" else 0,
+                         exact_numeric=exact if reference_type == "numeric" else 0,
+                         comparable_text=int(bool(reference) and reference_type == "text"),
+                         comparable_numeric=int(bool(reference) and reference_type == "numeric"),
+                         noncomparable_answer=int(bool(gold) and not reference),
                          full=full, turns=turns, over_budget=int(rec["status"]=="over_budget"),
                          comparable=int(bool(reference)), false_proposal=int(abstain and rec["status"]=="hypothesis"),
                          answerable_abstain=int(not abstain and rec["status"]=="abstain"),
@@ -294,7 +311,7 @@ def score(root, data, expected, flan_sha, qwen_sha):
                 if x["calls"] and y["calls"]:
                     comparisons[arm]["common"].append(diff)
         cases.append(dict(case_id=cid, category=raw["question_type"], abstain=abstain,
-                          visible=visible, arms=results))
+                          visible=visible, reference_type=reference_type, arms=results))
     paired_report = {arm: {k: paired(v) for k, v in groups.items()}
                      for arm, groups in comparisons.items()}
     for key, total in totals.items():
@@ -303,7 +320,8 @@ def score(root, data, expected, flan_sha, qwen_sha):
     dev.write_new(root / "capacity-score.json", dict(cases=cases, totals=totals,
                   paired=paired_report, source=PAST, blind_sha=expected, flan_sha=flan_sha,
                   qwen_sha=qwen_sha, answer_accuracy=None, citation_entailment=None,
-                  scope="development only; model-specific exact input cap; literal diagnostic"))
+                  scope="development only; model-specific exact input cap; literal diagnostic; "
+                        "numeric scalar labels counted separately from text"))
     print(json.dumps(dict(totals=totals, paired=paired_report), sort_keys=True))
 
 

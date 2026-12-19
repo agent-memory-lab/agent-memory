@@ -1,7 +1,7 @@
 import unittest
 
 from experiments.public_longmemeval.v8_asof_reader_capacity import (
-    frozen_arms, observe, paired, render,
+    frozen_arms, literal, observe, paired, reference_literal, render,
 )
 
 
@@ -48,6 +48,17 @@ class AsOfReaderCapacityTests(unittest.TestCase):
             self.assertEqual(r["required"], n)
         self.assertEqual(calls, ["ids"])
         self.assertEqual(observe(None, None, None)["status"], "no_plan")
+
+    def test_reference_literal_numeric_and_text_denominators(self):
+        for value, expected in ((3, "3"), (0, "0"), (-2, "-2"), (2.5, "2.5")):
+            with self.subTest(value=value):
+                self.assertEqual(reference_literal(value), (literal(expected), "numeric"))
+        self.assertEqual(reference_literal(" THREE  Tickets "), (literal("three tickets"), "text"))
+        self.assertNotEqual(reference_literal(3)[0], literal("three"))
+        self.assertEqual(reference_literal(" "), (None, "text"))
+        for value in (True, False, None, [], {}, float("inf"), float("nan")):
+            with self.subTest(value=value):
+                self.assertEqual(reference_literal(value), (None, "unsupported"))
 
     def test_pairing_not_independent_means(self):
         self.assertEqual(paired([1, 0, -1])["delta"], 0)

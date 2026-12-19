@@ -13,7 +13,7 @@ jobs:
   replay:
     if: github.repository == 'agent-memory-lab/agent-memory'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       PYTHONPATH: src
       HF_HUB_OFFLINE: '1'
@@ -93,6 +93,15 @@ jobs:
             echo "$name=$(sha256sum "$RUNNER_TEMP/$name.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           done
           rm -f "$RUNNER_TEMP/reader-inputs.json"
+      - name: Preserve frozen answer traces before scoring
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-asof-reader-capacity-frozen
+          path: |
+            ${{ runner.temp }}/flan.json
+            ${{ runner.temp }}/qwen.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Score only after both traces freeze
         env:
           BLIND: ${{ steps.prepare.outputs.digest }}
