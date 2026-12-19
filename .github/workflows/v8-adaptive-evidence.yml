@@ -1,0 +1,75 @@
+name: V8 adaptive evidence Qwen replay
+on:
+  push:
+    branches: [codex/v8-adaptive-evidence-20261219]
+    paths: [.github/workflows/v8-adaptive-evidence.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-adaptive-evidence-20261219
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install pinned CPU runtime
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+      - name: Recover the completed frozen development trace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17297480630/zip > "$RUNNER_TEMP/frozen.zip"
+          echo '354b510539d56b6e08d1033023d7900dab89ee317f325e27c7c16f64b9e1fe76  '"$RUNNER_TEMP/frozen.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/frozen.zip" trace.json > "$RUNNER_TEMP/trace.json"
+          unzip -p "$RUNNER_TEMP/frozen.zip" capacity-trace.json > "$RUNNER_TEMP/capacity-trace.json"
+      - name: Rebuild the same development-only inventory
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Fetch pinned offline Qwen Reader
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/qwen"
+          mkdir -p "$dir"
+          rev=fb163acb387a011a0cd205b259aa1b253299a05d
+          base="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/$rev"
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json merges.txt vocab.json
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 "$base/$f" -o "$dir/$f"
+          done
+          curl -fsSL --retry 2 --max-time 600 --max-filesize 3200000000 "$base/model.safetensors" -o "$dir/model.safetensors"
+          echo 'dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee  '"$dir/model.safetensors" | sha256sum -c -
+          echo '{"files":{"config.json":"98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670","generation_config.json":"e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6","merges.txt":"599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3","model.safetensors":"dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee","tokenizer.json":"c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","tokenizer_config.json":"5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583","vocab.json":"ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"},"model_id":"Qwen/Qwen2.5-1.5B-Instruct","revision":"fb163acb387a011a0cd205b259aa1b253299a05d"}' > "$RUNNER_TEMP/pins.json"
+      - name: Replay frozen development evidence and score only after answers freeze
+        run: |
+          python -m experiments.public_longmemeval.v8_qwen_handoff_probe "$RUNNER_TEMP" "$RUNNER_TEMP/qwen" \
+            experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-adaptive-reader
+          path: |
+            ${{ runner.temp }}/blind.json
+            ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          retention-days: 14
