@@ -1,4 +1,4 @@
-name: V8 native paired MiniLM replay
+name: V8 native MiniLM adaptive timing
 on:
   push:
     branches: [codex/v8-native-adaptive-20261219]
@@ -52,32 +52,26 @@ jobs:
           python -m experiments.public_longmemeval.v8_native_handoff_probe prepare "$RUNNER_TEMP"
           rm -rf "$RUNNER_TEMP/prepared"
           rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
-      - name: Freeze paired MiniLM calls before opening the historical control or labels
+      - name: Measure native guarded request with three planning policies
         id: freeze
         run: |
-          python -m experiments.public_longmemeval.v8_native_handoff_probe freeze "$RUNNER_TEMP"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/native-plans.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          python -m experiments.public_longmemeval.v8_handoff_timing run "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/timing.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           rm -f "$RUNNER_TEMP/blind.json"
-      - name: Recover the completed frozen development trace
+      - name: Recover immutable control after all dispatches
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17297480630/zip > "$RUNNER_TEMP/frozen.zip"
-          echo '354b510539d56b6e08d1033023d7900dab89ee317f325e27c7c16f64b9e1fe76  '"$RUNNER_TEMP/frozen.zip" | sha256sum -c -
-          unzip -p "$RUNNER_TEMP/frozen.zip" trace.json > "$RUNNER_TEMP/trace.json"
-      - name: Verify the exact baseline and score the frozen development cohort
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17308974465/zip > "$RUNNER_TEMP/native.zip"
+          echo '80c6a5b011cbb843084578df47be5581dcfb73a90983aa8024453c871b267f7e  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/native.zip" native-plans.json > "$RUNNER_TEMP/native-plans.json"
+      - name: Require 150 identical decisions and receipts
         env:
           DIGEST: ${{ steps.freeze.outputs.digest }}
-        run: |
-          python -m experiments.public_longmemeval.download_full
-          python -m experiments.public_longmemeval.v8_native_handoff_probe score "$RUNNER_TEMP" \
-            experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$DIGEST"
+        run: python -m experiments.public_longmemeval.v8_handoff_timing verify "$RUNNER_TEMP" "$DIGEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: v8-native-paired
-          path: |
-            ${{ runner.temp }}/native-plans.json
-            ${{ runner.temp }}/native-score.json
+          name: v8-native-timing
+          path: ${{ runner.temp }}/timing.json
           if-no-files-found: error
           retention-days: 14
