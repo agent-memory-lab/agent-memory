@@ -180,7 +180,7 @@
     "tests/test_v8_postgres_restore.py": "c4cb400eb66f8daa6f9fac0a2b203f0a3d754961",
     "tests/test_v8_premise_discovery.py": "3db3221f9cebee69baec19eba763ec17166711f0",
     "tests/test_v8_question_refresh.py": "5c1a56114ec8c3db14eb61b90e44ad71fa16db95",
-    "tests/test_v8_reader_capacity.py": "ff9545506ed2f5278061561f0468de2746e6867e",
+    "tests/test_v8_reader_capacity.py": "7579904a66bead92e95c90c3ca7e64c423c919e5",
     "tests/test_v8_reader_probe_observations.py": "8300c70c833267b8727bd1234606e04149bdaf94",
     "tests/test_v8_registered_date_binding.py": "37fc67a8b3dddbae3894055025cf719664b765f0",
     "tests/test_v8_registered_source_origin.py": "e243bf0d78c698d5407d3f0726640de0883ef98f",
