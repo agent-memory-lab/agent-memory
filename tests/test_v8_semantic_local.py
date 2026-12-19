@@ -138,3 +138,14 @@ def test_gguf_manifest_isolated_and_template(tmp_path):
     model.write_bytes(b"changed")
     with pytest.raises(ValueError, match="artifact digest mismatch"):
         local.verify_model_manifest(root, manifest, digest, backend="gguf")
+
+
+def test_phi4_official_template_keeps_rubric_and_rejects_control_tokens():
+    assert local.gguf_prompt("payload", "phi4-chat-v1") == (
+        "<|im_start|>system<|im_sep|>" + local.JUDGE_SYSTEM + "<|im_end|>"
+        "<|im_start|>user<|im_sep|>payload<|im_end|>"
+        "<|im_start|>assistant<|im_sep|>")
+    with pytest.raises(ValueError, match="reserved control token"):
+        local.gguf_prompt("<|im_sep|>", "phi4-chat-v1")
+    with pytest.raises(ValueError, match="unsupported"):
+        local.gguf_prompt("payload", "unknown")

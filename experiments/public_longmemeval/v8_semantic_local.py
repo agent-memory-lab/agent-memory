@@ -120,16 +120,23 @@ def load_local_judge(model_dir):
     return judge, count, {"torch": str(torch.__version__), "transformers": transformers.__version__}
 
 
-def gguf_prompt(prompt):
-    """Qwen3 official two-message template, explicitly non-thinking."""
-    if any(tag in prompt for tag in ("<|im_start|>", "<|im_end|>")):
+def gguf_prompt(prompt, template="qwen3-nonthinking-v1"):
+    """Use a pinned model family's own two-message template."""
+    if any(tag in prompt for tag in ("<|im_start|>", "<|im_end|>", "<|im_sep|>")):
         raise ValueError("reserved control token in judge data")
+    if template == "phi4-chat-v1":
+        # microsoft/phi-4 tokenizer_config at c44dab7: no extra newlines or BOS.
+        return ("<|im_start|>system<|im_sep|>" + JUDGE_SYSTEM + "<|im_end|>"
+                + "<|im_start|>user<|im_sep|>" + prompt + "<|im_end|>"
+                + "<|im_start|>assistant<|im_sep|>")
+    if template != "qwen3-nonthinking-v1":
+        raise ValueError("unsupported GGUF judge template")
     return ("<|im_start|>system\n" + JUDGE_SYSTEM + "<|im_end|>\n"
             + "<|im_start|>user\n" + prompt + "<|im_end|>\n"
             + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-def load_gguf_judge(model_dir):
+def load_gguf_judge(model_dir, *, template="qwen3-nonthinking-v1"):
     import llama_cpp
 
     files = list(model_dir.glob("*.gguf"))
@@ -138,7 +145,8 @@ def load_gguf_judge(model_dir):
     model = llama_cpp.Llama(model_path=str(files[0]), n_ctx=2112, n_batch=128,
                             n_ubatch=128, n_threads=4, n_threads_batch=4,
                             n_gpu_layers=0, logits_all=True, verbose=False, seed=20261219)
-    if model.metadata.get("general.architecture") != "qwen3":
+    expected_arch = {"qwen3-nonthinking-v1": "qwen3", "phi4-chat-v1": "phi3"}
+    if template not in expected_arch or model.metadata.get("general.architecture") != expected_arch[template]:
         raise ValueError("unsupported GGUF judge template")
     labels = ("correct", "incorrect")
     choices = [model.tokenize(x.encode(), add_bos=False, special=False) for x in labels]
@@ -149,7 +157,7 @@ def load_gguf_judge(model_dir):
         raise ValueError("class token roundtrip failed")
 
     def encode(prompt):
-        return model.tokenize(gguf_prompt(prompt).encode(), add_bos=False, special=True)
+        return model.tokenize(gguf_prompt(prompt, template).encode(), add_bos=False, special=True)
 
     def count(prompt):
         return len(encode(prompt))
@@ -167,8 +175,9 @@ def load_gguf_judge(model_dir):
         return labels[int(logits[1] > logits[0])], n, 1
 
     return judge, count, {"llama_cpp": str(llama_cpp.__version__),
-                          "template": "qwen3-nonthinking-v1", "threads": 4,
-                          "context": 2112, "quantization": "Q6_K"}
+                          "template": template, "threads": 4,
+                          "context": 2112, "quantization": (
+                              "Q4_K" if template == "phi4-chat-v1" else "Q6_K")}
 
 
 def calibrate(judge, count, limits):
@@ -221,8 +230,12 @@ def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, ou
         raise ValueError("offline judge requires fresh distinct outputs")
     metadata = verify_model_manifest(judge_model, judge_manifest, manifest_sha,
                                      backend=judge_backend)
-    loader = load_gguf_judge if judge_backend == "gguf" else load_local_judge
-    judge, count, runtime = loader(judge_model)
+    if judge_backend == "gguf":
+        template = ("phi4-chat-v1" if metadata["model_id"] == "microsoft/phi-4-gguf"
+                    else "qwen3-nonthinking-v1")
+        judge, count, runtime = load_gguf_judge(judge_model, template=template)
+    else:
+        judge, count, runtime = load_local_judge(judge_model)
     remaining, calibration = calibrate(judge, count, limits)
     config = dict(manifest_sha=manifest_sha, model_id=metadata["model_id"],
                   revision=metadata["revision"], runtime=runtime, backend=judge_backend,

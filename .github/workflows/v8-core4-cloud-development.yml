@@ -1,4 +1,4 @@
-name: V8 core4 pinned 8B GGUF judge calibration and scoring
+name: V8 core4 pinned Phi-4 GGUF judge calibration and scoring
 on:
   push:
     branches: [codex/v8-core4-cloud-20261219]
@@ -30,8 +30,8 @@ jobs:
           python-version: '3.13'
       - name: Install CPU dependencies and fetch pinned public reader
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
-          python -m pip install transformers==4.53.2 sentencepiece==0.2.1 pytest==8.4.2
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --no-cache-dir transformers==4.53.2 sentencepiece==0.2.1 pytest==8.4.2
           CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
           python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
           reader="$RUNNER_TEMP/reader"
@@ -58,22 +58,24 @@ jobs:
           python -m experiments.public_longmemeval.public_retrieval prepare \
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
             --output "$RUNNER_TEMP/prepared"
-      - name: Acquire pinned independent 8B Q6_K judge
+      - name: Acquire pinned independent Phi-4 Q4_K judge
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/judge"
           mkdir -p "$dir"
-          rev=7c41481f57cb95916b40956ab2f0b139b296d974
-          f=Qwen3-8B-Q6_K.gguf
-          curl -fsSL --retry 2 --max-time 900 --max-filesize 6800000000 \
-            "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/$rev/$f" -o "$dir/$f"
-          echo 'cb042ccd76795a8830d6be6bd4165245847cc68e41797b13bd61aed4c2cfbce6  '"$dir/$f" | sha256sum -c -
+          rev=daa3910273fc8789e8cfa4c1cafe3a94f894ea4e
+          f=phi-4-Q4_K.gguf
+          # Refuse the large download unless there is sufficient free disk.
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 11000000
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 9200000000 \
+            "https://huggingface.co/microsoft/phi-4-gguf/resolve/$rev/$f" -o "$dir/$f"
+          echo '5652b9be0ea4ae2842130d04fe31bc869fcb99a2b7106c53b4e754a343fd688f  '"$dir/$f" | sha256sum -c -
           python - "$dir" "$rev" "$RUNNER_TEMP/judge-manifest.json" <<'PY'
           import json, sys
           from pathlib import Path
           from experiments.public_longmemeval.v8_semantic_local import file_digest
           root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-          manifest = dict(model_id="Qwen/Qwen3-8B-GGUF", revision=rev,
+          manifest = dict(model_id="microsoft/phi-4-gguf", revision=rev,
                           files={p.name: file_digest(p) for p in sorted(root.iterdir())})
           output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
           print(json.dumps(manifest, sort_keys=True))
