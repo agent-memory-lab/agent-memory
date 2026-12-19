@@ -7,6 +7,7 @@ not a substitute for independent human/official judge validation.
 import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 from . import v8_reader_capacity as cap
@@ -142,10 +143,16 @@ def run_local(prepared, frozen, frozen_sha, reader_model, observations, data, ou
     # leave this process. Failed calibration cannot trigger a Reader run.
     predictions, prediction_sha = cap.run(prepared, frozen, frozen_sha, reader_model,
                                           observations, capture_predictions=True)
-    return cap.judge_development_local(
-        prepared, frozen, frozen_sha, observations, file_digest(observations),
-        data, output, predictions=predictions, prediction_sha=prediction_sha,
-        judge_config_sha=config_sha, judge=judge, count_tokens=count, **remaining)
+    with tempfile.TemporaryDirectory() as root:
+        report = cap.judge_development_local(
+            prepared, frozen, frozen_sha, observations, file_digest(observations),
+            data, Path(root) / "semantic.json", predictions=predictions,
+            prediction_sha=prediction_sha, judge_config_sha=config_sha,
+            judge=judge, count_tokens=count, **remaining)
+    report["offline_judge_config"] = config
+    report["calibration_scope"] = "synthetic smoke gate; not human or official judge validation"
+    cap.dev.write_new(output, report)
+    return report
 
 
 if __name__ == "__main__":
