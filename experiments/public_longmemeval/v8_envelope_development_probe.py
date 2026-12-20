@@ -1,4 +1,4 @@
-"""Development-only fixed-pool evidence-envelope ablation, no model dispatch.
+"""Development-only fixed-pool evidence-envelope / primary-compaction ablation.
 
 Compare two intermediate packing envelopes with an identical ranked source pool
 and real FLAN Reader rendering/Tokenizer. Labels enter only the frozen scorer.
@@ -20,7 +20,13 @@ from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
 from agent_memory.retrieval.delivery_guard import require_validated_delivery, snapshot_delivery_bundle
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
-from agent_memory.retrieval.premise_discovery import ranked_evidence
+from agent_memory.retrieval.analyzer import query_content_anchors
+from agent_memory.retrieval.coverage_plan import _term_key
+from agent_memory.retrieval.minimum_evidence import minimum_evidence
+from agent_memory.retrieval.premise_discovery import (
+    _context_interval, _update_interval, ranked_evidence,
+)
+from .v8_mandatory_plan_audit import split_update
 from examples.v8_evidence_answer import REVISION
 from . import development_retrieval as dev
 from .public_retrieval import DATASET_SHA256, sha, stable
@@ -29,10 +35,10 @@ from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-envelope-development/1"
+SCHEMA = "v8-envelope-development/2"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
-ARMS = ("ordinary", "envelope")
+ARMS = ("ordinary", "envelope", "primary_compact")
 
 
 def development_ids():
@@ -92,6 +98,54 @@ def bind(tokenizer):
     return runtime, runtime.bind(route), count_text
 
 
+def primary_compact_plan(question, bundle, diagnostic, packet):
+    """Diagnostic only. Preserve every detected update interval and primary ID.
+
+    The alternative drops only gaps between detected primary spans. Missing
+    implicit antecedents remain possible, so no Reader dispatch is authorized.
+    Never relax dependent_all, substitute another primary or drop an update.
+    """
+    if diagnostic["branch"] != "mandatory_update" or packet.status != "over_budget":
+        return None, ()
+    rows = bundle.relevant_memories
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    if set(updates) != set(diagnostic["update_ids"]):
+        raise ValueError("update set changed")
+    primary = next((m for m in rows if m.id in diagnostic["initial_ids"]), rows[0])
+    if primary.id in updates:
+        return None, ()
+    anchor = _context_interval(primary, terms)
+    compact = split_update(primary, anchor, terms)
+    if (len(compact) < 2 or sum(r.span.end - r.span.start for r in compact)
+            >= anchor.span.end - anchor.span.start or len(compact) + len(updates) > DEPTH):
+        return None, ()
+    if {r.source_id for r in compact} != {primary.id}:
+        raise ValueError("primary substituted")
+    if set(diagnostic["mandatory_ids"]) != set(updates) | {primary.id}:
+        raise ValueError("mandatory source set changed")
+    refs = tuple(updates.values())
+    # One premise per immutable update; one primary premise with exact
+    # contiguous or fragmented alternatives. No update may be omitted.
+    premises = tuple(((ref,),) for ref in refs) + (((anchor,), compact),)
+    return premises, refs
+
+
+def require_primary_and_updates(packet, premises, updates):
+    if packet.status != "covered":
+        return
+    citations = packet.citations
+    def contains(ref):
+        return any(r.source_id == ref.source_id and r.revision == ref.revision
+                   and r.source_chars == ref.source_chars
+                   and r.span.start <= ref.span.start and r.span.end >= ref.span.end
+                   for r in citations)
+    if not all(contains(ref) for ref in updates):
+        raise ValueError("mandatory update interval lost")
+    if not any(all(contains(ref) for ref in option) for option in premises[-1]):
+        raise ValueError("primary alternative incomplete")
+
+
 async def replay(db, query, record, reader, count_text, ranker):
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
@@ -111,7 +165,7 @@ async def replay(db, query, record, reader, count_text, ranker):
         require_validated_delivery(original)
         ordinary_ids = [m.id for m in original.relevant_memories]
         for arm in ARMS:
-            pipe.arm = arm
+            pipe.arm = "envelope" if arm == "primary_compact" else arm
             # Observe the same actual runtime handoff before the public API call.
             q, bundle, _ = await memory._evidence_candidates(question)
             require_validated_delivery(bundle)
@@ -121,7 +175,7 @@ async def replay(db, query, record, reader, count_text, ranker):
                 raise ValueError("guarded source body changed")
             if not set(guarded) <= set(packed) <= eligible.keys():
                 raise ValueError("non-subset packing transition")
-            if arm == "envelope" and set(packed) != eligible.keys():
+            if arm != "ordinary" and set(packed) != eligible.keys():
                 raise ValueError("expanded envelope unexpectedly lost an eligible source")
             diagnostics = {}
             expected = ranked_evidence(
@@ -133,6 +187,28 @@ async def replay(db, query, record, reader, count_text, ranker):
             elapsed = round(1000 * (perf_counter() - start), 3)
             if packet != expected or pipe.last != packed:
                 raise ValueError("public evidence preparation differs from observed native path")
+            compact_attempted = False
+            if arm == "primary_compact":
+                premises, updates = primary_compact_plan(
+                    question, snapshot_delivery_bundle(bundle), diagnostics, packet)
+                if premises:
+                    compact_attempted = True
+                    start = perf_counter()
+                    alternative = await memory.prepare_evidence(
+                        question, premises, reader=reader, input_budget=BUDGET,
+                        item_limit=DEPTH)
+                    elapsed += round(1000 * (perf_counter() - start), 3)
+                    direct = minimum_evidence(
+                        snapshot_delivery_bundle(bundle), question, premises,
+                        count_input=reader.evidence_counter(q, BUDGET),
+                        input_budget=BUDGET, item_limit=DEPTH)
+                    if alternative != direct or pipe.last != packed:
+                        raise ValueError("compact plan differs from guarded selection")
+                    require_primary_and_updates(alternative, premises, updates)
+                    if alternative.status == "covered":
+                        from dataclasses import replace
+                        # Host declaration is an experiment, not semantic proof.
+                        packet = replace(alternative, status="partial")
             spans = coordinates(packet.citations)
             if spans:
                 rendered = ExtractiveEvidenceReader.render(packet.prompt)
@@ -149,7 +225,8 @@ async def replay(db, query, record, reader, count_text, ranker):
                 raise ValueError("empty packet contains input")
             trace[arm] = dict(packed=packed, guarded=guarded, status=packet.status,
                               branch=diagnostics["branch"], spans=spans,
-                              tokens=packet.input_tokens or 0, ms=elapsed)
+                              tokens=packet.input_tokens or 0, ms=elapsed,
+                              compact_attempted=compact_attempted)
         after = await memory.recall(question)
         require_validated_delivery(after)
         if [m.id for m in after.relevant_memories] != ordinary_ids:
@@ -218,6 +295,7 @@ def score(frozen, digest, data, output):
     by_case = {r["case_id"]: r for r in trace["rows"]}
     totals = {r: {a: Counter() for a in ARMS} for r in RANKERS}
     paired = {r: Counter() for r in RANKERS}
+    compact_paired = {r: Counter() for r in RANKERS}
     cases, unscored = [], 0
     for raw in json.loads(data.read_text()):
         key = "case-" + stable(raw["question_id"])[:24]
@@ -244,13 +322,22 @@ def score(frozen, digest, data, output):
                 lost=int(right["all_full"] < left["all_full"]),
                 full_turns_gained=max(right["full_turns"] - left["full_turns"], 0),
                 full_turns_lost=max(left["full_turns"] - right["full_turns"], 0))
+            compact = metrics["primary_compact"]
+            compact_paired[r].update(
+                attempted=int(pool["arms"]["primary_compact"]["compact_attempted"]),
+                packet_gained=max(compact["packet"] - right["packet"], 0),
+                packet_lost=max(right["packet"] - compact["packet"], 0),
+                gained=int(compact["all_full"] > right["all_full"]),
+                lost=int(compact["all_full"] < right["all_full"]),
+                full_turns_gained=max(compact["full_turns"] - right["full_turns"], 0),
+                full_turns_lost=max(right["full_turns"] - compact["full_turns"], 0))
             out[r] = metrics
         cases.append(dict(case_id=key, rankers=out))
     if by_case or len(cases) != 44 or unscored != 6:
         raise ValueError("development evaluation incomplete")
     dev.write_new(output, dict(schema=SCHEMA, trace_sha256=digest, scored=len(cases), unscored=unscored,
-                               totals=totals, paired=paired, cases=cases, qa_accuracy=None, model_calls=0))
-    print(json.dumps(dict(totals=totals, paired=paired), sort_keys=True))
+                               totals=totals, paired=paired, compact_paired=compact_paired, cases=cases, qa_accuracy=None, model_calls=0))
+    print(json.dumps(dict(totals=totals, paired=paired, compact_paired=compact_paired), sort_keys=True))
 
 
 def main():
