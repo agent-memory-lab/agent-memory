@@ -30,9 +30,16 @@ jobs:
           set -eu
           python -m experiments.public_longmemeval.v8_split_source_audit --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json > "$RUNNER_TEMP/split-audit.json"
           cat "$RUNNER_TEMP/split-audit.json"
+      - name: Evaluator-only evidence source overlap (no answers or per-case outputs)
+        run: |
+          set -eu
+          python -m experiments.public_longmemeval.v8_split_source_audit --evidence-label-audit --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json > "$RUNNER_TEMP/split-evidence-audit.json"
+          cat "$RUNNER_TEMP/split-evidence-audit.json"
       - uses: actions/upload-artifact@v4
         with:
           name: v8-split-source-audit
-          path: ${{ runner.temp }}/split-audit.json
+          path: |
+            ${{ runner.temp }}/split-audit.json
+            ${{ runner.temp }}/split-evidence-audit.json
           if-no-files-found: error
           retention-days: 7
