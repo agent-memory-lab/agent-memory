@@ -84,7 +84,8 @@ jobs:
           rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
           curl -fsSL --retry 2 --max-time 600 --max-filesize 400000000 "https://huggingface.co/google/flan-t5-small/resolve/$rev/model.safetensors" -o "$dir/model.safetensors"
           echo '495fa51e204676f1a857a9fc13c4c89f3f5ba9f480b898cebca02add25e6d749  '"$dir/model.safetensors" | sha256sum -c
-          curl -fsSL --retry 2 --max-time 120 "https://huggingface.co/google/flan-t5-small/resolve/$rev/generation_config.json" -o "$dir/generation_config.json"
+          # Historical control used generation defaults derived from config.json.
+          test ! -e "$dir/generation_config.json"
       - name: Execute original prompt and bounded source-removal diagnostics
         id: trial
         run: |
