@@ -32,7 +32,7 @@ jobs:
         run: |
           python -m unittest experiments.public_longmemeval.tests.test_v8_asof_reader_capacity experiments.public_longmemeval.tests.test_v8_asof_quote_packing
           python -m experiments.public_longmemeval.v8_gold_turn_reader self-test
-          python -m experiments.public_longmemeval.v8_question_first_probe self-test
+          python -m experiments.public_longmemeval.v8_question_first_probe self-test "$RUNNER_TEMP"
       - name: Install pinned CPU runtime
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
