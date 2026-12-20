@@ -1,0 +1,67 @@
+name: V8 independent NLI calibration diagnostic
+on:
+  push:
+    branches: [codex/v8-core4-cloud-20261219]
+    paths: [.github/workflows/v8-judge-nli-probe.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-core4-cloud-development-20261219
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test original contract and NLI verdict rule
+        run: |
+          python -m pip install --no-cache-dir pytest==8.4.2
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_judge_nli_probe --self-test
+      - name: Install pinned CPU runtime
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --no-cache-dir transformers==4.53.2 sentencepiece==0.2.1
+      - name: Acquire pinned public model and tokenizer
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nli"
+          mkdir -p "$dir"
+          rev=051133896da0ee0fa7074a5e36bde50b5d9443da
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 1200000
+          for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json added_tokens.json spm.model model.safetensors
+          do
+            curl -fsSL --retry 2 --max-time 600 --max-filesize 750000000 \
+              "https://huggingface.co/cross-encoder/nli-deberta-v3-base/resolve/$rev/$f" -o "$dir/$f"
+          done
+          echo 'd8148c6d49e0a7925134294c56326c71fe0ab1dc390e37355e00c7efbb488afa  '"$dir/model.safetensors" | sha256sum -c -
+          python - "$dir" "$rev" "$RUNNER_TEMP/nli-manifest.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from experiments.public_longmemeval.v8_semantic_local import file_digest
+          root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          manifest = dict(model_id="cross-encoder/nli-deberta-v3-base", revision=rev,
+                          files={p.name: file_digest(p) for p in sorted(root.iterdir())})
+          output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+          PY
+      - name: Run 36 synthetic cases only
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_judge_nli_probe \
+            --model-dir "$RUNNER_TEMP/nli" \
+            --manifest "$RUNNER_TEMP/nli-manifest.json" \
+            --manifest-sha "$(sha256sum "$RUNNER_TEMP/nli-manifest.json" | cut -d ' ' -f1)"
