@@ -105,6 +105,16 @@ class MCPRequestContext:
     scope: MemoryScope
     actor: str = "agent"
     can_erase: bool = False
+    can_archive_all: bool = False
+    shared_block_levels: frozenset[ScopeLevel] = frozenset()
+
+    def __post_init__(self) -> None:
+        if type(self.can_erase) is not bool or type(self.can_archive_all) is not bool:
+            raise ValueError("request permissions must be booleans")
+        if not isinstance(self.shared_block_levels, frozenset) or any(
+            not isinstance(level, ScopeLevel) for level in self.shared_block_levels
+        ):
+            raise ValueError("shared_block_levels requires a frozen set of scope levels")
 
 
 class MCPMemoryTools:
@@ -133,7 +143,7 @@ class MCPMemoryTools:
                 "Append an immutable event and derive trusted memory. " + scope_note,
                 {
                     "event_type": {"type": "string"},
-                    "content": {"type": "string"},
+                    "content": {"type": "string", "maxLength": 32_000},
                     "metadata": {"type": "object"},
                     "idempotency_key": {"type": "string"},
                     "source_uri": {"type": "string"},
@@ -144,9 +154,9 @@ class MCPMemoryTools:
                 "memory_retrieve",
                 "Retrieve a state-first, citation-backed memory bundle. " + scope_note,
                 {
-                    "text": {"type": "string"},
+                    "text": {"type": "string", "maxLength": 32_000},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "token_budget": {"type": "integer", "minimum": 64},
+                    "token_budget": {"type": "integer", "minimum": 64, "maximum": 65_536},
                     "valid_at": {
                         "type": "string", "format": "date-time",
                         "description": "Real-world effective time (timezone required).",
@@ -180,8 +190,9 @@ class MCPMemoryTools:
                 {
                     "block_id": {"type": "string"},
                     "title": {"type": "string"},
-                    "content": {"type": "string"},
-                    "event_ids": {"type": "array", "items": {"type": "string"}},
+                    "content": {"type": "string", "maxLength": 32_000},
+                    "event_ids": {"type": "array", "maxItems": 256,
+                                   "items": {"type": "string", "maxLength": 256}},
                     "source_claim_ids": {
                         "type": "array", "maxItems": 256,
                         "items": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -201,7 +212,7 @@ class MCPMemoryTools:
                 "memory_block_search",
                 "Search active memory blocks without loading unrelated memory. " + scope_note,
                 {
-                    "text": {"type": "string"},
+                    "text": {"type": "string", "maxLength": 32_000},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "channels": {
                         "type": "array",
@@ -238,7 +249,8 @@ class MCPMemoryTools:
                 "memory_forget",
                 "Archive memory or perform an authorized legal erase. " + scope_note,
                 {
-                    "memory_ids": {"type": "array", "items": {"type": "string"}},
+                    "memory_ids": {"type": "array", "maxItems": 256,
+                                   "items": {"type": "string", "maxLength": 256}},
                     "all_in_scope": {"type": "boolean"},
                     "mode": {"enum": [mode.value for mode in ForgetMode]},
                 },
@@ -424,7 +436,7 @@ class MCPMemoryTools:
         return tuple(enabled)
 
     def validate_tool_arguments(self, name: str, arguments: Mapping[str, Any]) -> None:
-        """Validate block/feedback JSON values before a transport can coerce them.
+        """Validate JSON values before a transport can coerce them.
 
         Keep this in the dependency-free contract so embedded and MCP clients
         reject the same malformed requests before any provider operation.
@@ -432,7 +444,7 @@ class MCPMemoryTools:
         if not (
             name.startswith("memory_block_")
             or name.startswith("memory_record_")
-            or name == "memory_feedback_status"
+            or name in {"memory_feedback_status", "memory_ingest", "memory_retrieve", "memory_forget"}
         ):
             return
         spec = next((tool for tool in self.list_tools() if tool["name"] == name), None)
@@ -446,6 +458,9 @@ class MCPMemoryTools:
         schema = spec["inputSchema"]
         properties = schema["properties"]
         required = set(schema["required"])
+        if name == "memory_retrieve":
+            # Preserve the explicit unsupported_capability error during dispatch.
+            properties = {"known_at": {"type": "string"}, "valid_at": {"type": "string"}, **properties}
         for field in sorted(set(arguments) - set(properties)):
             raise MCPToolError("unknown tool argument", field=field)
         for field in sorted(required - set(arguments)):
@@ -455,12 +470,21 @@ class MCPMemoryTools:
         nullable_optional = {
             "block_id", "record_id", "run_id", "bundle_id", "idempotency_key",
             "corrects_id", "evaluation_id", "termination_reason", "score",
-            "outcome_status", "channels",
+            "outcome_status", "channels", "source_uri", "known_at", "valid_at",
         }
         for field, value in arguments.items():
             if value is None and field not in required and field in nullable_optional:
                 continue
             self._validate_json_value(value, properties[field], field)
+            if field == "block_id" and not value.strip():
+                raise MCPToolError("block_id must be a non-empty string", field=field)
+            if field == "metadata" and name in {"memory_ingest", "memory_block_write"}:
+                try:
+                    size = len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                except (ValueError, TypeError, RecursionError) as error:
+                    raise MCPToolError("invalid metadata", field=field) from error
+                if size > 64_000:
+                    raise MCPToolError("metadata exceeds 64000 bytes", field=field)
 
     @classmethod
     def _validate_json_value(cls, value: Any, rule: Mapping[str, Any], field: str) -> None:
@@ -485,6 +509,10 @@ class MCPMemoryTools:
             raise MCPToolError(f"{field} is below its minimum", field=field)
         if "maximum" in rule and value > rule["maximum"]:
             raise MCPToolError(f"{field} exceeds its maximum", field=field)
+        if "maxLength" in rule and len(value) > rule["maxLength"]:
+            raise MCPToolError(f"{field} is too long", field=field)
+        if "maxItems" in rule and len(value) > rule["maxItems"]:
+            raise MCPToolError(f"{field} has too many entries", field=field)
         if kind == "array" and "items" in rule:
             for index, item in enumerate(value):
                 cls._validate_json_value(item, rule["items"], f"{field}[{index}]")
@@ -511,6 +539,10 @@ class MCPMemoryTools:
         arguments: Mapping[str, Any],
         context: MCPRequestContext,
     ) -> dict[str, Any]:
+        # Legacy embedded ingestion accepted a redundant tenant hint. Drop it
+        # before dispatch. The wire schema and raw transport validation stay strict.
+        if name == "memory_ingest" and isinstance(arguments, Mapping) and "tenant_id" in arguments:
+            arguments = {key: value for key, value in arguments.items() if key != "tenant_id"}
         native_read = name in {
             "memory_retrieve", "memory_get_state", "memory_block_read",
             "memory_block_search", "memory_feedback_status",
@@ -637,8 +669,12 @@ class MCPMemoryTools:
         if name == "memory_block_write":
             event_ids = self._string_list(arguments.get("event_ids"), "event_ids")
             scope_level = ScopeLevel(str(arguments.get("scope_level", ScopeLevel.SESSION)))
+            target = context.scope.project(scope_level)
+            if target != context.scope and scope_level not in context.shared_block_levels:
+                raise MCPToolError("shared block write requires a host grant",
+                                   code="permission_denied", field="scope_level")
             block_values: dict[str, Any] = {
-                "scope": context.scope.project(scope_level),
+                "scope": target,
                 "title": self._string(arguments, "title"),
                 "content": self._string(arguments, "content"),
                 "event_ids": event_ids,
@@ -688,11 +724,15 @@ class MCPMemoryTools:
             )
             if self._deletion_auditor is not None:
                 receipt = await self._deletion_auditor.forget(
-                    self._provider, request, actor=context.actor
+                    self._provider, request, actor=context.actor, block=True,
                 )
-                return self._audited_forget_payload(receipt)
-            result = await self._provider.forget(request)
-            return to_jsonable(result)
+                payload = self._audited_forget_payload(receipt)
+            else:
+                result = await self._provider.forget_block(context.scope, request.memory_ids[0], mode)
+                payload = to_jsonable(result)
+            # Missing, foreign and already-removed IDs share the same response.
+            payload["outcome"] = "applied" if payload["affected_artifacts"] else "not_applied"
+            return payload
 
         if name == "memory_propose":
             source_event_ids = arguments.get("source_event_ids")
@@ -735,6 +775,9 @@ class MCPMemoryTools:
                 raise MCPToolError("all_in_scope must be a boolean", field="all_in_scope")
             if bool(raw_ids) == all_in_scope:
                 raise MCPToolError("provide either memory_ids or all_in_scope=true, not both")
+            if all_in_scope and not (context.can_archive_all or context.can_erase):
+                raise MCPToolError("bulk archive requires an authorized request context",
+                                   code="permission_denied", field="all_in_scope")
             request = ForgetRequest(
                 scope=context.scope,
                 memory_ids=tuple(raw_ids),
