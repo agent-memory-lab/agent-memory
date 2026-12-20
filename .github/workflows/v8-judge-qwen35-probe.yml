@@ -1,0 +1,60 @@
+name: V8 independent Qwen3.5 calibration diagnostic
+on:
+  push:
+    branches: [codex/v8-core4-cloud-20261219]
+    paths: [.github/workflows/v8-judge-qwen35-probe.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-core4-cloud-development-20261219
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test original contract and pinned rubric
+        run: |
+          python -m pip install --no-cache-dir pytest==8.4.2
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_judge_qwen35_probe --self-test
+      - name: Install pinned CPU backend
+        run: |
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+      - name: Acquire and verify pinned public model
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 \
+            "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo 'cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  '"$dir/$f" | sha256sum -c -
+      - name: Run 48 synthetic cases only
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_judge_qwen35_probe \
+            --model-dir "$RUNNER_TEMP/qwen35" \
+            --output "$RUNNER_TEMP/qwen35-calibration.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-qwen35-judge-calibration
+          path: ${{ runner.temp }}/qwen35-calibration.json
+          if-no-files-found: error
+          retention-days: 7
