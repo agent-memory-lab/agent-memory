@@ -1,4 +1,4 @@
-name: V8 fixed-pool whole-turn priority ablation
+name: V8 span-preserving evidence completion ablation
 on:
   push:
     branches: [codex/v8-asof-reader-capacity-20261219]
@@ -86,7 +86,7 @@ jobs:
           echo '2f45ef8f29bbd929f064dc1201a3381bce18af7bfe3708944e13ba8ce9ed7963  '"$RUNNER_TEMP/prior-flan.zip" | sha256sum -c -
           unzip -p "$RUNNER_TEMP/prior-flan.zip" gold-flan.json > "$RUNNER_TEMP/gold-flan.json"
           rm -f "$RUNNER_TEMP/prior-flan.zip"
-      - name: Freeze blind plans and execute paired FLAN Reader
+      - name: Freeze span-preserving plans and execute paired FLAN Reader
         id: trial
         run: |
           set -euo pipefail
