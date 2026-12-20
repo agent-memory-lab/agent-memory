@@ -1,0 +1,38 @@
+name: V8 evaluator-only source overlap audit
+on:
+  push:
+    branches: [codex/v8-split-source-audit]
+    paths:
+      - experiments/public_longmemeval/v8_split_source_audit.py
+      - .github/workflows/v8-split-source-audit.yml
+permissions:
+  contents: read
+concurrency:
+  group: v8-split-source-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Synthetic boundary checks
+        run: python -m experiments.public_longmemeval.v8_split_source_audit --self-test
+      - name: Verify pinned public input
+        run: python -m experiments.public_longmemeval.download_full
+      - name: Aggregate-only source overlap
+        run: |
+          set -eu
+          python -m experiments.public_longmemeval.v8_split_source_audit --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json > "$RUNNER_TEMP/split-audit.json"
+          cat "$RUNNER_TEMP/split-audit.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v8-split-source-audit
+          path: ${{ runner.temp }}/split-audit.json
+          if-no-files-found: error
+          retention-days: 7
