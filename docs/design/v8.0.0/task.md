@@ -66,9 +66,9 @@
 | V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
 | V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
 | V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
-| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，待核对授权与回执 |
-
+| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，精确块授权及回执见 V8-25b2 |
 | V8-25b1 | 01 删除选择器 | 已合入 #61（0940a475），合入后 CI 另验 | [删除选择器及目标快照](phase-01-forget-selector.md)要求两类选择器互斥、严格布尔和不可变 ID 快照。双库真实路径、旧待办保护和调用方迁移须按新提交验收；跨范围块授权和回执见 [PR #62](https://github.com/agent-memory-lab/agent-memory/pull/62)。 |
+| V8-25b2 | 01 块授权与删除 | 旧基线双库及接口回归通过；R11 集成待验 | [精确分区、类型和审计](phase-01-block-authority.md)覆盖共享块授权、整域归档控制、零影响回执和输入边界。原批 13 个接口反例及 290 项回归通过；R11 同步后需重验完整 CI、历史备份及非块写入授权。 |
 
 ## 02—04　质量、成本与迁移
 
@@ -81,7 +81,7 @@
 | V8-07 | 03 | 待验收 | 长期问题按依赖失效，分开测原文、缓存、增量与仅刷新证明。纳入空范围、维护费用、撤权和过期发布。 |
 | V8-10 | 04 | 待实施 | 先回放，后分开测试技能、写入蒸馏、检索 GRPO 和动态记忆向量。越权动作不可选，版本可停用、删除后可重建。 |
 | V8-20 | 04 | 待实施 | 冻结历史对与无关变化对照。分别测成对记忆、成对行动、误翻转和净收益，按用户、任务族、时间和工具版本留出。 |
-| V8-09 | 02—04 | 待独立验收 | 同协议比较 BM25、Hindsight、Mem0、Graphiti 与强基线。记录 LongMemEval、LoCoMo、BEAM 两档原分、成本、P95。97% 和 60% 是目标。 |
+| V8-09 | 02—04 | 待独立验收 | 同协议比较 BM25、Hindsight、Mem0、Graphiti 与强基线。记录 LongMemEval、LoCoMo、BEAM 两档原分、成本、P95。内部目标为 LongMemEval、LoCoMo 各 97%，BEAM 1M ≥93%、10M ≥88%（分档原始平均分）。达标后仍须同协议独立验证领先性。 |
 
 ## 登记规则
 
@@ -154,3 +154,5 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · /7 真实负结果与 /8 紧凑协议对照（待验）
 
 /7 [真实工作流](https://github.com/agent-memory-lab/agent-memory/actions/runs/50187090893) 50题、31次生成、0有效提案：invalid_json 19（其中13触及48输出cap）、invalid_schema 10、empty_decoded 2；其余分类0。正式QA与蕴含仍为null。[常规CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/50187091024) 24/24成功（含core/postgres-live），双架构容器仍失败。/8 新增显式 CompactGenerativeEvidenceReader，格式为一行序号及短答（如 1,2: Friday）或 ABSTAIN，复用原生成适配器的预算、引用序号、用量、授权、终验和proposed语义；不猜测引用、不重试、不改变JSON或默认策略。固定同一256-token取证、同一FLAN-T5-small、512/48上限，同时运行抽取、JSON、紧凑三路，各自单调用且冻结后独立评分；分开记录两种生成失败分类、共同派发及用量。新增双库受控传输与SQLite三路坐标一致性回归。真实 /8 与完整CI待验，未使用450留出或新增付费API；紧凑模板与格式同时变化，不能单独归因于语法。回退本批五个源码文件及台账清单。
+
+2026-12-21：同步已合入 #73 与 #62 的基线 `9c3fcb35`。kernel.py 仅在不冲突的候选补查和原生终验位置叠加 #71 原有差异，保留精确块授权与删除回执。旧 #71 工程检查 24/24、Container 2/2 仅适用于旧 SHA；新组合的全部检查与真实开发集语义 QA 仍待验，不变更默认策略。
