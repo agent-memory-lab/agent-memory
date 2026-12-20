@@ -1,0 +1,123 @@
+name: V8 7B identical gold-turn Reader diagnostic
+on:
+  push:
+    branches: [codex/v8-asof-reader-capacity-20261219]
+    paths: [.github/workflows/v8-gold-turn-reader-7b.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-asof-reader-capacity-20261219
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PYTHONPATH: src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test cutoff and exact capacity
+        run: |
+          python -m unittest experiments.public_longmemeval.tests.test_v8_asof_reader_capacity experiments.public_longmemeval.tests.test_v8_asof_quote_packing
+          python -m experiments.public_longmemeval.v8_gold_turn_reader self-test
+          python -m experiments.public_longmemeval.v8_gold_turn_reader_7b self-test
+      - name: Install pinned CPU runtime
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+      - name: Recover immutable time-filtered evidence plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17314338697/zip > "$RUNNER_TEMP/past.zip"
+          echo '1192f544b1f77805ad9c1e6ed25822c26d1170f07320babc962ae1d85cd8b467  '"$RUNNER_TEMP/past.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/past.zip" past.json > "$RUNNER_TEMP/past.json"
+      - name: Rebuild pinned 50-case blind inputs and remove evaluator data
+        id: prepare
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+          python -m experiments.public_longmemeval.v8_asof_reader_capacity prepare "$RUNNER_TEMP"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/reader-inputs.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -f "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl" "$RUNNER_TEMP/prepared/split.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Fetch only original tokenizer snapshots and frozen 7B GGUF
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/flan"
+          mkdir -p "$dir"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$dir/revision"
+          for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 12000000 \
+              "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$dir/$f"
+          done
+          dir="$RUNNER_TEMP/qwen"
+          mkdir -p "$dir"
+          rev=aa8e72537993ba99e69dfaafa59ed015b17504d1
+          echo "$rev" > "$dir/revision"
+          base="https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/$rev"
+          for f in config.json tokenizer.json tokenizer_config.json merges.txt vocab.json
+          do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 12000000 "$base/$f" -o "$dir/$f"
+          done
+          dir="$RUNNER_TEMP/qwen7"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 6000000
+          rev=bb5d59e06d9551d752d08b292a50eb208b07ab1f
+          echo "$rev" > "$dir/revision"
+          for f in qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf
+          do
+            curl -fsSL --retry 2 --max-time 900 --max-filesize 4200000000 \
+              "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          done
+          echo 'dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db  '"$dir/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf" | sha256sum -c -
+          echo '539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a  '"$dir/qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf" | sha256sum -c -
+      - name: Restore and verify byte-identical development-only Gold input
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_gold_turn_reader freeze "$RUNNER_TEMP" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          echo 'b910eaa50551f817e9931395f8993e1915ceeba4c6a99b6eada7e2cef48f9af9  '"$RUNNER_TEMP/gold-reader-input.json" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/reader-inputs.json" "$RUNNER_TEMP/past.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Verify identical 3B token IDs and run only 39 new 7B calls
+        run: |
+          python -m experiments.public_longmemeval.v8_gold_turn_reader_7b run "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/gold-reader-input.json"
+      - name: Recover completed paired score and evaluate frozen new receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17342622472/zip > "$RUNNER_TEMP/gold-prior.zip"
+          echo '12fdf0a7ae84364e3c47a67a9ab92185f0f63954de1fda6584e96b01d53d284d  '"$RUNNER_TEMP/gold-prior.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/gold-prior.zip" gold-reader-score.json > "$RUNNER_TEMP/gold-reader-score.json"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_gold_turn_reader_7b score "$RUNNER_TEMP" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-gold-turn-7b-score
+          path: ${{ runner.temp }}/gold-7b-score.json
+          if-no-files-found: error
+          retention-days: 7
