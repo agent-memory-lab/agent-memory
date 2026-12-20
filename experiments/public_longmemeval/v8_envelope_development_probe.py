@@ -146,7 +146,7 @@ def require_primary_and_updates(packet, premises, updates):
         raise ValueError("primary alternative incomplete")
 
 
-async def replay(db, query, record, reader, count_text, ranker):
+async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
     question = query["question"]
@@ -164,7 +164,7 @@ async def replay(db, query, record, reader, count_text, ranker):
         original = await memory.recall(question)
         require_validated_delivery(original)
         ordinary_ids = [m.id for m in original.relevant_memories]
-        for arm in ARMS:
+        for arm in arms:
             pipe.arm = "envelope" if arm == "primary_compact" else arm
             # Observe the same actual runtime handoff before the public API call.
             q, bundle, _ = await memory._evidence_candidates(question)
