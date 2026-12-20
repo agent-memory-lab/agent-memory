@@ -1,0 +1,109 @@
+diff --git a/src/agent_memory/runtime.py b/src/agent_memory/runtime.py
+--- a/src/agent_memory/runtime.py
++++ b/src/agent_memory/runtime.py
+@@ -346,5 +346,5 @@
+         return await self._recall_query(query)
+ 
+-    async def _recall_query(self, query: MemoryQuery) -> MemoryBundle:
++    async def _recall_query(self, query: MemoryQuery, *, evidence_candidates: bool = False) -> MemoryBundle:
+         handles_fact = getattr(self._provider, "handles_fact_question", None)
+         if (self._recall_pipeline is None or query.valid_at is not None or query.known_at is not None
+@@ -354,5 +354,10 @@
+             async with self._serving_access():
+                 current_state = await self.state()
+-                bundle = await self._recall_pipeline.retrieve(query, current_state)
++                retrieve = self._recall_pipeline.retrieve
++                if evidence_candidates:
++                    evidence_retrieve = getattr(self._recall_pipeline, "retrieve_for_evidence", None)
++                    if callable(evidence_retrieve):
++                        retrieve = evidence_retrieve
++                bundle = await retrieve(query, current_state)
+                 if supports_pipeline_guard(self._provider):
+                     bundle = await self._provider.guard_pipeline_delivery(query, bundle)
+@@ -378,9 +383,9 @@
+                             token_budget=self.limits.max_context_tokens)
+         retrieve = getattr(self._provider, "retrieve_event_candidates", None)
+-        if self._recall_pipeline is None and callable(retrieve):
+-            bundle = await retrieve(query)
+-        else:
+-            bundle = await self._recall_query(query)
+-        return query, bundle, guard
++        if self._recall_pipeline is None and callable(retrieve):
++            bundle = await retrieve(query)
++        else:
++            bundle = await self._recall_query(query, evidence_candidates=True)
++        return query, bundle, guard
+ 
+     async def prepare_evidence(self, text: str, premises=None, *, reader, input_budget=None,
+diff --git a/src/agent_memory/retrieval/governed.py b/src/agent_memory/retrieval/governed.py
+--- a/src/agent_memory/retrieval/governed.py
++++ b/src/agent_memory/retrieval/governed.py
+@@ -75,7 +75,10 @@
+         pair_reranker: CompactPairReranker | None = None,
+         joint_focus: JointFocus | None = None,
+-        candidate_token_budget: int | None = None,
+-    ) -> None:
+-        validate_candidate_token_budget(candidate_token_budget)
++        candidate_token_budget: int | None = None,
++        evidence_bundle_budget: BundleBudget | None = None,
++    ) -> None:
++        validate_candidate_token_budget(candidate_token_budget)
++        if evidence_bundle_budget is not None and type(evidence_bundle_budget) is not BundleBudget:
++            raise TypeError("evidence_bundle_budget must be a BundleBudget")
+         if not isinstance(plugins, Sequence) or isinstance(plugins, (str, bytes)) or not plugins:
+             raise ValueError("plugins must contain at least one loaded retriever")
+@@ -87,5 +90,8 @@
+         self._orchestrator = orchestrator or ParallelRetrieverOrchestrator(max_results=100)
+         self._diversity_budget = diversity_budget or DiversityBudget()
+-        self._bundle_budget = bundle_budget or BundleBudget()
++        self._bundle_budget = bundle_budget or BundleBudget()
++        # Explicit trusted-host envelope for the intermediate evidence handoff.
++        # It never widens the original query or the ordinary recall budget.
++        self._evidence_bundle_budget = evidence_bundle_budget
+         self._capabilities = capabilities or MemoryCapabilities()
+         self._policy_version = policy_version
+@@ -101,10 +107,23 @@
+         return self._last_trace
+ 
+-    async def retrieve(
+-        self,
+-        query: MemoryQuery,
+-        current_state: Sequence[Claim],
+-    ) -> MemoryBundle:
+-        if query.valid_at is not None or query.known_at is not None:
++    async def retrieve(
++        self,
++        query: MemoryQuery,
++        current_state: Sequence[Claim],
++    ) -> MemoryBundle:
++        return await self._retrieve(query, current_state, self._bundle_budget)
++
++    async def retrieve_for_evidence(
++        self, query: MemoryQuery, current_state: Sequence[Claim],
++    ) -> MemoryBundle:
++        """Use a separate, explicitly authorized intermediate packing envelope."""
++        if self._evidence_bundle_budget is None:
++            return await self.retrieve(query, current_state)
++        return await self._retrieve(query, current_state, self._evidence_bundle_budget)
++
++    async def _retrieve(
++        self, query: MemoryQuery, current_state: Sequence[Claim], packing_budget: BundleBudget,
++    ) -> MemoryBundle:
++        if query.valid_at is not None or query.known_at is not None:
+             raise NotImplementedError(
+                 "historical governed recall requires a snapshot-aware governance resolver; "
+@@ -156,9 +175,9 @@
+             max_per_source_event=self._diversity_budget.max_per_source_event,
+         )
+-        bundle_budget = BundleBudget(
+-            max_items=min(query.limit, self._bundle_budget.max_items),
+-            max_characters=self._bundle_budget.max_characters,
+-            max_tokens=min(query.token_budget, self._bundle_budget.max_tokens),
+-        )
++        bundle_budget = BundleBudget(
++            max_items=min(query.limit, packing_budget.max_items),
++            max_characters=packing_budget.max_characters,
++            max_tokens=min(query.token_budget, packing_budget.max_tokens),
++        )
+         packed = pack_memory_bundle(
+             query.scope,

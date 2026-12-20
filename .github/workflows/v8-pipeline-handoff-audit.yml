@@ -22,6 +22,10 @@ jobs:
           ref: 1ccd34f5d31bdeba2e98b51c2b17d3c7cffca562
           path: candidate
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: audit
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.13'
@@ -34,7 +38,7 @@ jobs:
           cp candidate/tests/test_v8_candidate_budget.py work/tests/
           python -m pip install pytest==8.4.2 tokenizers==0.21.4
           curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 https://huggingface.co/google/flan-t5-small/resolve/0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab/tokenizer.json -o "$RUNNER_TEMP/tokenizer.json"
-          sha256sum "$RUNNER_TEMP/tokenizer.json"
+          echo "fe2ebbbbde2985be723e0ce18217853e4020c5e9d35bd07be2c27ab9d3ead57a  $RUNNER_TEMP/tokenizer.json" | sha256sum -c -
       - name: Fixed candidate admission versus intermediate bundle and exact Reader budget
         working-directory: work
         env:
@@ -137,9 +141,22 @@ jobs:
           PYTHONPATH: src:packages/local-models/src
         run: |
           python -m pytest -o addopts='' -q tests/test_v8_candidate_budget.py tests/test_v8_minimum_evidence.py
+      - name: Apply explicit evidence-envelope patch to the pinned composition
+        working-directory: work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+          TOKENIZERS_PARALLELISM: 'false'
+        run: |
+          git apply --check ../audit/experiments/public_longmemeval/v8_evidence_envelope.patch
+          git apply ../audit/experiments/public_longmemeval/v8_evidence_envelope.patch
+          python ../audit/experiments/public_longmemeval/v8_evidence_envelope_probe.py > "$RUNNER_TEMP/handoff-option.json"
+          cat "$RUNNER_TEMP/handoff-option.json"
+          python -m pytest -o addopts='' -q tests/test_v8_candidate_budget.py tests/test_v8_minimum_evidence.py tests/test_governed_recall_integration.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: v8-pipeline-handoff-audit
-          path: ${{ runner.temp }}/handoff.json
+          path: |
+            ${{ runner.temp }}/handoff.json
+            ${{ runner.temp }}/handoff-option.json
           if-no-files-found: error
           retention-days: 7
