@@ -1,0 +1,145 @@
+name: V8 governed pipeline handoff audit
+on:
+  push:
+    branches: [codex/v8-pipeline-handoff-audit]
+permissions:
+  contents: read
+concurrency:
+  group: v8-pipeline-handoff-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9747333ee5a0c7a545f5138d9816ab6b5e81e84b
+          path: work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1ccd34f5d31bdeba2e98b51c2b17d3c7cffca562
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Compose only the disjoint candidate runtime changes in an ephemeral checkout
+        run: |
+          set -eu
+          for f in adaptive.py governed.py retriever_plugin.py semantic.py sqlite_semantic.py; do
+            cp "candidate/src/agent_memory/retrieval/$f" "work/src/agent_memory/retrieval/$f"
+          done
+          cp candidate/tests/test_v8_candidate_budget.py work/tests/
+          python -m pip install pytest==8.4.2 tokenizers==0.21.4
+          curl -fsSL --retry 2 --max-time 120 --max-filesize 10000000 https://huggingface.co/google/flan-t5-small/resolve/0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab/tokenizer.json -o "$RUNNER_TEMP/tokenizer.json"
+          sha256sum "$RUNNER_TEMP/tokenizer.json"
+      - name: Fixed candidate admission versus intermediate bundle and exact Reader budget
+        working-directory: work
+        env:
+          PYTHONPATH: src
+          TOKENIZERS_PARALLELISM: 'false'
+        run: |
+          set -eu
+          python - <<'PY' > "$RUNNER_TEMP/handoff.json"
+          import asyncio
+          import json
+          import os
+          import tempfile
+          from pathlib import Path
+          from tokenizers import Tokenizer
+          from agent_memory import AgentMemory, MemoryScope, PluginContext, PluginKind, PluginLoader, PluginResourceLimits
+          from agent_memory.candidate_guard import GovernedCandidate
+          from agent_memory.model_execution import ModelRuntime
+          from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
+          from agent_memory.retrieval.bundle import BundleBudget
+          from agent_memory.retrieval.evidence import SourceEvidence
+          from agent_memory.retrieval.governed import GovernedRecallPipeline
+          from agent_memory.retrieval.retriever_plugin import register_sqlite_lexical_retriever
+          from agent_memory.sqlite import SQLiteMemoryRepository
+
+          SCOPE = MemoryScope("audit", session_id="handoff")
+          QUESTION = "When does Atlas open?"
+          PHRASE = "Atlas opens Friday, except holidays."
+          TEXT = PHRASE + " Administrative filing history." * 36
+          TOKENIZER = Tokenizer.from_file(str(Path(os.environ["RUNNER_TEMP"]) / "tokenizer.json"))
+
+          class Resolver:
+              def __init__(self):
+                  self.waves = []
+              async def resolve(self, scope, candidates):
+                  self.waves.append(tuple((c.item.id, c.item.text, c.item.metadata.get("source_revision")) for c in candidates))
+                  return tuple(GovernedCandidate(scope, c) for c in candidates)
+
+          async def forbidden(*args):
+              raise AssertionError("source-only preparation must not dispatch or authorize a model")
+
+          def bind():
+              b = ModelBinding(task="reader", endpoint="local", adapter_id="audit", adapter=forbidden,
+                               context_tokens=4096, max_output_tokens=64, count_mode="exact")
+              route = RouteRequest(task="reader", endpoint="local", authorized_ids={"audit"},
+                                   input_tokens=256, output_tokens=32, min_count_mode="exact")
+              rt = ModelRuntime(ModelRouter([b]), authorize=forbidden,
+                                count_input=lambda binding, args: len(TOKENIZER.encode(args[0], add_special_tokens=True).ids))
+              return rt, rt.bind(route)
+
+          async def run(db):
+              async with AgentMemory.local(db, scope=SCOPE) as memory:
+                  key = (await memory.remember(TEXT)).event_id
+              ref = SourceEvidence.from_quote(key, TEXT, PHRASE)
+              premises = (((ref,),),)
+              loader = PluginLoader(core_version="0.1.0")
+              register_sqlite_lexical_retriever(loader, SQLiteMemoryRepository(db))
+              try:
+                  await loader.load("scoped-lexical", PluginKind.RETRIEVER,
+                                    PluginContext(scope=SCOPE, resource_limits=PluginResourceLimits(max_candidates=32),
+                                                  request_id="handoff-audit"))
+                  rows, waves = {}, []
+                  for name, cap in (("narrow", 64), ("wide", 1200)):
+                      resolver = Resolver()
+                      pipeline = GovernedRecallPipeline(loader.loaded, resolver, candidate_token_budget=1024,
+                                                        bundle_budget=BundleBudget(max_tokens=cap))
+                      rt, reader = bind()
+                      async with AgentMemory.local(db, scope=SCOPE, recall_pipeline=pipeline) as memory:
+                          packet = await memory.prepare_evidence(QUESTION, premises, reader=reader, input_budget=256)
+                          trace = pipeline.last_trace
+                          assert trace is not None and resolver.waves
+                          waves.append(resolver.waves[0])
+                          rows[name] = dict(candidate_count=len(waves[-1]), target_admitted=any(c[0] == key for c in waves[-1]),
+                                            packed_count=trace.packing.included_count,
+                                            dropped_token_budget=trace.packing.dropped_token_budget,
+                                            status=packet.status, input_tokens=packet.input_tokens,
+                                            citations=len(packet.citations), model_calls=len(rt.receipts))
+                          assert not rt.receipts
+                          if name == "wide":
+                              assert packet.status == "covered" and packet.citations == (ref,)
+                              assert 0 < packet.input_tokens <= 256
+                              assert json.loads(packet.prompt)["evidence"][0]["text"] == PHRASE
+                              await memory.forget(memory_ids=[key], erase=True)
+                              erased = await memory.prepare_evidence(QUESTION, premises, reader=reader, input_budget=256)
+                              rows["after_erasure"] = dict(status=erased.status, citations=len(erased.citations))
+                              assert not erased.citations and not erased.prompt
+                  assert waves[0] == waves[1] and rows["wide"]["target_admitted"] and rows["narrow"]["target_admitted"]
+                  assert rows["narrow"]["status"] == "missing_premise" and rows["narrow"]["citations"] == 0
+                  assert rows["narrow"]["dropped_token_budget"] >= 1
+                  return dict(fixed_candidate_wave=True, budget=256, reader_template="canonical JSON, pinned FLAN tokenizer", arms=rows)
+              finally:
+                  await loader.close()
+
+          with tempfile.TemporaryDirectory() as root:
+              print(json.dumps(asyncio.run(run(Path(root) / "memory.db")), sort_keys=True))
+          PY
+          cat "$RUNNER_TEMP/handoff.json"
+      - name: Regress the two original focused test suites on the same composition
+        working-directory: work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+        run: |
+          python -m pytest -o addopts='' -q tests/test_v8_candidate_budget.py tests/test_v8_minimum_evidence.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-pipeline-handoff-audit
+          path: ${{ runner.temp }}/handoff.json
+          if-no-files-found: error
+          retention-days: 7
