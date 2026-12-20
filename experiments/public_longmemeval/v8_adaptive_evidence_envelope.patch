@@ -1,0 +1,101 @@
+diff --git a/src/agent_memory/retrieval/adaptive.py b/src/agent_memory/retrieval/adaptive.py
+--- a/src/agent_memory/retrieval/adaptive.py
++++ b/src/agent_memory/retrieval/adaptive.py
+@@ -180,8 +180,10 @@
+         self,
+         *,
+         needs: RetrievalNeeds | None = None,
+-        select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None = None,
+-    ) -> RecallPipeline:
++        select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None = None,
++        bundle_budget: BundleBudget | None = None,
++        evidence_bundle_budget: BundleBudget | None = None,
++    ) -> RecallPipeline:
+         """Bind current-evidence retrieval for AgentMemory.recall and its final guard.
+ 
+         Use fixed needs or a trusted, pure synchronous host selector without I/O.
+@@ -196,8 +198,13 @@
+             if (not callable(select_needs) or iscoroutinefunction(select_needs)
+                     or iscoroutinefunction(select_needs.__call__)):
+                 raise TypeError("select_needs must be synchronous")
+-        fixed = _pipeline_needs(_DEFAULT_NEEDS if needs is None else needs)
+-        return _AdaptiveRecallPipeline(self, fixed, select_needs)
++        for name, value in (("bundle_budget", bundle_budget),
++                            ("evidence_bundle_budget", evidence_bundle_budget)):
++            if value is not None and type(value) is not BundleBudget:
++                raise TypeError(f"{name} must be a BundleBudget")
++        fixed = _pipeline_needs(_DEFAULT_NEEDS if needs is None else needs)
++        return _AdaptiveRecallPipeline(self, fixed, select_needs,
++                                       bundle_budget, evidence_bundle_budget)
+ 
+     def plan(self, query: MemoryQuery, needs: RetrievalNeeds = _DEFAULT_NEEDS) -> RetrievalPlan:
+         if not isinstance(query, MemoryQuery) or not isinstance(needs, RetrievalNeeds):
+@@ -284,11 +291,16 @@
+         query: MemoryQuery,
+         current_state: Sequence[Claim] = (),
+         *,
+-        needs: RetrievalNeeds = _DEFAULT_NEEDS,
+-    ) -> PartialRecallResult:
+-        plan = self.plan(query, needs)
+-        if plan.path == "snapshot_provider":
+-            if self._snapshot_provider is None:
++        needs: RetrievalNeeds = _DEFAULT_NEEDS,
++        _packing_budget: BundleBudget | None = None,
++    ) -> PartialRecallResult:
++        if _packing_budget is not None and type(_packing_budget) is not BundleBudget:
++            raise TypeError("packing budget must be a BundleBudget")
++        plan = self.plan(query, needs)
++        if plan.path == "snapshot_provider":
++            if _packing_budget is not None:
++                raise ValueError("explicit packing budget requires current governed retrieval")
++            if self._snapshot_provider is None:
+                 raise NotImplementedError("explicit time axes require a snapshot-aware provider")
+             # Do not clear, replace, infer or round either temporal input axis.
+             bundle = await self._snapshot_provider.retrieve(query)
+@@ -304,7 +316,8 @@
+                     max_candidates=plan.candidate_capacity,
+                     max_results=min(100, plan.candidate_capacity),
+                 ),
+-                bundle_budget=BundleBudget(max_items=query.limit, max_tokens=query.token_budget),
++                bundle_budget=(_packing_budget if _packing_budget is not None else
++                               BundleBudget(max_items=query.limit, max_tokens=query.token_budget)),
+                 diversity_budget=DiversityBudget(max_items=query.limit),
+                 joint_focus=needs.joint_focus,
+                 candidate_token_budget=needs.candidate_token_budget,
+@@ -390,11 +403,24 @@
+ 
+     retriever: AdaptiveRetriever
+     needs: RetrievalNeeds
+-    select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None
+-    requires_delivery_guard = True
+-
+-    async def retrieve(self, query: MemoryQuery, current_state: Sequence[Claim]) -> MemoryBundle:
+-        if query.valid_at is not None or query.known_at is not None:
++    select_needs: Callable[[MemoryQuery], RetrievalNeeds] | None
++    bundle_budget: BundleBudget | None = None
++    evidence_bundle_budget: BundleBudget | None = None
++    requires_delivery_guard = True
++
++    async def retrieve(self, query: MemoryQuery, current_state: Sequence[Claim]) -> MemoryBundle:
++        return await self._retrieve(query, current_state, self.bundle_budget)
++
++    async def retrieve_for_evidence(self, query: MemoryQuery, current_state: Sequence[Claim]) -> MemoryBundle:
++        """Only explicit host envelopes alter the internal evidence packing."""
++        budget = self.evidence_bundle_budget
++        if budget is None:
++            return await self.retrieve(query, current_state)
++        return await self._retrieve(query, current_state, budget)
++
++    async def _retrieve(self, query: MemoryQuery, current_state: Sequence[Claim],
++                        budget: BundleBudget | None) -> MemoryBundle:
++        if query.valid_at is not None or query.known_at is not None:
+             raise NotImplementedError("historical recall requires the native provider path")
+         needs = self.needs
+         if self.select_needs is not None:
+@@ -401,3 +427,4 @@
+             needs = _pipeline_needs(self.select_needs(query))
+-        result = await self.retriever.retrieve_partial(query, current_state, needs=needs)
+-        return result.bundle
++        result = await self.retriever.retrieve_partial(
++            query, current_state, needs=needs, _packing_budget=budget)
++        return result.bundle
