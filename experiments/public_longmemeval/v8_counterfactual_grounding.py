@@ -61,8 +61,12 @@ def run(root):
     q = dev.read_selected(root/"prepared/queries.jsonl", ids)
     c = dev.read_selected(root/"prepared/corpus.jsonl", ids)
     encode, generate, model = base.load_model("flan", root/"flan")
-    if model["files"].get("model.safetensors") != WEIGHT:
-        raise ValueError("weights drift")
+    expected = {"config.json", "model.safetensors", "revision", "special_tokens_map.json",
+                "spiece.model", "tokenizer.json", "tokenizer_config.json"}
+    if (model["files"].get("model.safetensors") != WEIGHT
+            or set(model["files"]) != expected
+            or model["torch"] != "2.7.1+cpu" or model["transformers"] != "4.53.2"):
+        raise ValueError("Reader file set or runtime drift before inference")
     folder = root/"qwen"
     if (folder/"revision").read_text().strip() != base.MODELS["qwen"][1]:
         raise ValueError("tokenizer revision drift")
