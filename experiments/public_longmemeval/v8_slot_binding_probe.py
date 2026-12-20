@@ -1,0 +1,399 @@
+"""Development-only explicit slot update binding and leave-one-out feasibility audit.
+No Reader dispatch; different surface fields do not prove semantic independence.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import Counter
+import json
+import re
+from pathlib import Path
+import tempfile
+from time import perf_counter
+
+from agent_memory import AgentMemory, MemoryScope
+from agent_memory.model_execution import ModelRuntime
+from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
+from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
+from agent_memory.retrieval.delivery_guard import require_validated_delivery, snapshot_delivery_bundle
+from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
+from agent_memory.retrieval.analyzer import query_content_anchors
+from agent_memory.retrieval.coverage_plan import _term_key
+from agent_memory.retrieval.minimum_evidence import minimum_evidence
+from agent_memory.retrieval.premise_discovery import (
+    _context_interval, _update_interval, ranked_evidence,
+)
+from .v8_asof_probe import visible
+from examples.v8_evidence_answer import REVISION
+from . import development_retrieval as dev
+from .public_retrieval import DATASET_SHA256, sha, stable
+from .v8_mandatory_plan_audit import SCHEMA as BLIND_SCHEMA
+from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
+                                ranked, seed, turns, labels, coverage, coordinates)
+from .v8_preflight import PROTOCOL_DIR, verify_protocol
+
+SCHEMA = "v8-slot-binding/1"
+BUDGET = 256
+RANKERS = ("bm25", "role_aware")
+ARMS = ("envelope", "slot_binding")
+
+
+def development_ids():
+    verify_protocol(PROTOCOL_DIR)
+    ids = json.loads((PROTOCOL_DIR / "development.case-ids.json").read_text())
+    if len(ids) != 50 or len(set(ids)) != 50:
+        raise ValueError("unexpected development IDs")
+    return set(ids)
+
+
+class EnvelopePool:
+    """Fixed admitted pool; only the internal packing cap differs."""
+    requires_delivery_guard = True
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.arm = "ordinary"
+        self.last = None
+
+    def _pack(self, query, current_state, budget):
+        if query.scope != self.pool.scope or query.text != self.pool.question or current_state:
+            raise ValueError("unexpected fixture query")
+        if query.limit != DEPTH:
+            raise ValueError("candidate count cap changed")
+        packed = pack_memory_bundle(self.pool.scope, self.pool.candidates,
+                                    budget=budget, request_id=query.request_id)
+        self.last = [m.id for m in packed.bundle.relevant_memories]
+        return packed.bundle
+
+    async def retrieve(self, query, current_state):
+        return self._pack(query, current_state, BundleBudget())
+
+    async def retrieve_for_evidence(self, query, current_state):
+        if self.arm == "ordinary":
+            return await self.retrieve(query, current_state)
+        if self.arm != "envelope":
+            raise ValueError("unknown envelope")
+        return self._pack(query, current_state, CANDIDATE_BUDGET)
+
+
+async def forbidden(*args):
+    raise AssertionError("evidence-only replay must not authorize or dispatch a model")
+
+
+def bind(tokenizer):
+    def count_text(text):
+        return len(tokenizer(text, truncation=False).input_ids)
+
+    adapter = ExtractiveEvidenceReader(forbidden, count_output=count_text)
+    binding = ModelBinding(task="reader", endpoint="local", adapter_id="flan-audit",
+                           adapter=adapter, context_tokens=560, max_output_tokens=48,
+                           count_mode="exact")
+    route = RouteRequest(task="reader", endpoint="local", authorized_ids={"flan-audit"},
+                         input_tokens=512, output_tokens=48, min_count_mode="exact")
+    runtime = ModelRuntime(ModelRouter([binding]), authorize=forbidden,
+                           count_input=lambda b, args: count_text(b.adapter.render(args[0])))
+    return runtime, runtime.bind(route), count_text
+
+
+# Explicit surface slot diagnostic, not semantic independence.
+# Unknown subject, implicit references, conditions, and complex questions remain mandatory.
+_SUBJECT = r"(?:my|[a-z][a-z0-9-]*['’]s)"
+_FIELD = r"[a-z]+(?: [a-z]+){0,3}"
+_VALUE = r"[a-z0-9][a-z0-9 -]{0,40}"
+_QUESTION = re.compile(rf"what is ({_SUBJECT}) ({_FIELD})\?", re.I)
+_ASSERTION = re.compile(rf"user: ({_SUBJECT}) ({_FIELD}) is ({_VALUE})[.]?", re.I)
+_UPDATE = re.compile(rf"user: ({_SUBJECT}) ({_FIELD}) changed from ({_VALUE}) to ({_VALUE})[.]?", re.I)
+_UNSAFE = re.compile(r"\b(?:not|no|never|unless|except|if|when|before|after|until|only|and|or|but|because|it|they|them|this|that|now|then|previous|current|old|new|same|other|related|as|from|to|is|was|were|are|has|have)\b", re.I)
+
+
+def slot(text, pattern):
+    m = pattern.fullmatch(text.strip())
+    if not m:
+        return None
+    subject, field = (x.casefold().replace("’", "'") for x in m.group(1, 2))
+    if _UNSAFE.search(field) or any(_UNSAFE.search(v) for v in m.groups()[2:]):
+        return None
+    return subject, field
+
+
+def relation(question, primary, update):
+    q = slot(question, _QUESTION)
+    p = slot(primary, _ASSERTION)
+    u = slot(update, _UPDATE)
+    if q is None or q != p or u is None:
+        return "unresolved"
+    if u == q:
+        return "same_slot"
+    # Different subjects may be aliases. Same attribute head may be a refinement.
+    if u[0] != q[0] or u[1].split()[-1] == q[1].split()[-1]:
+        return "unresolved"
+    return "different_surface_field"
+
+
+def slot_binding_plan(question, bundle, diagnostic, packet, count):
+    """Only experiment on failed mandatory-update groups, no Reader dispatch.
+
+    Every possible single-update removal is separately measured, without gold,
+    as a feasibility ceiling; the actual arm excludes only explicit surface
+    field proposals, never unresolved updates or the primary source.
+    """
+    diagnostic["binding_relations"] = {}
+    diagnostic["binding_excluded"] = []
+    diagnostic["loo_feasible"] = 0
+    if diagnostic["branch"] != "mandatory_update" or packet.status != "over_budget":
+        return None, ()
+    rows = bundle.relevant_memories
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    if set(updates) != set(diagnostic["update_ids"]):
+        raise ValueError("update set changed")
+    primary = next((m for m in rows if m.id in diagnostic["initial_ids"]), rows[0])
+    tags = {m.id: relation(question, primary.text, m.text) for m in rows if m.id in updates}
+    diagnostic["binding_relations"] = dict(Counter(tags.values()))
+    if primary.id in updates:
+        return None, ()
+    anchor = _context_interval(primary, terms)
+    if set(diagnostic["mandatory_ids"]) != set(updates) | {primary.id}:
+        raise ValueError("mandatory source set changed")
+    def premises_without(excluded):
+        refs = tuple(ref for k, ref in updates.items() if k not in excluded)
+        return tuple(((ref,),) for ref in refs) + (((anchor,),),), refs
+    for key in updates:
+        premises, _ = premises_without({key})
+        trial = minimum_evidence(bundle, question, premises, count_input=count,
+                                 input_budget=BUDGET, item_limit=DEPTH)
+        diagnostic["loo_feasible"] += int(trial.status == "covered")
+    excluded = {k for k, tag in tags.items() if tag == "different_surface_field"}
+    if not excluded:
+        return None, ()
+    diagnostic["binding_excluded"] = sorted(excluded)
+    return premises_without(excluded)
+
+
+def require_primary_and_updates(packet, premises, updates):
+    if packet.status != "covered":
+        return
+    citations = packet.citations
+    def contains(ref):
+        return any(r.source_id == ref.source_id and r.revision == ref.revision
+                   and r.source_chars == ref.source_chars
+                   and r.span.start <= ref.span.start and r.span.end >= ref.span.end
+                   for r in citations)
+    if not all(contains(ref) for ref in updates):
+        raise ValueError("mandatory update interval lost")
+    if not any(all(contains(ref) for ref in option) for option in premises[-1]):
+        raise ValueError("primary alternative incomplete")
+
+
+async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
+    if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
+        raise ValueError("invalid blind query")
+    question = query["question"]
+    # turns() checks that nested input records do not contain evaluator labels.
+    turns(record)
+    rows = ranked(question, record, role_aware=ranker == "role_aware")
+    scope = MemoryScope("development", session_id=query["case_id"])
+    pool = await seed(db, scope, question, rows)
+    pipe = EnvelopePool(pool)
+    eligible = {c.item.id: c.item.text for c in pool.candidates}
+    sizes = {r.source_id: len(r.text) for r in rows}
+    trace = {}
+    async with AgentMemory.local(db, scope=scope, recall_pipeline=pipe,
+                                 limits=CANDIDATE_LIMITS) as memory:
+        original = await memory.recall(question)
+        require_validated_delivery(original)
+        ordinary_ids = [m.id for m in original.relevant_memories]
+        for arm in arms:
+            pipe.arm = "envelope" if arm == "slot_binding" else arm
+            # Observe the same actual runtime handoff before the public API call.
+            q, bundle, _ = await memory._evidence_candidates(question)
+            require_validated_delivery(bundle)
+            packed = list(pipe.last)
+            guarded = [m.id for m in bundle.relevant_memories]
+            if any(m.text != eligible[m.id] for m in bundle.relevant_memories):
+                raise ValueError("guarded source body changed")
+            if not set(guarded) <= set(packed) <= eligible.keys():
+                raise ValueError("non-subset packing transition")
+            if arm != "ordinary" and set(packed) != eligible.keys():
+                raise ValueError("expanded envelope unexpectedly lost an eligible source")
+            diagnostics = {}
+            expected = ranked_evidence(
+                question, snapshot_delivery_bundle(bundle),
+                count_input=reader.evidence_counter(q, BUDGET),
+                input_budget=BUDGET, item_limit=DEPTH, diagnostics=diagnostics)
+            start = perf_counter()
+            packet = await memory.prepare_evidence(question, reader=reader, input_budget=BUDGET)
+            elapsed = round(1000 * (perf_counter() - start), 3)
+            if packet != expected or pipe.last != packed:
+                raise ValueError("public evidence preparation differs from observed native path")
+            compact_attempted = False
+            if arm == "slot_binding":
+                premises, updates = slot_binding_plan(
+                    question, snapshot_delivery_bundle(bundle), diagnostics, packet,
+                    reader.evidence_counter(q, BUDGET))
+                if premises:
+                    compact_attempted = True
+                    start = perf_counter()
+                    alternative = await memory.prepare_evidence(
+                        question, premises, reader=reader, input_budget=BUDGET,
+                        item_limit=DEPTH)
+                    elapsed += round(1000 * (perf_counter() - start), 3)
+                    direct = minimum_evidence(
+                        snapshot_delivery_bundle(bundle), question, premises,
+                        count_input=reader.evidence_counter(q, BUDGET),
+                        input_budget=BUDGET, item_limit=DEPTH)
+                    if alternative != direct or pipe.last != packed:
+                        raise ValueError("compact plan differs from guarded selection")
+                    require_primary_and_updates(alternative, premises, updates)
+                    if alternative.status == "covered":
+                        from dataclasses import replace
+                        # Host declaration is an experiment, not semantic proof.
+                        packet = replace(alternative, status="partial")
+            spans = coordinates(packet.citations)
+            if spans:
+                rendered = ExtractiveEvidenceReader.render(packet.prompt)
+                if (packet.status != "partial" or count_text(rendered) != packet.input_tokens
+                        or not 0 < packet.input_tokens <= BUDGET):
+                    raise ValueError("actual Reader input budget mismatch")
+                evidence = json.loads(packet.prompt)["evidence"]
+                if spans != [[e["id"], e["start"], e["end"]] for e in evidence]:
+                    raise ValueError("citation coordinates differ from actual prompt")
+                for e in evidence:
+                    if e["id"] not in guarded or eligible[e["id"]][e["start"]:e["end"]] != e["text"]:
+                        raise ValueError("unbound source span")
+            elif packet.prompt or packet.input_tokens:
+                raise ValueError("empty packet contains input")
+            trace[arm] = dict(packed=packed, guarded=guarded, status=packet.status,
+                              branch=diagnostics["branch"], spans=spans,
+                              tokens=packet.input_tokens or 0, ms=elapsed,
+                              compact_attempted=compact_attempted,
+                              binding_relations=diagnostics.get("binding_relations", {}),
+                              binding_excluded=diagnostics.get("binding_excluded", []),
+                              loo_feasible=diagnostics.get("loo_feasible", 0),
+                              explicit_query=bool(slot(question, _QUESTION)))
+        after = await memory.recall(question)
+        require_validated_delivery(after)
+        if [m.id for m in after.relevant_memories] != ordinary_ids:
+            raise ValueError("ordinary recall changed by explicit evidence envelope")
+    return dict(ranking=list(sizes.items()), eligible=list(eligible), ordinary=ordinary_ids, arms=trace)
+
+
+async def freeze(blind, digest, tokenizer_dir, output):
+    if sha(blind) != digest:
+        raise ValueError("blind input hash mismatch")
+    content = json.loads(blind.read_text())
+    expected = development_ids()
+    if (content["schema"] != BLIND_SCHEMA or content["dataset"] != DATASET_SHA256
+            or len(content["rows"]) != 50
+            or {r["query"]["case_id"] for r in content["rows"]} != expected):
+        raise ValueError("wrong blind development cohort")
+    if (tokenizer_dir / "revision").read_text().strip() != REVISION:
+        raise ValueError("wrong tokenizer revision")
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+    runtime, reader, count_text = bind(tokenizer)
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, row in enumerate(content["rows"]):
+            q, c = row["query"], row["corpus"]
+            c = visible(q, c, {s["source_id"]: s["occurred_at"] for s in c["sessions"]})
+            arms = {}
+            for ranker in RANKERS:
+                arms[ranker] = await replay(Path(tmp) / f"{index}-{ranker}.db",
+                                            q, c, reader, count_text, ranker)
+            results.append(dict(case_id=q["case_id"], rankers=arms))
+            if runtime.receipts:
+                raise ValueError("unexpected model receipt")
+    tokenizer_hashes = {p.name: sha(p) for p in tokenizer_dir.iterdir() if p.is_file()}
+    dev.write_new(output, dict(schema=SCHEMA, data_sha256=DATASET_SHA256, blind_sha256=digest,
+                               budget=BUDGET, tokenizer_revision=REVISION, tokenizer_hashes=tokenizer_hashes,
+                               model_calls=0, qa_accuracy=None, rows=results))
+
+
+def measure(pool, arm, gold):
+    sizes = dict(pool["ranking"])
+    eligible, packed, guarded = map(set, (pool["eligible"], arm["packed"], arm["guarded"]))
+    if not guarded <= packed <= eligible <= sizes.keys():
+        raise ValueError("non-subset frozen transition")
+    spans = arm["spans"]
+    if (bool(spans) != bool(arm["tokens"]) or not 0 <= arm["tokens"] <= BUDGET
+            or any(k not in guarded or not 0 <= a < b <= sizes[k] for k, a, b in spans)):
+        raise ValueError("invalid frozen budget or coordinates")
+    needed = set(gold)
+    cov = coverage(spans, gold)
+    return dict(ranked=len(needed & sizes.keys()), eligible=len(needed & eligible),
+                packed=len(needed & packed), guarded=len(needed & guarded),
+                required=len(needed), **cov, tokens=arm["tokens"],
+                packet=int(bool(spans)))
+
+
+def score(frozen, digest, data, output):
+    if sha(frozen) != digest or sha(data) != DATASET_SHA256:
+        raise ValueError("score identity drift")
+    trace = json.loads(frozen.read_text())
+    expected = development_ids()
+    if (trace["schema"] != SCHEMA or trace["data_sha256"] != DATASET_SHA256
+            or trace["budget"] != BUDGET or trace["model_calls"] != 0
+            or trace["qa_accuracy"] is not None or trace["tokenizer_revision"] != REVISION
+            or len(trace["rows"]) != 50 or {r["case_id"] for r in trace["rows"]} != expected):
+        raise ValueError("trace identity drift")
+    rows = {r["case_id"]: r for r in trace["rows"]}
+    totals = {r: Counter() for r in RANKERS}
+    cases = []
+    for raw in json.loads(data.read_text()):
+        key = "case-" + stable(raw["question_id"])[:24]
+        if key not in rows:
+            continue
+        row = rows.pop(key)
+        gold = {} if "_abs" in raw["question_id"] else labels(raw)
+        result = {}
+        for r, p in row["rankers"].items():
+            baseline, alt = (p["arms"][k] for k in ARMS)
+            if set(baseline["packed"]) != set(alt["packed"]) or baseline["guarded"] != alt["guarded"]:
+                raise ValueError("paired pool drift")
+            a, b = measure(p, baseline, gold), measure(p, alt, gold)
+            if not alt["compact_attempted"] and (a != b or baseline["status"] != alt["status"]
+                                                   or baseline["spans"] != alt["spans"]):
+                raise ValueError("unchanged arm drift")
+            metrics = dict(cases=1, answerable=int(bool(gold)),
+                           explicit_query=int(alt["explicit_query"]),
+                           mandatory_failure=int(baseline["branch"] == "mandatory_update"
+                                                 and baseline["status"] == "over_budget"),
+                           attempted=int(alt["compact_attempted"]),
+                           excluded=len(alt["binding_excluded"]),
+                           excluded_gold=len(set(alt["binding_excluded"]) & set(gold)),
+                           loo_feasible=alt["loo_feasible"],
+                           loo_feasible_cases=int(alt["loo_feasible"] > 0),
+                           baseline_full=a["full_turns"], slot_full=b["full_turns"],
+                           baseline_complete=a["all_full"], slot_complete=b["all_full"],
+                           gained=int(b["all_full"] > a["all_full"]),
+                           lost=int(b["all_full"] < a["all_full"]),
+                           packet_gained=max(b["packet"]-a["packet"], 0),
+                           baseline_tokens=a["tokens"], slot_tokens=b["tokens"],
+                           **alt["binding_relations"])
+            totals[r].update(metrics)
+            result[r] = metrics
+        cases.append(dict(case_id=key, rankers=result))
+    if rows or len(cases) != 50 or any(v["answerable"] != 44 for v in totals.values()):
+        raise ValueError("incomplete scoring cohort")
+    dev.write_new(output, dict(schema=SCHEMA, trace_sha256=digest, totals=totals, cases=cases,
+                               qa_accuracy=None, model_calls=0))
+    print(json.dumps(totals, sort_keys=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("freeze", "score"))
+    for name in ("blind", "tokenizer", "frozen", "data", "output"):
+        parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--digest", required=True)
+    args = parser.parse_args()
+    if args.command == "freeze":
+        asyncio.run(freeze(args.blind, args.digest, args.tokenizer, args.output))
+    else:
+        score(args.frozen, args.digest, args.data, args.output)
+
+
+if __name__ == "__main__":
+    main()
