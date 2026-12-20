@@ -1,0 +1,63 @@
+name: V8 independent generative judge calibration only
+on:
+  push:
+    branches: [codex/v8-core4-cloud-20261219]
+    paths: [.github/workflows/v8-judge-generative-probe.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-core4-cloud-development-20261219
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test mapping and original calibration contract
+        run: |
+          python -m pip install --no-cache-dir pytest==8.4.2
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_judge_permutation_probe --self-test
+          python -m experiments.public_longmemeval.v8_judge_generative_probe --self-test
+      - name: Install pinned GGUF runtime
+        run: CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+      - name: Acquire the previously pinned Phi-4 Q4_K judge
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/judge"
+          mkdir -p "$dir"
+          rev=daa3910273fc8789e8cfa4c1cafe3a94f894ea4e
+          f=phi-4-Q4_K.gguf
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 11000000
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 9200000000 \
+            "https://huggingface.co/microsoft/phi-4-gguf/resolve/$rev/$f" -o "$dir/$f"
+          echo '5652b9be0ea4ae2842130d04fe31bc869fcb99a2b7106c53b4e754a343fd688f  '"$dir/$f" | sha256sum -c -
+          python - "$dir" "$rev" "$RUNNER_TEMP/judge-manifest.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from experiments.public_longmemeval.v8_semantic_local import file_digest
+          root, rev, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          manifest = dict(model_id="microsoft/phi-4-gguf", revision=rev,
+                          files={p.name: file_digest(p) for p in sorted(root.iterdir())})
+          output.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+          PY
+      - name: Run bounded explicit verification on 36 synthetic cases only
+        run: |
+          python -m experiments.public_longmemeval.v8_judge_generative_probe \
+            --model-dir "$RUNNER_TEMP/judge" \
+            --manifest "$RUNNER_TEMP/judge-manifest.json" \
+            --manifest-sha "$(sha256sum "$RUNNER_TEMP/judge-manifest.json" | cut -d ' ' -f1)"
