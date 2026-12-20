@@ -1,4 +1,4 @@
-"""V8-26 fixed-pool span-preserving completion ablation; development only."""
+"""V8-26 fixed-pool joint premise coverage ablation; development only."""
 import argparse
 from collections import Counter
 import hashlib
@@ -8,10 +8,11 @@ from pathlib import Path
 from . import development_retrieval as dev
 from . import v8_asof_reader_capacity as base
 from . import v8_gold_turn_reader as gold
+from . import v8_joint_premises as premises
 from .public_retrieval import DATASET_SHA256, sha
 
-SCHEMA = "v8-preserving-turn-completion/1"
-POLICIES = ("shared", "rank", "preserve")
+SCHEMA = "v8-joint-premises/1"
+POLICIES = ("shared", "rank", "premise")
 ARMS = ("bm25", "role")
 CAP = 256
 
@@ -149,6 +150,7 @@ def run(root):
     from transformers import AutoTokenizer
 
     self_test()
+    premises.self_test()
     if sha(root/"past.json") != base.PAST:
         raise ValueError("historical candidate artifact drift")
     old = json.loads((root/"past.json").read_bytes())
@@ -181,7 +183,7 @@ def run(root):
             shared_prompt = base.render(dict(frozen,arms={arm:baseline}),arm)
             plans = {"shared": (baseline,shared_prompt,baseline["counts"])}
             plans["rank"] = whole_plan(q[cid],sources,prior["arms"][arm],encoders,False)
-            plans["preserve"] = preserve_plan(q[cid],sources,prior["arms"][arm],baseline,encoders)
+            plans["premise"] = premises.joint_plan(q[cid],sources,prior["arms"][arm],encoders)
             for policy,(plan,prompt,counts) in plans.items():
                 spans = plan["spans"]
                 if any(k not in prior["arms"][arm]["pool"] or k in excluded for k,_,_ in spans):
@@ -205,17 +207,17 @@ def run(root):
         rows.append(dict(case_id=cid,excluded=sorted(excluded),arms=results))
     if actual_calls > 300 or actual_input > 300*CAP or actual_output > 300*base.OUTPUT:
         raise ValueError("run budget exceeded")
-    path = root/"full-turn-priority-receipts.json"
+    path = root/"joint-premise-receipts.json"
     dev.write_new(path,dict(schema=SCHEMA,source=base.PAST,dataset=DATASET_SHA256,
                             prepared_manifest=manifest,model=model,rows=rows,
                             actual_calls=actual_calls,actual_input=actual_input,
                             actual_output=actual_output))
-    print("FULL_TURN_FROZEN",json.dumps(dict(cases=len(rows),calls=actual_calls,
+    print("JOINT_PREMISE_FROZEN",json.dumps(dict(cases=len(rows),calls=actual_calls,
           input=actual_input,output=actual_output,receipt_sha=sha(path)),sort_keys=True),flush=True)
 
 
 def score(root,data,digest):
-    path = root/"full-turn-priority-receipts.json"
+    path = root/"joint-premise-receipts.json"
     if sha(path) != digest:
         raise ValueError("receipt changed")
     p = json.loads(path.read_bytes())
@@ -224,7 +226,7 @@ def score(root,data,digest):
     if (p["schema"] != SCHEMA or p["source"] != base.PAST or p["dataset"] != DATASET_SHA256
             or [r["case_id"] for r in p["rows"]] != sorted(ids)):
         raise ValueError("receipt identity drift")
-    totals, paired = {}, {}
+    totals, paired, cases = {}, {}, []
     for r in p["rows"]:
         raw = truth[r["case_id"]]
         abstain = "_abs" in raw["question_id"]
@@ -247,7 +249,7 @@ def score(root,data,digest):
             scores[arm] = m
         if visible:
             for a in ARMS:
-                for x,y in (("preserve","rank"),("rank","shared"),("preserve","shared")):
+                for x,y in (("premise","rank"),("rank","shared"),("premise","shared")):
                     for m in ("complete","literal"):
                         paired.setdefault(a+"/"+x+"-"+y+"/"+m,[]).append(
                             scores[a+"_"+x][m]-scores[a+"_"+y][m])
@@ -257,18 +259,22 @@ def score(root,data,digest):
                         scores["role_"+policy][m]-scores["bm25_"+policy][m])
         if labels:
             for a in ARMS:
-                for x,y in (("preserve","rank"),("preserve","shared")):
+                for x,y in (("premise","rank"),("premise","shared")):
                     paired.setdefault(a+"/"+x+"-"+y+"/literal-all-answerable",[]).append(
                         scores[a+"_"+x]["literal"]-scores[a+"_"+y]["literal"])
-        print("FULL_TURN_CASE",json.dumps(dict(case_id=r["case_id"],category=raw["question_type"],
-              visible=visible,arms=scores),sort_keys=True))
+        case = dict(case_id=r["case_id"],category=raw["question_type"],visible=visible,arms=scores)
+        cases.append(case)
+        print("JOINT_PREMISE_CASE",json.dumps(case,sort_keys=True))
     for arm,t in totals.items():
         ms=sorted(r["arms"][arm]["observation"]["ms"] for r in p["rows"]
                   if r["arms"][arm]["observation"]["calls"])
         t["reader_generation_p95_ms"]=ms[(95*len(ms)+99)//100-1] if ms else None
-    print("FULL_TURN_SUMMARY",json.dumps(dict(schema=SCHEMA,totals=totals,
+    summary = dict(schema=SCHEMA,totals=totals,
           paired={k:base.paired(v) for k,v in paired.items()},receipt_sha=digest,
-          answer_accuracy=None,citation_entailment=None),sort_keys=True),flush=True)
+          answer_accuracy=None,citation_entailment=None,model=p["model"],
+          actual_calls=p["actual_calls"],actual_input=p["actual_input"],actual_output=p["actual_output"])
+    dev.write_new(root/"joint-premise-sanitized-score.json",dict(summary=summary,cases=cases))
+    print("JOINT_PREMISE_SUMMARY",json.dumps(summary,sort_keys=True),flush=True)
 
 
 if __name__ == "__main__":
@@ -280,6 +286,7 @@ if __name__ == "__main__":
     a=p.parse_args()
     if a.stage == "self-test":
         self_test()
+        premises.self_test()
     elif a.stage == "run":
         run(a.root)
     else:

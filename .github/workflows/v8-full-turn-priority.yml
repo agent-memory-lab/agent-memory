@@ -1,4 +1,4 @@
-name: V8 span-preserving evidence completion ablation
+name: V8 joint premise coverage ablation
 on:
   push:
     branches: [codex/v8-asof-reader-capacity-20261219]
@@ -86,12 +86,12 @@ jobs:
           echo '2f45ef8f29bbd929f064dc1201a3381bce18af7bfe3708944e13ba8ce9ed7963  '"$RUNNER_TEMP/prior-flan.zip" | sha256sum -c -
           unzip -p "$RUNNER_TEMP/prior-flan.zip" gold-flan.json > "$RUNNER_TEMP/gold-flan.json"
           rm -f "$RUNNER_TEMP/prior-flan.zip"
-      - name: Freeze span-preserving plans and execute paired FLAN Reader
+      - name: Freeze joint premise plans and execute paired FLAN Reader
         id: trial
         run: |
           set -euo pipefail
           python -m experiments.public_longmemeval.v8_full_turn_priority run "$RUNNER_TEMP"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/full-turn-priority-receipts.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/joint-premise-receipts.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           rm -rf "$RUNNER_TEMP/prepared"
           rm -f "$RUNNER_TEMP/reader-inputs.json" "$RUNNER_TEMP/past.json"
       - name: Score only after blind receipt freeze
@@ -103,3 +103,10 @@ jobs:
           python -m experiments.public_longmemeval.v8_full_turn_priority score "$RUNNER_TEMP" --digest "$DIGEST" \
             --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json
           rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-joint-premise-sanitized-score
+          path: ${{ runner.temp }}/joint-premise-sanitized-score.json
+          if-no-files-found: error
+          retention-days: 7
