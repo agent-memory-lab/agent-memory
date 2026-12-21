@@ -58,7 +58,7 @@ jobs:
           curl -fsSL --retry 2 --max-time 1200 --max-filesize 5100000000 \
             "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/$rev/$f" -o "$dir/$f"
           echo "f2be3e1a239c12c9f3f01a962b11fb2807f8032fdb63b0a5502ea42ddef55e44  $dir/$f" | sha256sum -c -
-      - name: Evaluate both label mappings on 84 synthetic cases only
+      - name: Evaluate single-contract label mappings on 96 synthetic cases only
         working-directory: work
         env:
           PYTHONPATH: src:packages/local-models/src
