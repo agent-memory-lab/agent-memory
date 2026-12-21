@@ -1,0 +1,168 @@
+name: V8 Qwen labelled whole-turn capacity diagnostic
+on:
+  push:
+    branches: [codex/v8-qwen-labelled-reader-20261221]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-qwen-labelled-reader-20261221
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 264fabfa3b9d652dd9a42a59c5224872dd1d21e9
+          path: work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ef251429c189dda99c3a84593fe29eccc3aaffb6
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8fb6fdef9c28699d1efb9751247882cb395c906c
+          path: probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ce0bb337e07bf6b980c467e994abe150bff9cd81
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4fcba16e482be31325b2a1aebaa2ff0b2e71273f
+          path: causal
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f0e89b02bce7da98634643008c478986c111e66f
+          path: handoff
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9099b8159e63c3819a070bf8b9410c00ae6af0fe
+          path: qwen
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 38abd631e00a2ca5865bc63366cb468ce1b2d13d
+          path: oracle
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: labelled
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Compose pinned latest-base runtime in an ephemeral checkout
+        run: |
+          set -eu
+          for f in adaptive.py governed.py retriever_plugin.py semantic.py sqlite_semantic.py; do
+            cp "candidate/src/agent_memory/retrieval/$f" "work/src/agent_memory/retrieval/$f"
+          done
+          cp candidate/tests/test_v8_candidate_budget.py work/tests/
+          cp audit/experiments/public_longmemeval/v8_envelope_development_probe.py work/experiments/public_longmemeval/
+          cp audit/experiments/public_longmemeval/v8_slot_binding_probe.py work/experiments/public_longmemeval/
+          cp audit/experiments/public_longmemeval/tests/test_v8_slot_binding_probe.py work/tests/
+          cp causal/experiments/public_longmemeval/v8_asof_probe.py work/experiments/public_longmemeval/
+          cp causal/experiments/public_longmemeval/tests/test_v8_asof_probe.py work/tests/
+          cp handoff/experiments/public_longmemeval/v8_null_span_reader.py work/experiments/public_longmemeval/
+          cp handoff/experiments/public_longmemeval/v8_handoff_reader.py work/experiments/public_longmemeval/
+          cp handoff/experiments/public_longmemeval/tests/test_v8_handoff_reader.py work/tests/
+          cp qwen/experiments/public_longmemeval/v8_multisource_reader.py work/experiments/public_longmemeval/
+          cp qwen/experiments/public_longmemeval/tests/test_v8_multisource_reader.py work/tests/
+          cp probe/experiments/public_longmemeval/v8_qwen_native_budget.py work/experiments/public_longmemeval/
+          cp probe/experiments/public_longmemeval/v8_qwen_compact_budget.py work/experiments/public_longmemeval/
+          cp labelled/experiments/public_longmemeval/v8_qwen_labelled_reader.py work/experiments/public_longmemeval/
+          cp oracle/experiments/public_longmemeval/v8_qwen_oracle.py work/experiments/public_longmemeval/
+          cp oracle/experiments/public_longmemeval/tests/test_v8_qwen_oracle.py work/tests/
+          cp probe/experiments/public_longmemeval/tests/test_v8_qwen_compact_budget.py work/tests/
+          cp probe/experiments/public_longmemeval/tests/test_v8_qwen_native_budget.py work/tests/
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 tokenizers==0.21.4 sentencepiece==0.2.1 pytest==8.4.2
+          dir="$RUNNER_TEMP/tokenizer"
+          mkdir -p "$dir"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$dir/revision"
+          for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model; do
+            curl -fsSL --retry 2 --max-time 120 --max-filesize 20000000 "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$dir/$f"
+          done
+          echo "fe2ebbbbde2985be723e0ce18217853e4020c5e9d35bd07be2c27ab9d3ead57a  $dir/tokenizer.json" | sha256sum -c -
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Apply pinned envelope patch and test causal input filtering
+        working-directory: work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+        run: |
+          set -eu
+          git apply --check ../audit/experiments/public_longmemeval/v8_evidence_envelope.patch
+          git apply ../audit/experiments/public_longmemeval/v8_evidence_envelope.patch
+          git apply --check ../audit/experiments/public_longmemeval/v8_adaptive_evidence_envelope.patch
+          git apply ../audit/experiments/public_longmemeval/v8_adaptive_evidence_envelope.patch
+          python -m pytest -o addopts='' -q tests/test_v8_asof_probe.py tests/test_v8_slot_binding_probe.py tests/test_v8_handoff_reader.py tests/test_v8_multisource_reader.py tests/test_v8_qwen_native_budget.py tests/test_v8_qwen_compact_budget.py tests/test_v8_qwen_oracle.py
+          python -m experiments.public_longmemeval.v8_qwen_labelled_reader self-test
+      - name: Extract only the pinned development inputs
+        id: blind
+        working-directory: work
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          python -m experiments.public_longmemeval.v8_mandatory_plan_audit prepare --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/blind.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/blind.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -rf "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$RUNNER_TEMP/prepared"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Freeze explicit-slot proposals on causal development inputs
+        id: freeze
+        working-directory: work
+        env:
+          PYTHONPATH: src
+          BLIND_DIGEST: ${{ steps.blind.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_slot_binding_probe freeze --blind "$RUNNER_TEMP/blind.json" --digest "$BLIND_DIGEST" --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/envelope-trace.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/envelope-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Freeze actual Qwen plans without labels or inference
+        id: oracle
+        working-directory: work
+        env:
+          PYTHONPATH: src
+          TRACE_DIGEST: ${{ steps.freeze.outputs.digest }}
+        run: |
+          set -eu
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_qwen_oracle freeze "$RUNNER_TEMP" "$TRACE_DIGEST"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/oracle-freeze.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -f "$RUNNER_TEMP/blind.json"
+      - name: Score fixed canonical family only after freezing
+        working-directory: work
+        env:
+          PYTHONPATH: src
+          GH_TOKEN: ${{ github.token }}
+          ORACLE_DIGEST: ${{ steps.oracle.outputs.digest }}
+        run: |
+          set -eu
+          python -m experiments.public_longmemeval.download_full
+          gh api --allow-escape-sequences repos/agent-memory-lab/agent-memory/actions/jobs/156545138218/logs > "$RUNNER_TEMP/native-control.log"
+          python -m experiments.public_longmemeval.v8_qwen_oracle score "$RUNNER_TEMP" "$ORACLE_DIGEST" experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/native-control.log"
+          python -m experiments.public_longmemeval.v8_qwen_labelled_reader "$RUNNER_TEMP" "$ORACLE_DIGEST" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP"/{oracle-freeze,envelope-trace}.json "$RUNNER_TEMP/native-control.log"
