@@ -33,7 +33,7 @@ from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-slot-binding/1"
+SCHEMA = "v8-slot-binding/2"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
 ARMS = ("envelope", "slot_binding")
@@ -141,6 +141,8 @@ def slot_binding_plan(question, bundle, diagnostic, packet, count):
     diagnostic["binding_relations"] = {}
     diagnostic["binding_excluded"] = []
     diagnostic["loo_feasible"] = 0
+    diagnostic["loo_trials"] = []
+    diagnostic["loo_skipped_primary_update"] = False
     if diagnostic["branch"] != "mandatory_update" or packet.status != "over_budget":
         return None, ()
     rows = bundle.relevant_memories
@@ -152,6 +154,7 @@ def slot_binding_plan(question, bundle, diagnostic, packet, count):
     tags = {m.id: relation(question, primary.text, m.text) for m in rows if m.id in updates}
     diagnostic["binding_relations"] = dict(Counter(tags.values()))
     if primary.id in updates:
+        diagnostic["loo_skipped_primary_update"] = True
         return None, ()
     anchor = _context_interval(primary, terms)
     if set(diagnostic["mandatory_ids"]) != set(updates) | {primary.id}:
@@ -164,6 +167,13 @@ def slot_binding_plan(question, bundle, diagnostic, packet, count):
         trial = minimum_evidence(bundle, question, premises, count_input=count,
                                  input_budget=BUDGET, item_limit=DEPTH)
         diagnostic["loo_feasible"] += int(trial.status == "covered")
+        if trial.status == "covered":
+            require_primary_and_updates(trial, premises, tuple(v for k, v in updates.items() if k != key))
+            diagnostic["loo_trials"].append(dict(
+                omitted=key, spans=coordinates(trial.citations),
+                tokens=trial.input_tokens, status=trial.status))
+        elif trial.citations or trial.prompt or trial.input_tokens:
+            raise ValueError("failed trial unexpectedly delivered input")
     excluded = {k for k, tag in tags.items() if tag == "different_surface_field"}
     if not excluded:
         return None, ()
@@ -271,6 +281,8 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
                               binding_relations=diagnostics.get("binding_relations", {}),
                               binding_excluded=diagnostics.get("binding_excluded", []),
                               loo_feasible=diagnostics.get("loo_feasible", 0),
+                              loo_trials=diagnostics.get("loo_trials", []),
+                              loo_skipped_primary_update=diagnostics.get("loo_skipped_primary_update", False),
                               explicit_query=bool(slot(question, _QUESTION)))
         after = await memory.recall(question)
         require_validated_delivery(after)
@@ -328,6 +340,32 @@ def measure(pool, arm, gold):
                 packet=int(bool(spans)))
 
 
+def counterfactual_metrics(pool, baseline, alt, gold):
+    """Evaluator-only opportunity audit; never choose a trial for inference."""
+    trials = alt["loo_trials"]
+    if len(trials) != alt["loo_feasible"] or len({t["omitted"] for t in trials}) != len(trials):
+        raise ValueError("counterfactual inventory mismatch")
+    base = measure(pool, baseline, gold)
+    counts = Counter()
+    for trial in trials:
+        if (trial["status"] != "covered" or trial["omitted"] not in baseline["guarded"]
+                or any(k == trial["omitted"] for k, _, _ in trial["spans"])
+                or not trial["spans"] or not 0 < trial["tokens"] <= BUDGET):
+            raise ValueError("invalid counterfactual")
+        measured = measure(pool, {**baseline, **trial}, gold)
+        counts["feasible_trials"] += 1
+        counts["omitted_gold_source_trials"] += int(trial["omitted"] in gold)
+        counts["full_turn_gain_trials"] += int(measured["full_turns"] > base["full_turns"])
+        counts["all_gold_full_trials"] += int(bool(gold) and measured["all_full"])
+        counts["all_gold_full_without_gold_omission_trials"] += int(
+            bool(gold) and measured["all_full"] and trial["omitted"] not in gold)
+    for name in ("full_turn_gain_trials", "all_gold_full_trials",
+                 "all_gold_full_without_gold_omission_trials"):
+        counts[name.replace("_trials", "_cases")] = int(counts[name] > 0)
+    counts["skipped_primary_update"] = int(alt["loo_skipped_primary_update"])
+    return dict(counts)
+
+
 def score(frozen, digest, data, output):
     if sha(frozen) != digest or sha(data) != DATASET_SHA256:
         raise ValueError("score identity drift")
@@ -371,7 +409,8 @@ def score(frozen, digest, data, output):
                            lost=int(b["all_full"] < a["all_full"]),
                            packet_gained=max(b["packet"]-a["packet"], 0),
                            baseline_tokens=a["tokens"], slot_tokens=b["tokens"],
-                           **alt["binding_relations"])
+                           **alt["binding_relations"],
+                           **counterfactual_metrics(p, baseline, alt, gold))
             totals[r].update(metrics)
             result[r] = metrics
         cases.append(dict(case_id=key, rankers=result))
