@@ -121,13 +121,14 @@ def score(root,digest,data,log):
     count, _, usage=multi.load(root/"qwen35")
     pools={row["case_id"]:row["rankers"] for row in source["rows"]}
     totals={r:Counter() for r in plan.RANKERS}
+    cases=[]
     for raw in json.loads(data.read_bytes()):
         key="case-"+src.stable(raw["question_id"])[:24]
         if key not in pools:
             continue
         rankers=pools.pop(key)
         gold={} if "_abs" in raw["question_id"] else src.labels(raw)
-        cutoff=src.timestamp(raw["question_date"])
+        cutoff=plan.timestamp(raw["question_date"])
         visible=set()
         texts={}
         needed=set(gold)
@@ -138,7 +139,7 @@ def score(root,digest,data,log):
                 k=f"session-{s:04d}.t{i:04d}"
                 if k in needed:
                     texts[k]=turn["role"]+": "+turn["content"]
-                    if src.timestamp(date)<=cutoff:
+                    if plan.timestamp(date)<=cutoff:
                         visible.add(k)
         for ranker,pool in rankers.items():
             p=trace["rows"][key][ranker]
@@ -181,8 +182,11 @@ def score(root,digest,data,log):
             if present and f["min_all"] is not None:
                 t["sum_min_all_tokens"]+=f["min_all"]
             t["complete_reader_abstain"]+=int(bool(cov["all_full"]) and bool(hist["explicit_abstain"]))
+            cases.append(dict(case_id=key,ranker=ranker,outcome=outcome,min_all_tokens=f["min_all"],native_tokens=p["tokens"],native_complete=cov["all_full"],native_abstain=hist["explicit_abstain"],native_exact=hist["exact"]))
     if pools or usage or any(t["cases"]!=50 or t["answerable"]!=44 for t in totals.values()):
         raise ValueError("cohort or usage drift")
+    for case in cases:
+        print("ORACLE_CASE",json.dumps(case,sort_keys=True),flush=True)
     print("QWEN_ORACLE",json.dumps(dict(schema=SCHEMA,trace=digest,model=multi.REV,
           scope="evaluator-only canonical family, not semantic QA",model_calls=0,
           qa_accuracy=None,totals=totals),sort_keys=True),flush=True)
