@@ -110,3 +110,34 @@ def test_joint_witness_preserves_failed_update_and_dependent_group():
     d = {"branch": "dependent_all", "update_ids": []}
     assert probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"),
                                     len, budget=2000) == (None, ())
+
+
+def test_monotone_joint_retains_original_even_when_ranking_would_replace():
+    from test_v8_minimum_evidence import fixture
+    from agent_memory.retrieval.minimum_evidence import minimum_evidence
+    from agent_memory.retrieval.evidence import SourceEvidence
+    from experiments.public_longmemeval import v8_slot_binding_probe as probe
+    q = "Compare Atlas opening and Beacon closing?"
+    bundle = fixture("Atlas opening Monday.", "Beacon closing Friday.")
+    row = bundle.relevant_memories[0]
+    ref = SourceEvidence.from_quote(row.id, row.text)
+    base = minimum_evidence(bundle, q, (((ref,),),), count_input=len,
+                            input_budget=2000, item_limit=8)
+    d = {"branch": "ordinary_fill", "update_ids": []}
+    needs, updates = probe.joint_witness_plan(q, bundle, d, base, len,
+                                             budget=2000, preserve_baseline=True)
+    assert needs and not updates and d["joint_trials"] == 1
+    trial = minimum_evidence(bundle, q, needs, count_input=len, input_budget=2000, item_limit=8)
+    assert len(trial.citations) == 2
+    assert probe.preserves_spans(probe.coordinates(base.citations),
+                                probe.coordinates(trial.citations))
+    d = {"branch": "ordinary_fill", "update_ids": []}
+    assert probe.joint_witness_plan(q, bundle, d, base, len, budget=base.input_tokens,
+                                    preserve_baseline=True) == (None, ())
+
+
+def test_monotone_span_check_rejects_split_gaps_and_other_sources():
+    from experiments.public_longmemeval.v8_slot_binding_probe import preserves_spans
+    assert preserves_spans([["a", 1, 3]], [["a", 0, 4], ["b", 1, 3]])
+    assert not preserves_spans([["a", 1, 3]], [["a", 1, 2], ["b", 1, 3]])
+    assert not preserves_spans([["a", 1, 4]], [["a", 1, 2], ["a", 3, 4]])

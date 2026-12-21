@@ -36,10 +36,10 @@ from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-joint-witness/1"
+SCHEMA = "v8-joint-witness/2"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
-ARMS = ("envelope", "joint_witness")
+ARMS = ("envelope", "joint_monotone")
 
 
 def development_ids():
@@ -199,7 +199,8 @@ def require_primary_and_updates(packet, premises, updates):
         raise ValueError("primary alternative incomplete")
 
 
-def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=BUDGET):
+def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=BUDGET,
+                       preserve_baseline=False):
     """Bounded whole-event subset search with all detected updates reserved.
 
     Only question, guarded text and rank are read. Optional whole events must
@@ -251,15 +252,28 @@ def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=
                        and c.span.start <= r.span.start and c.span.end >= r.span.end
                        for c in packet.citations) for r in updates.values())
 
-    optional = [m.id for m in rows if terms.intersection(map(_term_key, lexical_terms(m.text)))]
+    existing = tuple(baseline.citations) if preserve_baseline else ()
+    required = tuple(updates.values()) + existing
+
+    def includes_ref(citations, ref):
+        return any(c.source_id == ref.source_id and c.revision == ref.revision
+                   and c.source_chars == ref.source_chars
+                   and c.span.start <= ref.span.start and c.span.end >= ref.span.end
+                   for c in citations)
+
+    # In the monotone arm, only add or expand sources. Existing intervals,
+    # including disjoint intervals from one source, cannot be discarded.
+    optional = [m.id for m in rows
+                if terms.intersection(map(_term_key, lexical_terms(m.text)))
+                and not (preserve_baseline and includes_ref(existing, whole[m.id]))]
     best = None
     threshold = quality(baseline)
     for mask in range(1, 1 << len(optional)):
-        selected = dict(updates)
-        for i, key in enumerate(optional):
-            if mask & (1 << i):
-                selected[key] = whole[key]
-        refs = tuple(selected[m.id] for m in rows if m.id in selected)
+        additions = {key: whole[key] for i, key in enumerate(optional) if mask & (1 << i)}
+        refs = tuple(dict.fromkeys((*[r for r in required if r.source_id not in additions],
+                                    *additions.values())))
+        if not refs or len(refs) > 16:
+            continue
         premises = ((refs,),)
         diagnostic["joint_trials"] += 1
         trial = minimum_evidence(bundle, question, premises, count_input=count,
@@ -268,6 +282,8 @@ def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=
             continue
         if not contains_updates(trial):
             raise ValueError("joint trial dropped mandatory update")
+        if not all(includes_ref(trial.citations, r) for r in existing):
+            raise ValueError("joint trial dropped existing evidence")
         diagnostic["joint_feasible"] += 1
         value = quality(trial)
         if value <= threshold:
@@ -300,7 +316,7 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
         require_validated_delivery(original)
         ordinary_ids = [m.id for m in original.relevant_memories]
         for arm in arms:
-            pipe.arm = "envelope" if arm == "joint_witness" else arm
+            pipe.arm = "envelope" if arm == "joint_monotone" else arm
             # Observe the same actual runtime handoff before the public API call.
             q, bundle, _ = await memory._evidence_candidates(question)
             require_validated_delivery(bundle)
@@ -323,11 +339,11 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
             if packet != expected or pipe.last != packed:
                 raise ValueError("public evidence preparation differs from observed native path")
             compact_attempted = False
-            if arm == "joint_witness":
+            if arm == "joint_monotone":
                 start = perf_counter()
                 premises, updates = joint_witness_plan(
                     question, snapshot_delivery_bundle(bundle), diagnostics, packet,
-                    reader.evidence_counter(q, BUDGET))
+                    reader.evidence_counter(q, BUDGET), preserve_baseline=True)
                 elapsed += round(1000 * (perf_counter() - start), 3)
                 if premises:
                     compact_attempted = True
@@ -345,6 +361,10 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
                     require_primary_and_updates(alternative, premises, updates)
                     if alternative.status == "covered":
                         from dataclasses import replace
+                        # Recheck after the actual guarded public delivery.
+                        if not preserves_spans(coordinates(packet.citations),
+                                               coordinates(alternative.citations)):
+                            raise ValueError("guarded proposal dropped baseline evidence")
                         # Host declaration is an experiment, not semantic proof.
                         packet = replace(alternative, status="partial")
             spans = coordinates(packet.citations)
@@ -414,6 +434,11 @@ async def freeze(blind, digest, tokenizer_dir, output):
     dev.write_new(output, dict(schema=SCHEMA, data_sha256=DATASET_SHA256, blind_sha256=digest,
                                budget=BUDGET, tokenizer_revision=REVISION, tokenizer_hashes=tokenizer_hashes,
                                model_calls=0, qa_accuracy=None, rows=results))
+
+
+def preserves_spans(before, after):
+    return all(any(k == j and c <= a and b <= d for j, c, d in after)
+               for k, a, b in before)
 
 
 def measure(pool, arm, gold):
@@ -578,6 +603,10 @@ def score(frozen, digest, data, output, tokenizer_dir):
             if set(baseline["packed"]) != set(alt["packed"]) or baseline["guarded"] != alt["guarded"]:
                 raise ValueError("paired pool drift")
             a, b = measure(p, baseline, gold), measure(p, alt, gold)
+            if not preserves_spans(baseline["spans"], alt["spans"]):
+                raise ValueError("frozen monotone arm dropped baseline coordinates")
+            if b["full_turns"] < a["full_turns"]:
+                raise ValueError("monotone span coverage regressed")
             if not alt["compact_attempted"] and (a != b or baseline["status"] != alt["status"]
                                                    or baseline["spans"] != alt["spans"]):
                 raise ValueError("unchanged arm drift")
