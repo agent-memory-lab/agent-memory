@@ -1,7 +1,10 @@
 """No model dependency: candidate cap, source accounting and frozen scoring."""
 import unittest
+from collections import Counter, deque
+from types import SimpleNamespace
 from experiments.public_longmemeval.v8_native_e5_depth import (
     candidate_arms, batches, coverage, validate_row, sources, MAX_CHARS, DEPTHS,
+    account_receipt,
 )
 
 
@@ -44,6 +47,19 @@ class NativeE5DepthTests(unittest.TestCase):
         self.assertEqual(list(batches(values)), [{"a": "a"}, {"b": "b", "c": "c"}])
         with self.assertRaises(ValueError):
             list(batches([("a", "a", 9)]))
+
+    def test_receipt_meter_survives_ring_eviction(self):
+        history = deque(maxlen=128)
+        runtime = SimpleNamespace(receipts=history)
+        usage = Counter()
+        for i in range(1, 201):
+            history.append(SimpleNamespace(task="embedding", outcome="completed", counted_input=i))
+            account_receipt(runtime, usage)
+        self.assertEqual(len(history), 128)
+        self.assertEqual(usage, {"calls": 200, "input_tokens": 20100})
+        history.append(SimpleNamespace(task="embedding", outcome="rejected", counted_input=None))
+        with self.assertRaises(ValueError):
+            account_receipt(runtime, usage)
 
     def test_coverage_never_counts_unanswerable_complete(self):
         v = coverage(self.row, {self.keys[3]})["8"]
