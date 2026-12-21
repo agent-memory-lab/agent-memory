@@ -155,7 +155,9 @@ def _validated_vector(
 class SemanticRetrieverPlugin:
     """Plugin Protocol v1 adapter for an external embedder and vector index."""
 
-    def __init__(self, embedder: SemanticEmbedder, index: SemanticIndex) -> None:
+    def __init__(self, embedder: SemanticEmbedder, index: SemanticIndex, *, max_candidates: int = 8) -> None:
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
+            raise ValueError("max_candidates must be an integer in 1..100")
         self._embedder = embedder
         self._index = index
         self._context: PluginContext | None = None
@@ -168,7 +170,7 @@ class SemanticRetrieverPlugin:
             config_schema={"type": "object", "additionalProperties": False},
             resource_limits=PluginResourceLimits(
                 timeout_ms=2_000,
-                max_candidates=8,
+                max_candidates=max_candidates,
                 max_batch_size=100,
                 max_concurrency=2,
             ),
