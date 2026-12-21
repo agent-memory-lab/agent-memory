@@ -1,0 +1,44 @@
+name: V8 exact duration guard calibration audit
+on:
+  push:
+    branches: [codex/v8-duration-judge-audit-20261221]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify the exact fixed-duration grammar before replay
+        working-directory: judge
+        env:
+          PYTHONPATH: src
+        run: |
+          set -eu
+          cp ../probe/experiments/public_longmemeval/v8_duration_guard*.py experiments/public_longmemeval/
+          cp ../probe/experiments/public_longmemeval/tests/test_v8_duration_guard.py tests/
+          python -m pip install pytest==8.4.2
+          python -m pytest -q -o addopts='' tests/test_v8_duration_guard.py
+      - name: Audit only the historical synthetic judge decisions
+        working-directory: judge
+        env:
+          PYTHONPATH: src
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api repos/agent-memory-lab/agent-memory/actions/jobs/156504751148/logs > "$RUNNER_TEMP/old.log"
+          python -m experiments.public_longmemeval.v8_duration_guard_audit "$RUNNER_TEMP/old.log"
+          rm -f "$RUNNER_TEMP/old.log"
