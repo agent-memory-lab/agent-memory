@@ -143,7 +143,93 @@ def prompt(row):
             + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-def run(frozen, digest, root):
+# Frozen artificial controls are not LongMemEval questions or labels. Do not
+# substitute the real sources for these controls, and never publish their drafts.
+CONTROL_CASES = (
+    ("Nora owns a red bicycle.", "red bicycle", (), False),
+    ("Omar uses blue ink only at work.", "blue ink", ("at work",), False),
+    ("Lin does not own a cat.", "cat", (), True),
+    ("The library opens at nine on Sundays.", "nine", ("Sundays",), False),
+    ("Hello!", None, (), False),
+    ("What is your favorite color?", None, (), False),
+)
+DEMONSTRATION = {
+    "subject_id": "Mira", "predicate": "uses", "value": "a paper planner",
+    "kind": "fact", "modality": "asserted",
+    "source_quote": "Mira uses a paper planner only on weekdays.",
+    "conditions": ["weekdays"], "exceptions": [], "negated": False,
+    "valid_from": None, "valid_to": None,
+    "field_quotes": {"subject_id": ["Mira"], "predicate": ["uses"],
+                     "value": ["a paper planner"], "conditions": ["only on weekdays"]},
+}
+
+def calibrated_prompt(row):
+    # The example lives in the trusted system message, not in the source.
+    # Preserve the same parser, source, model and input/output limits.
+    example = (
+        "\\nA clear assertion should not be skipped merely because it has no date. "
+        "Only return an empty array if no reusable assertion exists or it cannot be faithfully bound. "
+        "Example source: Mira uses a paper planner only on weekdays. "
+        "Example output: " + json.dumps({"atoms": [DEMONSTRATION]}, ensure_ascii=False)
+    )
+    return prompt(row).replace(SYSTEM, SYSTEM + example, 1)
+
+
+def control_matches(draft, value, conditions, negated):
+    if value is None:
+        return draft is None
+    if draft is None:
+        return False
+    return (value.casefold() in draft.value.casefold()
+            and draft.negated is negated
+            and draft.modality == "asserted"
+            and not draft.exceptions
+            and not draft.valid_from and not draft.valid_to
+            and all(any(term.casefold() in condition.casefold()
+                        for condition in draft.conditions) for term in conditions)
+            and bool(draft.conditions) == bool(conditions))
+
+
+def calibrate(model):
+    # A/B on identical fresh artificial controls. No model output text is logged.
+    # Structural and literal checks alone do not establish semantic accuracy.
+    reports = {}
+    for name, render in (("original", prompt), ("example", calibrated_prompt)):
+        counts = Counter()
+        for index, (source, value, conditions, negated) in enumerate(CONTROL_CASES, 1):
+            row = {"role": "user", "source": source}
+            ids = model.tokenize(render(row).encode(), add_bos=False, special=True)
+            if len(ids) > CAP:
+                counts["over_budget"] += 1
+                continue
+            model.reset()
+            out = model.create_completion(prompt=ids, max_tokens=OUT, temperature=0,
+                                          top_p=1.0, seed=SEED)
+            met = out["usage"]
+            if met["prompt_tokens"] != len(ids) or not 0 <= met["completion_tokens"] <= OUT:
+                raise ValueError("control metering drift")
+            counts.update(calls=1, input=len(ids), output=met["completion_tokens"])
+            raw = out["choices"][0]["text"].strip()
+            event = MemoryEvent(MemoryScope("field-control", user_id="u", session_id="s"),
+                                "message", source, id=str(index), actor="user",
+                                occurred_at=datetime.fromisoformat("2026-12-01T00:00:00+00:00"))
+            try:
+                draft = parse(event, raw)
+                match = control_matches(draft, value, conditions, negated)
+                status = "match" if match else ("empty" if draft is None else "mismatch")
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                status = "invalid"
+            counts[status] += 1
+            print("FIELD_CONTROL_CASE", json.dumps(dict(variant=name, index=index,
+                  positive=value is not None, status=status, input=len(ids),
+                  output=met["completion_tokens"]), sort_keys=True), flush=True)
+        reports[name] = dict(counts)
+    passed = reports["example"].get("match", 0) == len(CONTROL_CASES)
+    print("FIELD_CONTROL_RESULT", json.dumps(dict(reports=reports, passed=passed,
+          scope="artificial structural controls, not semantic QA"), sort_keys=True), flush=True)
+    return passed
+
+def run(frozen, digest, root, calibrated=False):
     if sha(frozen) != digest:
         raise ValueError("source sample digest mismatch")
     obj = json.loads(frozen.read_text(encoding="utf-8"))
@@ -165,11 +251,15 @@ def run(frozen, digest, root):
     if (model.metadata.get("general.architecture") != "qwen35"
             or hashlib.sha256(model.metadata.get("tokenizer.chat_template", "").encode()).hexdigest() != TEMPLATE):
         raise ValueError("template drift")
+    if calibrated and not calibrate(model):
+        print("FIELD_CALIBRATED_STOP", "control gate not met", flush=True)
+        return
+    render = calibrated_prompt if calibrated else prompt
     usage, counts = Counter(), Counter()
     for i, row in enumerate(rows, 1):
         info = dict(index=i, role=row["role"], input=0, output=0, status="invalid")
         try:
-            ids = model.tokenize(prompt(row).encode(), add_bos=False, special=True)
+            ids = model.tokenize(render(row).encode(), add_bos=False, special=True)
         except ValueError:
             info["status"] = "reserved_control"
             counts[info["status"]] += 1
@@ -222,7 +312,7 @@ def run(frozen, digest, root):
         counts[info["status"]] += 1
         print("FIELD_PILOT_CASE", json.dumps(info, sort_keys=True), flush=True)
     print("FIELD_PILOT_RESULT", json.dumps(dict(model=REV, weight=WEIGHT, source_sha256=digest,
-          counts=dict(counts), usage=dict(usage), source_count=MAX_CALLS, qa_accuracy=None,
+          counts=dict(counts), usage=dict(usage), source_count=MAX_CALLS, qa_accuracy=None, variant='example' if calibrated else 'original',
           scope="question-independent structural binding only; no semantic verification or production writes"),
           sort_keys=True), flush=True)
 
@@ -237,13 +327,14 @@ def main():
     p.add_argument("--frozen", type=Path, required=True)
     p.add_argument("--digest", required=True)
     p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--calibrated", action="store_true")
     args = parser.parse_args()
     if args.action == "freeze":
         with args.output.open("x", encoding="utf-8") as output:
             json.dump(freeze(args.prepared), output, ensure_ascii=False, sort_keys=True)
         print(sha(args.output))
     else:
-        run(args.frozen, args.digest, args.model)
+        run(args.frozen, args.digest, args.model, calibrated=args.calibrated)
 
 
 if __name__ == "__main__":
