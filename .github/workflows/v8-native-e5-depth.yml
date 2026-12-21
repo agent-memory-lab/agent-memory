@@ -1,0 +1,67 @@
+name: V8 native E5 development candidate replay
+on:
+  push:
+    branches: [codex/v8-native-e5-replay-20261222]
+    paths: [.github/workflows/v8-native-e5-depth.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-native-e5-replay-20261222
+  cancel-in-progress: false
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate candidate fusion, accounting and native adapter contracts
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_native_e5_depth
+      - name: Prepare frozen development projection
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire pinned public E5 artifacts
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+      - name: Freeze native candidate replay without labels
+        id: replay
+        run: |
+          set -euo pipefail
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          python -m experiments.public_longmemeval.v8_native_e5_depth run --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/e5" --output "$RUNNER_TEMP/trace.json"
+          digest=$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Verify frozen trace then score development labels
+        env:
+          TRACE_SHA: ${{ steps.replay.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_native_e5_depth score --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" --digest "$TRACE_SHA" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/report.json"
+          cat "$RUNNER_TEMP/report.json"
+      - name: Remove temporary corpus, candidate trace and labels
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/e5"
+          rm -f "$RUNNER_TEMP/trace.json" "$RUNNER_TEMP/report.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
