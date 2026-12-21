@@ -57,3 +57,11 @@ def test_real_guarded_dispatch_and_output_block(tmp_path):
                 })())[1])
             assert gone.status == "missing_premise" and gone.total_model_calls == 0
     asyncio.run(run())
+
+def test_cls_null_and_cross_source_predictions_are_rejected():
+    from experiments.public_longmemeval.v8_null_span_reader import best_context_span
+    def best(starts, ends):
+        return best_context_span(starts, ends, [(0, 0), (0, 2), (4, 6)], [None, 1, 1], [(0, 2), (4, 6)])
+    assert best([2, 2, 0], [2, 2, 0]) is None
+    assert best([3, 5, 0], [3, 0, 5]) is None
+    assert best([1, 2, 0], [1, 3, 0]) == (1, 0, 2)

@@ -1,4 +1,4 @@
-name: V8 blind handoff Reader replay
+name: V8 blind handoff Reader null-span comparison
 on:
   push:
     branches: [codex/v8-handoff-reader-20261221]
@@ -54,6 +54,7 @@ jobs:
           cp audit/experiments/public_longmemeval/tests/test_v8_slot_binding_probe.py work/tests/
           cp causal/experiments/public_longmemeval/v8_asof_probe.py work/experiments/public_longmemeval/
           cp causal/experiments/public_longmemeval/tests/test_v8_asof_probe.py work/tests/
+          cp probe/experiments/public_longmemeval/v8_null_span_reader.py work/experiments/public_longmemeval/
           cp probe/experiments/public_longmemeval/v8_handoff_reader.py work/experiments/public_longmemeval/
           cp probe/experiments/public_longmemeval/tests/test_v8_handoff_reader.py work/tests/
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
@@ -66,18 +67,23 @@ jobs:
             curl -fsSL --retry 2 --max-time 120 --max-filesize 20000000 "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$dir/$f"
           done
           echo "fe2ebbbbde2985be723e0ce18217853e4020c5e9d35bd07be2c27ab9d3ead57a  $dir/tokenizer.json" | sha256sum -c -
-          cp -r "$dir" "$RUNNER_TEMP/small"
-          curl -fsSL --retry 3 --max-time 300 --max-filesize 400000000 "https://huggingface.co/google/flan-t5-small/resolve/$rev/model.safetensors" -o "$RUNNER_TEMP/small/model.safetensors"
-          echo "495fa51e204676f1a857a9fc13c4c89f3f5ba9f480b898cebca02add25e6d749  $RUNNER_TEMP/small/model.safetensors" | sha256sum -c -
-          dir="$RUNNER_TEMP/base"
+          dir="$RUNNER_TEMP/mini"
           mkdir -p "$dir"
-          rev=7bcac572ce56db69c1ea7c8af255c5d7c9672fc2
+          rev=8a0111575f579698cae155af069d4b4db6fbe6a7
           echo "$rev" > "$dir/revision"
-          for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model model.safetensors; do
-            curl -fsSL --retry 3 --max-time 300 --max-filesize 1100000000 "https://huggingface.co/google/flan-t5-base/resolve/$rev/$f" -o "$dir/$f"
+          for f in config.json tokenizer_config.json special_tokens_map.json vocab.txt model.safetensors; do
+            curl -fsSL --retry 3 --max-time 240 --max-filesize 160000000 "https://huggingface.co/deepset/minilm-uncased-squad2/resolve/$rev/$f" -o "$dir/$f"
           done
-          echo "1dfb70afdcedceb9f9fae2f9b68e004ad934361fb35b9b2bd50b45ea90790fc8  $dir/model.safetensors" | sha256sum -c -
-          sha256sum "$dir/tokenizer.json" "$RUNNER_TEMP/small/tokenizer.json"
+          echo "240478c7251d5e55be35feb47177054b960259b9328af662ea3cee87ce9755a6  $dir/model.safetensors" | sha256sum -c -
+          dir="$RUNNER_TEMP/roberta"
+          mkdir -p "$dir"
+          rev=adc3b06f79f797d1c575d5479d6f5efe54a9e3b4
+          echo "$rev" > "$dir/revision"
+          for f in config.json tokenizer_config.json special_tokens_map.json vocab.json merges.txt model.safetensors; do
+            curl -fsSL --retry 3 --max-time 240 --max-filesize 510000000 "https://huggingface.co/deepset/roberta-base-squad2/resolve/$rev/$f" -o "$dir/$f"
+          done
+          echo "ac5db66fdcfecb400345d09787b71009d60805ef9883451071669cf951b5e2c7  $dir/model.safetensors" | sha256sum -c -
+          sha256sum "$dir"/{tokenizer_config.json,merges.txt,vocab.json} "$RUNNER_TEMP/mini/vocab.txt"
       - name: Apply pinned envelope patch and test causal input filtering
         working-directory: work
         env:
@@ -120,7 +126,7 @@ jobs:
           TRACE_DIGEST: ${{ steps.freeze.outputs.digest }}
         run: |
           set -eu
-          for size in small base; do
+          for size in mini roberta; do
             test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
             python -m experiments.public_longmemeval.v8_handoff_reader freeze "$RUNNER_TEMP" "$size" "$TRACE_DIGEST"
             echo "$size=$(sha256sum "$RUNNER_TEMP/$size.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -134,8 +140,8 @@ jobs:
         run: |
           python -m experiments.public_longmemeval.download_full
           python -m experiments.public_longmemeval.v8_slot_binding_probe score --frozen "$RUNNER_TEMP/envelope-trace.json" --digest "$TRACE_DIGEST" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/envelope-score.json" --tokenizer "$RUNNER_TEMP/tokenizer"
-          for size in small base; do
-            if [ "$size" = small ]; then digest="${{ steps.reader.outputs.small }}"; else digest="${{ steps.reader.outputs.base }}"; fi
+          for size in mini roberta; do
+            if [ "$size" = mini ]; then digest="${{ steps.reader.outputs.mini }}"; else digest="${{ steps.reader.outputs.roberta }}"; fi
             python -m experiments.public_longmemeval.v8_handoff_reader score "$RUNNER_TEMP" "$size" "$digest" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
           done
-          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP"/{small,base,envelope-trace,envelope-score}.json
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP"/{mini,roberta,envelope-trace,envelope-score}.json

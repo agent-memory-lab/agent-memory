@@ -14,10 +14,11 @@ from agent_memory.retrieval.evidence_research_reader import (
     ExtractiveEvidenceReader, ResearchModelReply, SpanProposalReader,
 )
 from . import v8_slot_binding_probe as plan
+from .v8_null_span_reader import READERS, runner
 from . import v8_reader_delivery as src
 
 CONTROL = "102e97200e885fd6ffe6c08dee8529d3c7065c82580c4410d7617a2a31986bbd"  # run 50718935088
-MODELS = {"small": plan.REVISION, "base": "7bcac572ce56db69c1ea7c8af255c5d7c9672fc2"}
+MODELS = {**READERS, "small": plan.REVISION, "base": "7bcac572ce56db69c1ea7c8af255c5d7c9672fc2"}
 LIMIT = 48
 
 
@@ -104,7 +105,7 @@ async def dispatch(memory, question, refs, prompt, size, kind, count, predict):
                 host=int(answer.answer_source == "evidence"), declared=src.coordinates(answer.reader_citations))
 
 
-async def replay(db, query, corpus, ranker, frozen, count, predict):
+async def replay(db, query, corpus, ranker, frozen, count, predict, null_read=None):
     question = query["question"]
     rows = src.ranked(question, corpus, role_aware=ranker == "role_aware")
     if (src.stable(question) != frozen["question_digest"]
@@ -127,7 +128,8 @@ async def replay(db, query, corpus, ranker, frozen, count, predict):
             if not p["spans"]:
                 if p["tokens"]:
                     raise ValueError("empty packet with tokens")
-                output[arm] = {k: dict(calls=0, status="no_plan") for k in ("quote", "span")}
+                modes = ("qa",) if null_read else ("quote", "span")
+                output[arm] = {k: dict(calls=0, status="no_plan") for k in modes}
                 continue
             if arm == "joint_rescue" and frozen["arms"]["envelope"]["spans"] == p["spans"]:
                 if frozen["arms"]["envelope"]["tokens"] != p["tokens"]:
@@ -142,6 +144,9 @@ async def replay(db, query, corpus, ranker, frozen, count, predict):
             if (prompt.status != "covered" or prompt.citations != refs
                     or prompt.input_tokens != p["tokens"] or p["status"] != "partial"):
                 raise ValueError("packet reconstruction drift")
+            if null_read:
+                output[arm] = {"qa": await null_read(memory, question, refs, prompt.prompt)}
+                continue
             pair = {}
             for name, kind in (("quote", ExtractiveEvidenceReader), ("span", LocatedSpan)):
                 pair[name] = await dispatch(memory, question, refs, prompt.prompt,
@@ -161,7 +166,15 @@ async def freeze(root, digest, model):
             or data["budget"] != plan.BUDGET or data["model_calls"] != 0
             or len(data["rows"]) != 50 or {x["case_id"] for x in data["rows"]} != plan.development_ids()):
         raise ValueError("blind input drift")
-    count, predict = load(root / model, MODELS[model])
+    null_read = None
+    if model in READERS:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
+        _, _, count = plan.bind(tokenizer)
+        null_read = runner(root, model)
+        predict = None
+    else:
+        count, predict = load(root / model, MODELS[model])
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         for i, (raw, frozen) in enumerate(zip(json.loads(blind.read_bytes())["rows"], data["rows"], strict=True)):
@@ -170,10 +183,10 @@ async def freeze(root, digest, model):
                 raise ValueError("bad query")
             c = plan.visible(q, c, {s["source_id"]: s["occurred_at"] for s in c["sessions"]})
             prompt = ExtractiveEvidenceReader.render(json.dumps(dict(question=q["question"], evidence=[])))
-            result = {"empty": observe(predict(prompt))}
+            result = {} if null_read else {"empty": observe(predict(prompt))}
             for ranker in plan.RANKERS:
                 result[ranker] = await replay(Path(tmp) / f"{i}-{ranker}.db", q, c, ranker,
-                                              frozen["rankers"][ranker], count, predict)
+                                              frozen["rankers"][ranker], count, predict, null_read)
             results[q["case_id"]] = result
     src.dev.write_new(root / (model + ".json"), dict(trace=digest, model=MODELS[model], rows=results))
 
@@ -210,9 +223,11 @@ def score(root, model, digest, data):
         result = trace["rows"][key]
         gold = {} if "_abs" in raw["question_id"] else src.labels(raw)
         ref = src.literal_digest(raw["answer"]) if gold else None
-        empty = result["empty"]
-        summary = {"empty": dict(exact=int(bool(ref) and empty["raw"] == ref),
-                                 input=empty["input"], output=empty["output"], calls=1)}
+        summary = {}
+        if model not in READERS:
+            empty = result["empty"]
+            summary["empty"] = dict(exact=int(bool(ref) and empty["raw"] == ref),
+                                    input=empty["input"], output=empty["output"], calls=1)
         for ranker in plan.RANKERS:
             prior = row["rankers"][ranker]
             names = ("baseline_full", "baseline_complete", "baseline_tokens", "joint_full",
@@ -220,12 +235,24 @@ def score(root, model, digest, data):
             control.append(" ".join([key, ranker] + [str(prior[k]) for k in names]))
             for arm, prefix in zip(plan.ARMS, ("baseline", "joint"), strict=True):
                 full = prior[prefix + "_complete"]
-                for mode in ("quote", "span"):
+                for mode in (("qa",) if model in READERS else ("quote", "span")):
                     rec = result[ranker][arm][mode]
-                    if rec["calls"] and rec["input"] != prior[prefix + "_tokens"]:
+                    if mode != "qa" and rec["calls"] and rec["input"] != prior[prefix + "_tokens"]:
                         raise ValueError("score input drift")
                     name = ranker + "_" + prefix + "_" + mode
                     m = metrics(rec, gold, ref, full)
+                    if mode == "qa":
+                        keep = int(rec.get("keep", False))
+                        m.update(overflow=int(rec["status"] == "retokenized_overflow"),
+                                 null=int(rec["status"] == "explicit_abstain"),
+                                 invalid=int(rec["status"] in ("invalid_answer", "rendered_count_over_budget")),
+                                 filtered_exact=m["exact"] * keep, filtered_return=m["returned"] * keep,
+                                 filtered_false=m["false_return"] * keep,
+                                 full_cite=src.coverage(rec.get("declared", []), gold)["all_full"],
+                                 extracted=rec.get("extracted", 0), multi=int(len(gold) > 1))
+                        if m["no_plan"] + m["overflow"] + m["null"] + m["invalid"] + m["returned"] != 1:
+                            raise ValueError("unaccounted answer decision")
+                        del m["raw_exact"]
                     if prefix == "joint":
                         before = summary[ranker + "_baseline_" + mode]
                         m.update(gain=int(m["exact"] > before["exact"]), loss=int(m["exact"] < before["exact"]),
