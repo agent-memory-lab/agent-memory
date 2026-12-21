@@ -68,7 +68,7 @@ class Counterevidence(unittest.TestCase):
         return s.scope_decision(mode, roles, {"a": u})
 
     def test_instruction_and_ordinary_counterexample(self):
-        for mode in s.ARMS:
+        for mode in s.DIAGNOSTICS:
             self.assertEqual(self.screen(mode, "Do not forget the address."), "propose")
             for text in ["Your application was not accepted.", "Correction: you never filed it.",
                          "That was not the date.", "Do not call because the pass is invalid.",
@@ -79,7 +79,7 @@ class Counterevidence(unittest.TestCase):
                 self.assertNotEqual(self.screen(mode, text), "propose", text)
 
     def test_disconnected_change_is_still_blocked(self):
-        for mode in s.ARMS:
+        for mode in s.DIAGNOSTICS:
             for outside in (" Your appointment moved.", " It was not signed.", " You said it expired."):
                 self.assertNotEqual(self.screen(mode, "Do not forget the address.", suffix=outside), "propose")
                 self.assertNotEqual(self.screen(mode, "Do not forget the address.", prefix=outside), "propose")
@@ -95,3 +95,36 @@ class Counterevidence(unittest.TestCase):
         self.assertEqual(self.screen("context", "If not needed, skip this step."), "propose")
         self.assertNotEqual(self.screen("advice", "If not needed, skip this step."), "propose")
         self.assertNotEqual(self.screen("context", "If your access was not approved, call."), "propose")
+
+
+class FullReminder(unittest.TestCase):
+    def gate(self, body, text=None, question="Where is my appointment?"):
+        if text is None:
+            text = body
+        t = SimpleNamespace(span=SimpleNamespace(start=0, end=len("assistant: "+text)))
+        roles = {"a": ("assistant", body), "u": ("user", "My appointment is at noon in Hall A.")}
+        return s.reminder_gate(question, roles, {"a": t})
+
+    def test_matched_reminder_only(self):
+        self.assertEqual(self.gate("Do not forget the appointment."), "propose")
+        self.assertEqual(self.gate("Please don't forget your appointment!"), "propose")
+        self.assertNotEqual(self.gate("Do not forget the appointment.", question="Where is my reappointment?"), "propose")
+        self.assertNotEqual(self.gate("Do not forget the appointment tomorrow.",
+                                      question="Where is my appointment tomorrow?"), "propose")
+
+    def test_no_lost_counterevidence(self):
+        reminder = "Do not forget the appointment."
+        for suffix in (" The venue is now Hall B.", " The clerk says Thursday.",
+                       " The appointment is at five, not three.", "\nLocation: East.",
+                       " The original time stands.", " It starts at 11:15."):
+            self.assertNotEqual(self.gate(reminder+suffix, reminder), "propose")
+        for text in ("Do not use the appointment time from the first email.",
+                     "Do not rely on the earlier appointment date.",
+                     "Don't use the old appointment address.", "Do not forget the new appointment.",
+                     "Do not forget the appointment is tomorrow.", "Try not to use the old form."):
+            self.assertNotEqual(self.gate(text), "propose")
+
+    def test_vetoes_cannot_be_overridden(self):
+        for text in ("Your time was not approved.", "Correction: please don't forget the appointment.",
+                     "Do not forget your appointment unless rescheduled."):
+            self.assertNotEqual(self.gate(text), "propose")

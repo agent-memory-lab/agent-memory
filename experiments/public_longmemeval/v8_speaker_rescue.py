@@ -1,7 +1,7 @@
 """Blind personal-history recovery with abstention on possible counterevidence.
 
-Only the original empty plans may change. Test three lexical screens against
-the earlier author-only ablation. No default policy or claim of entailment.
+Only the original empty plans may change. Keep the earlier screens for
+counterexamples, never pass their decisions alone to the Reader. No default policy or claim of entailment.
 """
 import asyncio
 from collections import Counter
@@ -23,8 +23,9 @@ STATE = re.compile(
     r"previous\w*|formerly|updated?|no longer|cancel\w*|unless|except\w*|never|"
     r"you (?:said|wrote|told|asked|mention\w*|were|are|had|have|did|do|don't|didn't)|"
     r"your \w+(?: \w+){0,3} (?:was|is|has|had|will|would|cannot|does))\b", re.I)
-SCHEMA = "v8-personal-recovery/2"
-ARMS = ("advice", "context", "veto")
+SCHEMA = "v8-personal-recovery/3"
+DIAGNOSTICS = ("advice", "context", "veto")
+ARMS = ("reminder",)
 MAX_CALLS = 100
 
 
@@ -109,7 +110,7 @@ MIXED = re.compile(r"[,;:]|\b(?:but|although|because|since|however|unless|except
 
 def scope_decision(mode, roles, updates):
     """Return a veto category without logging source text or identifiers."""
-    if mode not in ARMS:
+    if mode not in DIAGNOSTICS:
         raise ValueError("unknown gate")
     for k, (role, body) in roles.items():
         if role == "assistant" and REVISION.search(body):
@@ -153,6 +154,34 @@ def scope_decision(mode, roles, updates):
     return "propose"
 
 
+# Intentionally much narrower than the diagnostic policies. Treat a full turn
+# as optional only for a plain reminder of a topic repeated in the question.
+# No "do not use ...", new value, extra sentence, new object or embedded date.
+REMINDER = re.compile(
+    r"(?:please )?(?:do not|don't|don’t) forget (?:the |your )?"
+    r"(?P<topic>[a-z]+(?: [a-z]+){0,3})[.!]?", re.I | re.ASCII)
+
+
+def reminder_gate(question, roles, updates):
+    """Further restrict the advice arm. It cannot restore a vetoed packet."""
+    verdict = scope_decision("advice", roles, updates)
+    if verdict != "propose":
+        return verdict
+    for k in updates:
+        role, body = roles[k]
+        if role == "user":
+            continue
+        match = REMINDER.fullmatch(body.strip()) if role == "assistant" else None
+        if not match:
+            return "unresolved_directive"
+        topic = match["topic"].casefold()
+        if (re.search(r"\b(?:earlier|old|original|prior|new|previous|last|next|now|"
+                      r"not|no|to|is|was|at|before|after|today|tomorrow|yesterday)\b", topic)
+                or not re.search(r"\b" + re.escape(topic) + r"\b", question.casefold())):
+            return "unbound_topic"
+    return "propose"
+
+
 def select(question, bundle, roles, diagnostics, count, mode):
     from agent_memory.retrieval.evidence import SourceEvidence
     from . import v8_qwen_native_budget as native
@@ -164,7 +193,9 @@ def select(question, bundle, roles, diagnostics, count, mode):
         raise ValueError("original update group drift")
     # Keep the entire turn for every retained update, including author and any
     # antecedent outside the matched interval. Never trim a correction to fit.
-    decision = scope_decision(mode, roles, updates)
+    if mode != "reminder":
+        raise ValueError("the diagnostic screens cannot authorize a recovery")
+    decision = reminder_gate(question, roles, updates)
     if decision != "propose":
         return None, [], 0, decision
     optional = exclusions("author_probe", roles, updates)
