@@ -73,7 +73,7 @@
     "src/agent_memory/derived/question_service.py": "8e58085a50f171654f18b72f7125d3745123b8e1",
     "src/agent_memory/domain.py": "0b1238faa768f3d42a014fc8c46e729f42bd8f51",
     "src/agent_memory/event_identity.py": "aaf4c3c64ac214b535b546bbba801c3e41c60101",
-    "src/agent_memory/kernel.py": "f204b3e3aee777c5c3ef6c2ed03a17060c2f187e",
+    "src/agent_memory/kernel.py": "1bee4c4ad6c79ebca8da57c5d547ee046918dadb",
     "src/agent_memory/mcp.py": "64ef25a45561ed6117a616a2c4b5287bd1d3a758",
     "src/agent_memory/model_execution.py": "9e07875840a75139d9cb55e71c3f8d97774b5308",
     "src/agent_memory/model_routing.py": "bc8396a2120a4313c2407c4a7365151b9dcd7e34",
