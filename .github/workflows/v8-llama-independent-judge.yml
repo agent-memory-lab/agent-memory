@@ -1,0 +1,69 @@
+name: V8 independent cross-family Llama judge calibration
+on:
+  push:
+    branches: [codex/v8-llama-judge-20261221]
+    paths: [.github/workflows/v8-llama-independent-judge.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-llama-independent-judge-20261221
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: probe
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify unchanged evaluator and synthetic gate
+        run: |
+          set -euo pipefail
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py work/experiments/public_longmemeval/
+          cp probe/experiments/public_longmemeval/v8_llama_independent_judge.py work/experiments/public_longmemeval/
+          python -m pip install --no-cache-dir pytest==8.4.2
+          cd work
+          export PYTHONPATH=src:packages/local-models/src
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_llama_independent_judge self-test
+      - name: Acquire pinned Llama weights and runtime
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/llama"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 6000000
+          rev=c17199b442aed9e7c9935d2a1b36ad9e1c0416a0
+          f=Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5100000000 \
+            "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "f2be3e1a239c12c9f3f01a962b11fb2807f8032fdb63b0a5502ea42ddef55e44  $dir/$f" | sha256sum -c -
+      - name: Evaluate both label mappings on 84 synthetic cases only
+        working-directory: work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+        run: |
+          set -euo pipefail
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_llama_independent_judge calibrate "$RUNNER_TEMP/llama"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
