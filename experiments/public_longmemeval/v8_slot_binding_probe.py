@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+from itertools import product
 import json
 import re
 from pathlib import Path
@@ -27,13 +28,13 @@ from agent_memory.retrieval.premise_discovery import (
 from .v8_asof_probe import visible
 from examples.v8_evidence_answer import REVISION
 from . import development_retrieval as dev
-from .public_retrieval import DATASET_SHA256, sha, stable
+from .public_retrieval import DATASET_SHA256, sha, stable, timestamp
 from .v8_mandatory_plan_audit import SCHEMA as BLIND_SCHEMA
 from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-slot-binding/2"
+SCHEMA = "v8-slot-binding/3"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
 ARMS = ("envelope", "slot_binding")
@@ -274,7 +275,9 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
                         raise ValueError("unbound source span")
             elif packet.prompt or packet.input_tokens:
                 raise ValueError("empty packet contains input")
-            trace[arm] = dict(packed=packed, guarded=guarded, status=packet.status,
+            primary = next((m.id for m in bundle.relevant_memories
+                            if m.id in diagnostics["initial_ids"]), None) if diagnostics.get("initial_ids") else None
+            trace[arm] = dict(packed=packed, guarded=guarded, primary=primary, status=packet.status,
                               branch=diagnostics["branch"], spans=spans,
                               tokens=packet.input_tokens or 0, ms=elapsed,
                               compact_attempted=compact_attempted,
@@ -288,7 +291,8 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
         require_validated_delivery(after)
         if [m.id for m in after.relevant_memories] != ordinary_ids:
             raise ValueError("ordinary recall changed by explicit evidence envelope")
-    return dict(ranking=list(sizes.items()), eligible=list(eligible), ordinary=ordinary_ids, arms=trace)
+    return dict(ranking=list(sizes.items()), eligible=list(eligible), ordinary=ordinary_ids,
+                question_digest=stable(question), source_digests={r.source_id: stable(r.text) for r in rows}, arms=trace)
 
 
 async def freeze(blind, digest, tokenizer_dir, output):
@@ -366,7 +370,96 @@ def counterfactual_metrics(pool, baseline, alt, gold):
     return dict(counts)
 
 
-def score(frozen, digest, data, output):
+def canonical_gold_family(question, texts, gold, ordered, count_text, budget=BUDGET):
+    """Evaluator-only bounded family: skip, full labelled body, or full turn with role.
+
+    Exact Reader tokens for every plan in this *fixed-order* family; not a
+    global lower bound on cost or upper bound across all possible renderings.
+    No answer text, plan or coordinates are returned to a selector.
+    """
+    if len(ordered) != len(set(ordered)) or len(ordered) > DEPTH:
+        raise ValueError("invalid guarded order")
+    options = []
+    for key in ordered:
+        if key not in gold:
+            continue
+        a, b = gold[key]
+        text = texts[key]
+        if not 0 <= a < b <= len(text):
+            raise ValueError("invalid oracle label bounds")
+        options.append((None, (key, a, b), (key, 0, len(text))))
+    best_full = 0
+    min_all = None
+    tested = 0
+    for variant in product(*options):
+        spans = [x for x in variant if x is not None]
+        if not spans:
+            continue
+        evidence = [dict(id=k, start=a, end=b, text=texts[k][a:b])
+                    for k, a, b in spans]
+        tokens = count_text(ExtractiveEvidenceReader.render(json.dumps(
+            dict(question=question, evidence=evidence), ensure_ascii=False)))
+        if type(tokens) is not int or tokens <= 0:
+            raise ValueError("invalid Reader token count")
+        tested += 1
+        if tokens <= budget:
+            best_full = max(best_full, len(spans))
+        if len(spans) == len(gold):
+            min_all = tokens if min_all is None else min(min_all, tokens)
+    return dict(family_max_turns=best_full, family_min_all_tokens=min_all,
+                family_plans=tested)
+
+
+def family_metrics(raw, pool, arm, gold, count_text):
+    if stable(raw["question"]) != pool["question_digest"]:
+        raise ValueError("question identity mismatch")
+    cutoff = timestamp(raw["question_date"])
+    texts = {}
+    visible_ids = set()
+    for s, (date, session) in enumerate(zip(raw["haystack_dates"], raw["haystack_sessions"], strict=True)):
+        for i, turn in enumerate(t for t in session if t["role"] in ("user", "assistant")):
+            key = f"session-{s:04d}.t{i:04d}"
+            if key in gold or key in pool["source_digests"]:
+                texts[key] = turn["role"] + ": " + turn["content"]
+                if timestamp(date) <= cutoff:
+                    visible_ids.add(key)
+    sizes = dict(pool["ranking"])
+    if (set(sizes) != set(pool["source_digests"])
+            or any(k not in visible_ids or len(texts[k]) != n
+                   or stable(texts[k]) != pool["source_digests"][k] for k,n in sizes.items())):
+        raise ValueError("frozen source identity or visibility mismatch")
+    base = measure(pool, arm, gold)
+    guarded = arm["guarded"]
+    primary = arm["primary"]
+    if primary is not None and primary not in guarded:
+        raise ValueError("invalid primary identity")
+    if not gold:
+        return dict(family_abstention=1)
+    family = canonical_gold_family(raw["question"], texts, gold, guarded, count_text)
+    if base["all_full"]:
+        outcome = "native_complete"
+    elif not set(gold) <= visible_ids:
+        outcome = "time_unavailable"
+    elif not set(gold) <= set(sizes):
+        outcome = "candidate_missing"
+    elif not set(gold) <= set(guarded):
+        outcome = "admission_or_guard_missing"
+    elif family["family_max_turns"] == len(gold):
+        outcome = "canonical_feasible_native_incomplete"
+    else:
+        outcome = "canonical_family_over_budget"
+    return dict(family_answerable=1, **{outcome: 1},
+                primary_in_gold=int(primary in gold),
+                primary_observed=int(primary is not None),
+                family_max_turns=family["family_max_turns"],
+                family_plans=family["family_plans"],
+                family_all_feasible=int(family["family_max_turns"] == len(gold)),
+                # Aggregate counts only, never gold coordinates or plans.
+                family_min_all_tokens_sum=family["family_min_all_tokens"] or 0,
+                family_all_present=int(family["family_min_all_tokens"] is not None))
+
+
+def score(frozen, digest, data, output, tokenizer_dir):
     if sha(frozen) != digest or sha(data) != DATASET_SHA256:
         raise ValueError("score identity drift")
     trace = json.loads(frozen.read_text())
@@ -376,6 +469,11 @@ def score(frozen, digest, data, output):
             or trace["qa_accuracy"] is not None or trace["tokenizer_revision"] != REVISION
             or len(trace["rows"]) != 50 or {r["case_id"] for r in trace["rows"]} != expected):
         raise ValueError("trace identity drift")
+    if (tokenizer_dir / "revision").read_text().strip() != REVISION or {p.name: sha(p) for p in tokenizer_dir.iterdir() if p.is_file()} != trace["tokenizer_hashes"]:
+        raise ValueError("evaluator tokenizer drift")
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+    _, _, count_text = bind(tokenizer)
     rows = {r["case_id"]: r for r in trace["rows"]}
     totals = {r: Counter() for r in RANKERS}
     cases = []
@@ -410,7 +508,8 @@ def score(frozen, digest, data, output):
                            packet_gained=max(b["packet"]-a["packet"], 0),
                            baseline_tokens=a["tokens"], slot_tokens=b["tokens"],
                            **alt["binding_relations"],
-                           **counterfactual_metrics(p, baseline, alt, gold))
+                           **counterfactual_metrics(p, baseline, alt, gold),
+                           **family_metrics(raw, p, baseline, gold, count_text))
             totals[r].update(metrics)
             result[r] = metrics
         cases.append(dict(case_id=key, rankers=result))
@@ -431,7 +530,7 @@ def main():
     if args.command == "freeze":
         asyncio.run(freeze(args.blind, args.digest, args.tokenizer, args.output))
     else:
-        score(args.frozen, args.digest, args.data, args.output)
+        score(args.frozen, args.digest, args.data, args.output, args.tokenizer)
 
 
 if __name__ == "__main__":

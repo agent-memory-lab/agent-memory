@@ -100,7 +100,7 @@ jobs:
           TRACE_DIGEST: ${{ steps.freeze.outputs.digest }}
         run: |
           python -m experiments.public_longmemeval.download_full
-          python -m experiments.public_longmemeval.v8_slot_binding_probe score --frozen "$RUNNER_TEMP/envelope-trace.json" --digest "$TRACE_DIGEST" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/envelope-score.json"
+          python -m experiments.public_longmemeval.v8_slot_binding_probe score --frozen "$RUNNER_TEMP/envelope-trace.json" --digest "$TRACE_DIGEST" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/envelope-score.json" --tokenizer "$RUNNER_TEMP/tokenizer"
           rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
       - name: Record sanitized aggregate and per-case score digest without artifact storage
         run: |
