@@ -1,0 +1,42 @@
+name: V8 native E5 tokenizer receipt audit
+on:
+  push:
+    branches: [codex/v8-native-e5-replay-20261222]
+    paths: [.github/workflows/v8-native-e5-usage.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate receipt ring accounting regression
+        run: |
+          python -m pip install --only-binary=:all: tokenizers==0.21.4
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_native_e5_depth
+      - name: Prepare frozen development projection, remove evaluator data
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Recompute input reservation using only pinned E5 tokenizer
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236/tokenizer.json -o "$RUNNER_TEMP/tokenizer.json"
+          python -m experiments.public_longmemeval.v8_native_e5_usage --prepared "$RUNNER_TEMP/prepared" --tokenizer "$RUNNER_TEMP/tokenizer.json"
+      - name: Remove temporary source files
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared"
+          rm -f "$RUNNER_TEMP/tokenizer.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
