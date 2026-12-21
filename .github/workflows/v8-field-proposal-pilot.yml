@@ -11,7 +11,7 @@ concurrency:
 jobs:
   pilot:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       PYTHONPATH: src
       HF_HUB_OFFLINE: '1'
@@ -48,14 +48,14 @@ jobs:
           f=Qwen3.5-9B-Q4_K_M.gguf
           curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
           echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
-      - name: Run bounded question-independent source proposal pilot
+      - name: Run matched synthetic controls then gated real-source replay
         env:
           SOURCE_SHA: ${{ steps.freeze.outputs.digest }}
         run: |
           set -euo pipefail
           test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
           test ! -e "$RUNNER_TEMP/prepared"
-          python -m experiments.public_longmemeval.v8_field_proposal_pilot run --frozen "$RUNNER_TEMP/field-sources.json" --digest "$SOURCE_SHA" --model "$RUNNER_TEMP/qwen35"
+          python -m experiments.public_longmemeval.v8_field_proposal_pilot run --frozen "$RUNNER_TEMP/field-sources.json" --digest "$SOURCE_SHA" --model "$RUNNER_TEMP/qwen35" --calibrated
       - name: Remove temporary source sample
         if: always()
         run: rm -f "$RUNNER_TEMP/field-sources.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json; rm -rf "$RUNNER_TEMP/prepared"
