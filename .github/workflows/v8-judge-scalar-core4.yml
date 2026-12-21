@@ -1,0 +1,113 @@
+name: V8 independent exact-scalar strict core4 judge
+on:
+  push:
+    branches: [codex/v8-core4-cloud-20261219]
+    paths: [.github/workflows/v8-judge-scalar-core4.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-core4-cloud-development-20261219
+  cancel-in-progress: false
+jobs:
+  strict-core4:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify unchanged evaluator contracts and fresh scalar guards
+        run: |
+          python -m pip install --no-cache-dir pytest==8.4.2
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_judge_scalar_core4 self-test
+      - name: Install pinned CPU backend and acquire verified independent judge
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 \
+            "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo 'cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  '"$dir/$f" | sha256sum -c -
+      - name: Calibrate all 72 synthetic cases before any benchmark access
+        id: gate
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_judge_scalar_core4 calibrate \
+            --model-dir "$RUNNER_TEMP/qwen35" --output "$RUNNER_TEMP/calibration.json"
+          python - <<'PY'
+          import json, os, hashlib
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"calibration.json"
+          r=json.loads(p.read_text())
+          assert len(r["rows"])==72
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              print("ready="+str(r["passed_gate"]).lower(),file=out)
+              print("digest="+hashlib.sha256(p.read_bytes()).hexdigest(),file=out)
+          PY
+      - name: Recover historical frozen Reader trace only if gate passed
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --no-cache-dir transformers==4.53.2 sentencepiece==0.2.1
+          reader="$RUNNER_TEMP/reader"
+          mkdir -p "$reader"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$reader/revision"
+          for f in config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model; do
+            curl -fsSL --retry 2 --max-time 300 --max-filesize 400000000 \
+              "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$reader/$f"
+          done
+          echo "fe2ebbbbde2985be723e0ce18217853e4020c5e9d35bd07be2c27ab9d3ead57a  $reader/tokenizer.json" | sha256sum -c -
+          sha256sum "$reader"/*
+          gh api repos/agent-memory-lab/agent-memory/actions/artifacts/17297480630/zip > "$RUNNER_TEMP/frozen.zip"
+          echo '354b510539d56b6e08d1033023d7900dab89ee317f325e27c7c16f64b9e1fe76  '"$RUNNER_TEMP/frozen.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/frozen.zip" trace.json > "$RUNNER_TEMP/trace.json"
+          test -s "$RUNNER_TEMP/trace.json"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Run independent strict core4 scoring and emit only sanitized statistics
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          CALIBRATION_SHA: ${{ steps.gate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_judge_scalar_core4 score \
+            --model-dir "$RUNNER_TEMP/qwen35" --calibration "$RUNNER_TEMP/calibration.json" \
+            --calibration-sha "$CALIBRATION_SHA" --prepared "$RUNNER_TEMP/prepared" \
+            --frozen "$RUNNER_TEMP/trace.json" --frozen-sha "$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" \
+            --reader-model "$RUNNER_TEMP/reader" --observations "$RUNNER_TEMP/observations.json" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/core4-strict.json"
+          sha256sum "$RUNNER_TEMP/core4-strict.json"
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/observations.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Record gate outcome without publishing raw artifacts
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/calibration.json" ]; then
+            sha256sum "$RUNNER_TEMP/calibration.json"
+          fi
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/observations.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
