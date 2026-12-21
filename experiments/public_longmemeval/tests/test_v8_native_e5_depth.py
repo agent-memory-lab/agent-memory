@@ -4,7 +4,7 @@ from collections import Counter, deque
 from types import SimpleNamespace
 from experiments.public_longmemeval.v8_native_e5_depth import (
     candidate_arms, batches, coverage, validate_row, sources, MAX_CHARS, DEPTHS,
-    account_receipt,
+    account_receipt, validate_meter,
 )
 
 
@@ -47,6 +47,15 @@ class NativeE5DepthTests(unittest.TestCase):
         self.assertEqual(list(batches(values)), [{"a": "a"}, {"b": "b", "c": "c"}])
         with self.assertRaises(ValueError):
             list(batches([("a", "a", 9)]))
+
+    def test_reject_legacy_tail_meter_and_bad_totals(self):
+        expected = {"windows": 900, "calls": 200}
+        actual = {**expected, "input_tokens": 40000, "metering": "per-dispatch-receipt/1"}
+        validate_meter(actual, expected)
+        for changes in ({"calls": 128}, {"metering": None}, {"input_tokens": 0},
+                        {"windows": 899}, {"calls": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_meter({**actual, **changes}, expected)
 
     def test_receipt_meter_survives_ring_eviction(self):
         history = deque(maxlen=128)
