@@ -1516,7 +1516,7 @@ class PostgresMemoryRepository:
                 query.scope, valid_at=query.valid_at or now, known_at=query.known_at or now
             )
             return (
-                temporal_candidates(claims, query.text, limit)
+                temporal_candidates(claims, query.text, limit, skip_unparsed=True)
                 if MemoryChannel.SEMANTIC in query.channels else ()
             )
         where, params = self._visible_scope_clause(query.scope)
