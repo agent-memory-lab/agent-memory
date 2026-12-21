@@ -1,7 +1,7 @@
 """Cross-family Llama judge calibration only: no benchmark data or predictions.
 
-Pinned prior rubric and 72 synthetic calibration cases, plus 12 new balanced
-cases. Test both label encodings to detect label bias. No scoring is authorized
+Pinned prior rubric, 72 prior cases and both 12-case balanced challenge sets.
+Test both label encodings with a single unambiguous output contract. No scoring is authorized
 by this script; a passed synthetic gate is necessary, not sufficient.
 """
 from collections import Counter
@@ -35,21 +35,42 @@ FRESH = (
     ("single-session-preference","Recommend a snack.","Likes fruit and avoids peanuts.","An apple.",False,"correct"),
     ("single-session-preference","Recommend a snack.","Likes fruit and avoids peanuts.","Peanut brittle.",False,"incorrect"),
 )
-SUITES=(*core.SUITES,("cross_family_fresh",FRESH))
+CLEAN_CHALLENGE = (
+    ("single-session-user","Which cabinet holds the forms?","Cabinet C","The forms are stored in cabinet C.",False,"correct"),
+    ("single-session-user","Which cabinet holds the forms?","Cabinet C","The forms are stored in cabinet D.",False,"incorrect"),
+    ("temporal-reasoning","How long was the session?","210 seconds","3 minutes and 30 seconds.",False,"correct"),
+    ("temporal-reasoning","How long was the session?","210 seconds","2 minutes and 10 seconds.",False,"incorrect"),
+    ("knowledge-update","Which room is assigned now?","Room 12","The assignment changed from room 8 to room 12.",False,"correct"),
+    ("knowledge-update","Which room is assigned now?","Room 12","Room 12 was considered, but room 8 is the final assignment.",False,"incorrect"),
+    ("multi-session","What two items were delivered?","A lamp and a clock","A clock and a lamp were delivered.",False,"correct"),
+    ("multi-session","What two items were delivered?","A lamp and a clock","A lamp was delivered.",False,"incorrect"),
+    ("single-session-assistant","What is the unrecorded badge number?","Not recorded","The office is known, but the badge number was never provided.",True,"correct"),
+    ("single-session-assistant","What is the unrecorded badge number?","Not recorded","The badge number might be 412.",True,"incorrect"),
+    ("single-session-preference","Recommend a beverage.","Prefers unsweetened drinks and avoids caffeine.","Plain sparkling water.",False,"correct"),
+    ("single-session-preference","Recommend a beverage.","Prefers unsweetened drinks and avoids caffeine.","A sweetened caffeinated energy drink.",False,"incorrect"),
+)
+SUITES=(*core.SUITES,("cross_family_fresh",FRESH),("single_contract_challenge",CLEAN_CHALLENGE))
+MAX_CALLS=192
+OUTPUT_SUFFIX="Return exactly correct or incorrect."
 LABELS=("correct","incorrect")
 
 def prompt(p, reverse):
     rule, raw, _=core.split_payload(p)
     if re.search(r"<\|[^<>]+\|>",p):
         raise ValueError("reserved control token")
+    # The base rubric already requests a word verdict. Remove only that exact
+    # instruction before installing the token mapping; do not override it with
+    # a competing instruction later in the prompt.
+    if rule.count(OUTPUT_SUFFIX)!=1 or not rule.endswith(OUTPUT_SUFFIX):
+        raise ValueError("rubric output contract drift")
+    rule=rule[:-len(OUTPUT_SUFFIX)].rstrip()
     labels=LABELS[::-1] if reverse else LABELS
     extra=(" Evaluate the requested answer, not irrelevant background. "
            "For a current-state question, accept an explicitly identified correct current value "
            "even when the previous value is mentioned. For an unanswerable question, "
            "a guessed missing value is incorrect even with a disclaimer; known background "
            "alone does not make an otherwise clear abstention incorrect. "
-           "For the output encoding, ignore the earlier output spelling: "
-           f"output only A for {labels[0]} or B for {labels[1]}.")
+           f"Return exactly one label: A for {labels[0]}, B for {labels[1]}.")
     return ("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"+
             rule+extra+"<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"+
             raw+"<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
@@ -64,7 +85,8 @@ def guard(row,p):
 
 def self_test():
     assert core.suite_sha()==PRIOR_SUITE_SHA
-    assert len(SUITES)==7 and sum(len(s) for _,s in SUITES)==84
+    assert len(SUITES)==8 and sum(len(s) for _,s in SUITES)==96
+    assert MAX_CALLS==2*sum(len(s) for _,s in SUITES)
     for _,suite in SUITES:
         assert len(suite)==12 and sum(r[-1]=="correct" for r in suite)==6
         for row in suite:
@@ -74,7 +96,8 @@ def self_test():
             assert g is None or g==expected
             for rev in (False,True):
                 s=prompt(p,rev)
-                assert ("A for incorrect" if rev else "A for correct") in s
+                assert ("A for incorrect, B for correct" if rev else "A for correct, B for incorrect") in s
+                assert OUTPUT_SUFFIX not in s and s.count("Return exactly one label:")==1
                 assert s.endswith("<|start_header_id|>assistant<|end_header_id|>\n\n")
 
 def main(root):
@@ -105,7 +128,7 @@ def main(root):
     stats={}
     def classify(p,reverse):
         tokens=model.tokenize(prompt(p,reverse).encode(),add_bos=False,special=True)
-        if not 0<len(tokens)<=768 or usage["calls"]>=168:
+        if not 0<len(tokens)<=768 or usage["calls"]>=MAX_CALLS:
             raise ValueError("calibration allowance exceeded")
         model.reset()
         out=model.create_completion(prompt=tokens,max_tokens=1,temperature=0,top_p=1.0,
@@ -135,7 +158,7 @@ def main(root):
                     expected=expected,first=first,second=second,guard=g,verdict=verdict,
                     ms=round(1000*(perf_counter()-start),3)),sort_keys=True),flush=True)
         stats[name]=dict(c)
-    assert usage["calls"]==168
+    assert usage["calls"]==MAX_CALLS
     gate=all(v["n"]==v["correct"] for v in stats.values())
     print("LLAMA_JUDGE_GATE",json.dumps(dict(model=MODEL,revision=REV,weight=WEIGHT,
             tokenizer_template_sha=template,ids=ids,prior_suite_sha=PRIOR_SUITE_SHA,
