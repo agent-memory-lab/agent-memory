@@ -69,7 +69,7 @@ CONTROLS = (
 )
 
 def render(row, system):
-    if set(row) < {"source", "role"} or row["role"] not in ("user", "assistant"):
+    if not {"source", "role"} <= set(row) or row["role"] not in ("user", "assistant"):
         raise ValueError("invalid input")
     if type(row["source"]) is not str or not row["source"].strip():
         raise ValueError("empty source")
