@@ -74,7 +74,18 @@ def batches(entries):
         yield batch
 
 
-async def replay(db, query, record, ranking, encoder, adapter, usage):
+def account_receipt(runtime, usage):
+    # ModelRuntime retains only its last 128 attempts. Accumulate exactly one
+    # receipt after each awaited, serial native embedding dispatch.
+    receipt = runtime.receipts[-1]
+    if (receipt.task != "embedding" or receipt.outcome != "completed"
+            or type(receipt.counted_input) is not int or receipt.counted_input <= 0):
+        raise ValueError("invalid native embedding receipt")
+    usage["calls"] += 1
+    usage["input_tokens"] += receipt.counted_input
+
+
+async def replay(db, query, record, ranking, encoder, adapter, runtime, usage):
     original = sources(record)
     eligible = {key: pair for key, pair in original.items() if len(pair[0]) <= MAX_CHARS}
     for key, size in ranking:
@@ -109,9 +120,11 @@ async def replay(db, query, record, ranking, encoder, adapter, usage):
     for batch in batches(entries):
         if await index.index_events(batch, encoder) != len(batch):
             raise ValueError("incomplete index commit")
+        account_receipt(runtime, usage)
     build_ms = round((perf_counter() - started) * 1000)
     started = perf_counter()
     q = await encoder.embed_query(query["question"])
+    account_receipt(runtime, usage)
     hits = await index.search(q, scope, limit=DEPTHS[-1])
     search_ms = round((perf_counter() - started) * 1000)
     indexed = {key for key, _, _ in entries}
@@ -149,18 +162,15 @@ async def run(prepared, model_dir):
         key = row["case_id"]
         with tempfile.TemporaryDirectory() as root:
             result = await replay(Path(root) / "events.db", queries.pop(key),
-                                  records.pop(key), row["ranking"], encoder, adapters[0], usage)
+                                  records.pop(key), row["ranking"], encoder, adapters[0], runtime, usage)
         rows.append(result)
         print("E5_CASE", len(rows), "indexed", len(result["indexed"]),
               "token_rejected", len(result["token_rejected"]), flush=True)
-    receipts = runtime.receipts
-    if any(r.outcome != "completed" for r in receipts):
-        raise ValueError("non-completed model dispatch")
     return {"schema": SCHEMA, "dataset": DATASET_SHA256, "inputs": blind["inputs"],
             "model": SPEC.model, "model_revision": MODEL_REVISION,
             "embedding_version": encoder.vector_spec().embedding_version,
-            "windows": usage["windows"], "calls": len(receipts),
-            "input_tokens": sum(r.counted_input or 0 for r in receipts),
+            "windows": usage["windows"], "calls": usage["calls"],
+            "input_tokens": usage["input_tokens"], "metering": "per-dispatch-receipt/1",
             "rows": rows}
 
 
