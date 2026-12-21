@@ -30,7 +30,7 @@ def bind(count):
                          count_input=lambda b,args:count(b.adapter.render(args[0])))
     return runtime,runtime.bind(route)
 
-async def replan(db,q,corpus,ranker,prior,planner,count,read):
+async def replan(db,q,corpus,ranker,prior,planner,count,read,*,on_plans=None):
     question=q["question"]
     rows=src.ranked(question,corpus,role_aware=ranker=="role_aware")
     if (src.stable(question)!=prior["question_digest"]
@@ -78,6 +78,8 @@ async def replan(db,q,corpus,ranker,prior,planner,count,read):
                 if not plan.preserves_spans(src.coordinates(first.citations),src.coordinates(candidate.citations)):
                     raise ValueError("joint rescue dropped baseline")
                 plans["joint_rescue"]=replace(candidate,status="partial")
+        if on_plans is not None:
+            return await on_plans(memory, question, plans, snap, diagnostics, counter, planner, read)
         result={}
         for arm,p in plans.items():
             spans=src.coordinates(p.citations)
