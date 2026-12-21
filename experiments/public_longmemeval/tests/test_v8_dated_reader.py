@@ -69,3 +69,23 @@ class Dated(unittest.TestCase):
     def test_time_route_does_not_read_labels(self):
         self.assertTrue(dr.TIME.search("When did I last buy groceries?"))
         self.assertFalse(dr.TIME.search("Who recommended my book?"))
+
+    def test_compact_stamps_keep_ordinals_and_original_spans(self):
+        cls = dr.dated_class(self.multi, self.q, self.c, self.rows, self.p, compact=True)
+        data = json.loads(cls.render(self.p.prompt))
+        self.assertEqual(data["asked"], "20240103")
+        self.assertEqual([x[1] for x in data["e"]], ["said 20240103", "said 20240103"])
+        self.assertEqual([[k, x] for k, _, x in data["e"]], json.loads(Reader.render(self.p.prompt))["e"])
+        self.assertRaises(RuntimeError, cls.render, self.p.prompt+" ")
+
+    def test_compact_stamps_bound_to_distinct_occurrences(self):
+        self.c["sessions"].append(dict(self.c["sessions"][0], source_id="z", occurred_at="2024-01-03T11:00:00+00:00"))
+        self.c["sessions"][0]["occurred_at"] = "2024-01-01T10:00:00+00:00"
+        self.rows.append(Record(**{**vars(self.rows[0]), "id": "z.t0000"}))
+        self.rows[0].occurred_at = datetime.fromisoformat(self.c["sessions"][0]["occurred_at"])
+        source = json.loads(self.p.prompt)
+        source["evidence"][1]["id"] = self.p.citations[1].source_id = "z.t0000"
+        self.p.prompt = canonical(source)
+        cls = dr.dated_class(self.multi, self.q, self.c, self.rows, self.p, compact=True)
+        self.assertEqual([x[1] for x in json.loads(cls.render(self.p.prompt))["e"]],
+                         ["said 20240101", "said 20240103"])

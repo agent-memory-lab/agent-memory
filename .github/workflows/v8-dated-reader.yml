@@ -1,4 +1,4 @@
-name: V8 matched temporal Reader on existing packets
+name: V8 compact session dates on previously overflowing packets
 on:
   push:
     branches: [codex/v8-empty-packet-20261221]
@@ -147,7 +147,7 @@ jobs:
         run: |
           python -m experiments.public_longmemeval.v8_slot_binding_probe freeze --blind "$RUNNER_TEMP/blind.json" --digest "$BLIND_DIGEST" --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/envelope-trace.json"
           echo "digest=$(sha256sum "$RUNNER_TEMP/envelope-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Freeze date-sensitive pairs at identical source offsets before unblinding
+      - name: Test only newly feasible date pairs with unchanged source spans
         id: dated
         working-directory: work
         env:

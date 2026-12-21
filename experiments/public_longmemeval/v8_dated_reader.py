@@ -1,6 +1,7 @@
 """Blind matched-date intervention on authorized, otherwise identical V8 packets.
 
-Only re-run cases whose serialized prompt changes within the original budget.
+Only re-run original verbose-date fallbacks rescued by compact calendar stamps.
+No date is interpreted as the event time. The observed dates describe speech.
 No dropped source, changed ranking, new answer key or benchmark type as a feature.
 """
 import asyncio
@@ -20,11 +21,11 @@ TIME = re.compile(
     r"\b(?:when|date|year|years|month|months|days?|weeks?|weekends?|ago|since|between|"
     r"before|after|today|yesterday|tomorrow|recent\w*|currently|current|earliest|latest|"
     r"first|last|now|how long|what time|which time|earlier|later|chronolog\w*)\b", re.I)
-SCHEMA = "v8-bound-session-dates/1"
+SCHEMA = "v8-bound-session-dates/2"
 LIMIT = 100
 
 
-def dated_class(multi, query, corpus, records, packet):
+def dated_class(multi, query, corpus, records, packet, *, compact=False):
     """Use only the host date for each source and the actual packet's ordinals."""
     host_roles(query, corpus, records)
     lookup = {r.id: r for r in records}
@@ -48,7 +49,13 @@ def dated_class(multi, query, corpus, records, packet):
     data = dict(q=payload["question"], e=sources)
     if multi.MultiReader.render(expected) != multi.wrap(multi.SYSTEM, multi.canonical_json(data)):
         raise ValueError("baseline changed")
-    data.update(question_date=asked.date().isoformat(), session_date_by_source=days)
+    if compact:
+        # Keep the original question, ordinal and source string unchanged.
+        # YYYYMMDD is the date the message was said, not an asserted event date.
+        data["asked"] = asked.strftime("%Y%m%d")
+        data["e"] = [[i, "said "+days[str(i)].replace("-", ""), text] for i, text in sources]
+    else:
+        data.update(question_date=asked.date().isoformat(), session_date_by_source=days)
     dated = multi.wrap(multi.SYSTEM, multi.canonical_json(data))
 
     class Bound(multi.MultiReader):
@@ -93,7 +100,12 @@ async def freeze(root, digest):
                 if not 0 < size == p.input_tokens <= native.CAP:
                     raise ValueError("control token mismatch")
                 cls = dated_class(multi, q, c, snap.relevant_memories, p)
+                verbose = count(cls.render(p.prompt))
+                if verbose <= native.CAP:
+                    return dict(result, status="already_fits")
+                cls = dated_class(multi, q, c, snap.relevant_memories, p, compact=True)
                 size2 = count(cls.render(p.prompt))
+                result["verbose_tokens"] = verbose
                 if size2 > native.CAP:
                     return dict(result, status="fallback", dated_tokens=size2)
                 if usage["calls"] + 2 > LIMIT:
@@ -151,6 +163,14 @@ def score(root, digest, data):
             summary["all_complete"] += full
             case = per[rank] = dict(status=status, complete=full, exact_delta=0, cite_delta=0,
                                     false_return_delta=0, returned_delta=0)
+            if status in ("paired", "fallback"):
+                if not 0 < row["tokens"] <= native.CAP < row["verbose_tokens"]:
+                    raise ValueError("not a previous fallback")
+                case["full_tokens"] = row["verbose_tokens"]
+                case["compact_tokens"] = row["dated_tokens"]
+                case["original_tokens"] = row["tokens"]
+                summary["verbose_tokens"] += row["verbose_tokens"]
+                summary["compact_tokens"] += row["dated_tokens"]
             if status != "paired":
                 if status == "fallback" and row["dated_tokens"] <= native.CAP:
                     raise ValueError("budget fallback drift")
@@ -182,7 +202,7 @@ def score(root, digest, data):
                     if (not c["answerable"] if sub == "reject" else c[sub])]
             totals[rank][f+"_diff"] = dict(n=len(diff), gain=diff.count(1), loss=diff.count(-1),
                   pp=100*sum(diff)/len(diff), ci95_pp=multi.interval(diff))
-    print("DATE_RESULT", json.dumps(dict(scope="paired changes only, fixed 50 development questions",
+    print("DATE_RESULT", json.dumps(dict(schema=SCHEMA, scope="new fits among previous overflows only; fixed 50 development questions",
           digest=digest, trace=frozen["trace"], physical=usage, model=multi.REV, qa_accuracy=None,
           totals=totals, reader_p95_ms={k: sorted(v)[ceil(.95*len(v))-1] for k, v in times.items()})), flush=True)
     for c in cases:
