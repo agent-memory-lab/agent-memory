@@ -189,6 +189,22 @@ def validate_row(row, expected, record):
         raise ValueError("invalid dense candidate")
     if row["arms"] != {str(d): candidate_arms(row["ranking"], dense, d) for d in DEPTHS}:
         raise ValueError("fusion or budget drift")
+    entries = [(key, text, len(tuple(windows(text))))
+               for key, (text, _) in original.items() if key in indexed]
+    return {"windows": sum(n for _, _, n in entries),
+            "calls": sum(1 for _ in batches(entries)) + 1}
+
+
+def validate_meter(artifact, expected):
+    if (artifact.get("metering") != "per-dispatch-receipt/1"
+            or type(artifact.get("windows")) is not int
+            or type(artifact.get("calls")) is not int
+            or type(artifact.get("input_tokens")) is not int
+            or artifact["windows"] != expected["windows"]
+            or artifact["calls"] != expected["calls"]
+            or not 1 <= artifact["windows"] <= MAX_WINDOWS
+            or not artifact["calls"] <= artifact["input_tokens"] <= 4096 * artifact["calls"]):
+        raise ValueError("incomplete or inconsistent dispatch meter")
 
 
 def coverage(row, required):
@@ -210,11 +226,12 @@ def score(prepared, frozen, digest, data):
         raise ValueError("frozen experiment identity mismatch")
     selected = {row["case_id"] for row in blind["rows"]}
     records = _read_selected(prepared / "corpus.jsonl", selected)
-    rows = {}
+    rows, expected_meter = {}, Counter()
     for row, expected in zip(artifact["rows"], blind["rows"], strict=True):
         key = expected["case_id"]
-        validate_row(row, expected, records.pop(key))
+        expected_meter.update(validate_row(row, expected, records.pop(key)))
         rows[key] = row
+    validate_meter(artifact, expected_meter)
     if sha(data) != DATASET_SHA256:
         raise ValueError("dataset hash mismatch")
     # Evaluation labels are opened only after the blind artifact is verified.
@@ -254,7 +271,8 @@ def score(prepared, frozen, digest, data):
             "indexed": sum(len(r["indexed"]) for r in artifact["rows"]),
             "token_rejected": sum(len(r["token_rejected"]) for r in artifact["rows"]),
             "length_rejected": sum(r["length_rejected"] for r in artifact["rows"]),
-            "windows": artifact["windows"], "embedding_calls": artifact["calls"],
+            "windows": artifact["windows"], "metering": artifact["metering"],
+            "embedding_calls": artifact["calls"],
             "embedding_input_tokens": artifact["input_tokens"],
             "build_p50_ms": percentile("build_ms", .5), "build_p95_ms": percentile("build_ms", .95),
             "search_p50_ms": percentile("search_ms", .5), "search_p95_ms": percentile("search_ms", .95),
