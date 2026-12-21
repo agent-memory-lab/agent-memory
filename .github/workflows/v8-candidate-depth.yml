@@ -1,0 +1,102 @@
+name: V8 candidate depth
+on:
+  pull_request:
+    branches: [dev/v8]
+    paths:
+      - .github/workflows/v8-candidate-depth.yml
+      - experiments/public_longmemeval/v8_candidate_depth.py
+      - experiments/public_longmemeval/tests/test_v8_candidate_depth.py
+      - experiments/public_longmemeval/public_retrieval.py
+      - experiments/public_longmemeval/v8_preflight.py
+      - experiments/public_longmemeval/v8_native_candidate_audit.py
+      - experiments/public_longmemeval/tests/test_v8_native_candidate_audit.py
+      - src/agent_memory/retrieval/bundle.py
+      - src/agent_memory/retrieval/delivery_guard.py
+permissions:
+  contents: read
+jobs:
+  candidate-depth:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Check candidate diagnostic
+        run: python -m unittest experiments.public_longmemeval.tests.test_v8_candidate_depth experiments.public_longmemeval.tests.test_v8_native_candidate_audit -v
+      - name: Prepare pinned public dataset
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Freeze gold-blind candidate ranks
+        id: freeze
+        run: |
+          digest=$(python -m experiments.public_longmemeval.v8_candidate_depth freeze \
+            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/ranks.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Independently replay then score labelled occurrences
+        env:
+          FROZEN_SHA: ${{ steps.freeze.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_candidate_depth score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/ranks.json" \
+            --frozen-sha256 "$FROZEN_SHA" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/coverage.json"
+          python - "$RUNNER_TEMP/coverage.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              result = json.load(stream)
+          assert result["qa_accuracy"] is None and result["model_calls"] == 0
+          assert result["scored"] == 44 and len(result["unscored"]) == 6
+          assert all(row["reason"] == "abstention" for row in result["unscored"])
+          assert set(result["summary"]) == {"8", "16", "32", "64"}
+          for row in result["summary"].values():
+              assert row["required"] == 79
+              assert row["refill"] >= row["strict"]
+              assert row["required"] == row["ranked"] + row["rank_missing"]
+          print(json.dumps(result["summary"], indent=2))
+          PY
+      - name: Freeze native SQLite candidate and final guard stages
+        id: native
+        run: |
+          digest=$(python -m experiments.public_longmemeval.v8_native_candidate_audit run \
+            --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/native.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Score native candidate losses after freeze
+        env:
+          NATIVE_SHA: ${{ steps.native.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_native_candidate_audit score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/native.json" \
+            --frozen-sha256 "$NATIVE_SHA" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/native-coverage.json"
+          python - "$RUNNER_TEMP/native-coverage.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              result = json.load(stream)
+          assert result["scored"] == 44 and result["unscored"] == 6
+          assert result["qa_accuracy"] is None and result["model_calls"] == 0
+          assert result["summary"]["default8"]["ranked"] == 60
+          assert result["summary"]["candidate64"]["ranked"] == 76
+          print(json.dumps(result["summary"], indent=2))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-candidate-depth
+          path: |
+            ${{ runner.temp }}/ranks.json
+            ${{ runner.temp }}/coverage.json
+            ${{ runner.temp }}/native.json
+            ${{ runner.temp }}/native-coverage.json
+          if-no-files-found: error
+          retention-days: 14
