@@ -1,0 +1,64 @@
+name: V8 parent-IDF local-span recall (development only)
+on:
+  push:
+    branches: [codex/v8-parent-local-recall-20261222]
+    paths:
+      - .github/workflows/v8-parent-local-recall.yml
+permissions:
+  contents: read
+concurrency:
+  group: v8-parent-local-recall-20261222
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: src
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Test question-independent indexing and causal filtering
+        run: python -m unittest experiments.public_longmemeval.tests.test_v8_parent_local_recall experiments.public_longmemeval.tests.test_v8_candidate_depth -v
+      - name: Prepare frozen public protocol and remove evaluator material
+        run: |
+          set -eu
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Freeze causal full-turn and local-index ranks without answers
+        id: freeze
+        run: |
+          digest=$(python -m experiments.public_longmemeval.v8_parent_local_recall freeze --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/ranks.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Frozen ranking SHA-256: $digest"
+      - name: Replay the frozen ranks then independently score development labels
+        env:
+          FROZEN_SHA: ${{ steps.freeze.outputs.digest }}
+        run: |
+          set -eu
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_parent_local_recall score --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/ranks.json" --frozen-sha256 "$FROZEN_SHA" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/coverage.json"
+          python - "$RUNNER_TEMP/coverage.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as stream:
+              result = json.load(stream)
+          assert result['scored'] == 44 and result['abstentions_unscored'] == 6
+          assert result['required_turns'] == 79
+          assert result['model_calls'] == 0 and result['qa_accuracy'] is None
+          print(json.dumps({k: result[k] for k in ('summary', 'index_totals', 'scope')}, indent=2))
+          PY
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/ranks.json"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-parent-local-recall-development-coverage
+          path: ${{ runner.temp }}/coverage.json
+          if-no-files-found: error
+          retention-days: 14
