@@ -2,8 +2,9 @@
 
 All choices use the question and the same authorized candidate pool. No gold
 or answer is read until both plans and actual Reader outputs have been frozen.
-Only ordinary independent whole-turn plans are eligible; changes are measured
-as paired real QA proposals, not semantic sufficiency.
+Only ordinary whole-turn plans with no detected update dependencies are eligible.
+Contextual sources are pinned intact, not globally discarded; changes are measured
+as paired real QA proposals, not semantic sufficiency. This is a dev-only ablation.
 """
 import asyncio
 from collections import Counter
@@ -31,40 +32,75 @@ def balance(groups, hits, weights):
     return (min(ratios), sum(ratios))
 
 
+def context_pins(baseline_ids, hits, contextual):
+    """Retain every contextual baseline and every query-overlapping contextual turn.
+
+    An unrelated contextual turn must not veto an entire candidate pool; a
+    potentially relevant one must survive intact in any changed packet.
+    This is a lexical retention contract, not a proof of semantic relevance.
+    """
+    return {k for k in contextual if k in baseline_ids or hits[k]} | {
+        k for k in baseline_ids if not hits[k]
+    }
+
+
+def _check_context_pin_contract():
+    hits = {"old": {"a"}, "negative": {"a"}, "background": set(),
+            "nonlexical": set(), "new": {"b"}}
+    expected = {"old", "negative", "nonlexical"}
+    actual = context_pins({"old", "nonlexical"}, hits,
+                          {"old", "negative", "background"})
+    if actual != expected:
+        raise ValueError("context pin contract regression")
+
+
 def propose(bundle, question, baseline, diagnostics, count):
     diagnostics["portfolio_trials"] = 0
     diagnostics["portfolio_feasible"] = 0
     rows = tuple(bundle.relevant_memories)
-    if (diagnostics["branch"] != "ordinary_fill" or diagnostics["update_ids"]
-            or not 0 < len(rows) <= MAX_EVENTS
-            or any(m.metadata.get("excerpt") for m in rows)):
+    diagnostics["portfolio_gate"] = "eligible"
+    diagnostics["portfolio_old_context_veto"] = False
+    diagnostics["portfolio_context_pins"] = 0
+    def stop(reason):
+        diagnostics["portfolio_gate"] = reason
         return baseline
-    # This first ablation does not replace contextual/qualified material.
-    if any(requires_context(m.text) for m in rows):
-        return baseline
+    if diagnostics["branch"] != "ordinary_fill":
+        return stop("nonordinary_branch")
+    if diagnostics["update_ids"]:
+        return stop("update_dependency")
+    if not 0 < len(rows) <= MAX_EVENTS:
+        return stop("pool_size")
+    if any(m.metadata.get("excerpt") for m in rows):
+        return stop("excerpt")
+    contextual = {m.id for m in rows if requires_context(m.text)}
+    diagnostics["portfolio_old_context_veto"] = bool(contextual)
     groups = tuple(g.anchors for g in coverage_plan(
         question, (), explicit_endpoints(question) or (question,)).groups)
     if not groups or any(not g for g in groups):
-        return baseline
+        return stop("no_anchors")
     anchors = set().union(*groups)
     refs = {m.id: SourceEvidence.from_quote(m.id, m.text) for m in rows}
     if len(refs) != len(rows) or any(refs.get(r.source_id) != r for r in baseline.citations):
-        return baseline
+        return stop("not_whole_source")
     hits = {m.id: anchors.intersection(map(_term_key, lexical_terms(m.text))) for m in rows}
     freq = Counter(t for terms in hits.values() for t in terms)
     weights = {t: len(rows) + 1 - freq[t] for t in anchors}
     rank = {m.id: i for i,m in enumerate(rows)}
-    # Keep baseline sources with no lexical anchors: possible nonlexical premises.
-    required = {r.source_id for r in baseline.citations if not hits[r.source_id]}
-    optional = [m.id for m in rows if hits[m.id]]
+    baseline_ids = {r.source_id for r in baseline.citations}
+    required = context_pins(baseline_ids, hits, contextual)
+    diagnostics["portfolio_context_pins"] = len(required & contextual)
+    optional = [m.id for m in rows if hits[m.id] and m.id not in required
+                and m.id not in contextual]
 
     def quality(keys):
         return balance(groups, set().union(*(hits[k] for k in keys)), weights)
 
     baseline_quality = quality([r.source_id for r in baseline.citations])
     best = None
-    for mask in range(1, 1 << len(optional)):
+    for mask in range(1 << len(optional)):
         keys = required | {k for i,k in enumerate(optional) if mask & (1 << i)}
+        if not keys:
+            continue
         value = quality(keys)
         if value <= baseline_quality:
             continue
@@ -75,21 +111,25 @@ def propose(bundle, question, baseline, diagnostics, count):
         if packet.status != "covered":
             continue
         diagnostics["portfolio_feasible"] += 1
-        if set(packet.citations) != set(selected):
-            raise ValueError("whole-source portfolio changed spans")
+        if set(packet.citations) != set(selected) or not required <= {r.source_id for r in packet.citations}:
+            raise ValueError("whole-source portfolio changed spans or lost a context pin")
         # Prefer specific relevance and less input on equal coverage.
         strength = sum(weights[t] * max(len(rows)-rank[k] for k in keys if t in hits[k])
                        for t in set().union(*(hits[k] for k in keys)))
         score = value, strength, -packet.input_tokens, -len(selected)
         if best is None or score > best[0]:
             best = score, packet
-    return baseline if best is None else best[1]
+    if best is None:
+        return stop("no_strict_gain" if not diagnostics["portfolio_trials"] else "no_feasible_gain")
+    diagnostics["portfolio_gate"] = "changed"
+    return best[1]
 
 
 async def compare(memory, question, plans, bundle, diagnostics, count, planner, read):
     before = plans["joint_rescue"]
     after = propose(bundle, question, before, diagnostics, count)
-    meta = {k: diagnostics[k] for k in ("portfolio_trials","portfolio_feasible")}
+    meta = {k: diagnostics[k] for k in ("portfolio_trials", "portfolio_feasible",
+            "portfolio_gate", "portfolio_old_context_veto", "portfolio_context_pins")}
     if after.citations == before.citations:
         if after.input_tokens != before.input_tokens:
             raise ValueError("unchanged count drift")
@@ -113,6 +153,7 @@ async def compare(memory, question, plans, bundle, diagnostics, count, planner, 
 
 
 async def freeze(root, digest):
+    _check_context_pin_contract()
     trace, blind = root/"envelope-trace.json",root/"blind.json"
     frozen = json.loads(trace.read_bytes())
     src, plan = w.src, w.plan
@@ -144,8 +185,10 @@ async def freeze(root, digest):
                     r=dict(changed=False,before=dict(spans=[],tokens=0,reader=None),
                            after=dict(spans=[],tokens=0,reader=None))
                 results[q["case_id"]][ranker]=r
-                for field in ("changed","portfolio_trials","portfolio_feasible"):
+                for field in ("changed","portfolio_trials","portfolio_feasible",
+                              "portfolio_old_context_veto","portfolio_context_pins"):
                     stats[ranker+"_"+field]+=int(r.get(field,0))
+                stats[ranker+"_gate_"+r.get("portfolio_gate","unsafe_input")]+=1
             if runtime.receipts:
                 raise ValueError("planner dispatched a model")
             print("PORTFOLIO_PROGRESS",i+1,usage["calls"],flush=True)
