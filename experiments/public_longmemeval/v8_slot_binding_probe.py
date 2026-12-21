@@ -36,10 +36,10 @@ from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-joint-witness/2"
+SCHEMA = "v8-joint-witness/3"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
-ARMS = ("envelope", "joint_monotone")
+ARMS = ("envelope", "joint_rescue")
 
 
 def development_ids():
@@ -200,7 +200,7 @@ def require_primary_and_updates(packet, premises, updates):
 
 
 def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=BUDGET,
-                       preserve_baseline=False):
+                       preserve_baseline=False, rescue_only=False):
     """Bounded whole-event subset search with all detected updates reserved.
 
     Only question, guarded text and rank are read. Optional whole events must
@@ -211,6 +211,10 @@ def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=
     diagnostic["joint_trials"] = 0
     diagnostic["joint_feasible"] = 0
     diagnostic["joint_reason"] = "unchanged"
+    if rescue_only and (diagnostic["branch"] != "mandatory_update" or
+                        baseline.status != "over_budget" or baseline.citations or baseline.prompt):
+        diagnostic["joint_reason"] = "no_empty_mandatory_failure"
+        return None, ()
     rows = tuple(bundle.relevant_memories)
     if (not rows or len(rows) > DEPTH or diagnostic["branch"] in
             ("dependent_all", "incomplete_source", "empty_pool")
@@ -268,7 +272,11 @@ def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=
                 and not (preserve_baseline and includes_ref(existing, whole[m.id]))]
     best = None
     threshold = quality(baseline)
-    for mask in range(1, 1 << len(optional)):
+    if rescue_only and not updates:
+        return None, ()
+    # Only one alternative anchor on an empty mandatory failure: O(DEPTH) trials.
+    masks = (1 << i for i in range(len(optional))) if rescue_only else range(1, 1 << len(optional))
+    for mask in masks:
         additions = {key: whole[key] for i, key in enumerate(optional) if mask & (1 << i)}
         refs = tuple(dict.fromkeys((*[r for r in required if r.source_id not in additions],
                                     *additions.values())))
@@ -316,7 +324,7 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
         require_validated_delivery(original)
         ordinary_ids = [m.id for m in original.relevant_memories]
         for arm in arms:
-            pipe.arm = "envelope" if arm == "joint_monotone" else arm
+            pipe.arm = "envelope" if arm == "joint_rescue" else arm
             # Observe the same actual runtime handoff before the public API call.
             q, bundle, _ = await memory._evidence_candidates(question)
             require_validated_delivery(bundle)
@@ -339,11 +347,11 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
             if packet != expected or pipe.last != packed:
                 raise ValueError("public evidence preparation differs from observed native path")
             compact_attempted = False
-            if arm == "joint_monotone":
+            if arm == "joint_rescue":
                 start = perf_counter()
                 premises, updates = joint_witness_plan(
                     question, snapshot_delivery_bundle(bundle), diagnostics, packet,
-                    reader.evidence_counter(q, BUDGET), preserve_baseline=True)
+                    reader.evidence_counter(q, BUDGET), preserve_baseline=True, rescue_only=True)
                 elapsed += round(1000 * (perf_counter() - start), 3)
                 if premises:
                     compact_attempted = True

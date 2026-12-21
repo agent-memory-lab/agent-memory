@@ -141,3 +141,30 @@ def test_monotone_span_check_rejects_split_gaps_and_other_sources():
     assert preserves_spans([["a", 1, 3]], [["a", 0, 4], ["b", 1, 3]])
     assert not preserves_spans([["a", 1, 3]], [["a", 1, 2], ["b", 1, 3]])
     assert not preserves_spans([["a", 1, 4]], [["a", 1, 2], ["a", 3, 4]])
+
+
+def test_rescue_is_single_anchor_only_and_skips_nonempty_baseline():
+    from test_v8_minimum_evidence import fixture
+    from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence
+    from agent_memory.retrieval.premise_discovery import _update_interval
+    from agent_memory.retrieval.analyzer import query_content_anchors
+    from agent_memory.retrieval.coverage_plan import _term_key
+    from experiments.public_longmemeval import v8_slot_binding_probe as probe
+    q = "Atlas opening?"
+    bundle = fixture("Atlas opening Monday.", "Atlas opening changed to Tuesday.",
+                     "Atlas opening hours are listed.")
+    terms = {_term_key(t) for t in query_content_anchors(q)}
+    ids = [m.id for m in bundle.relevant_memories if _update_interval(m, terms)]
+    d = {"branch": "mandatory_update", "update_ids": ids}
+    needs, updates = probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"),
+                                              len, budget=2000, preserve_baseline=True, rescue_only=True)
+    assert needs and updates and 0 < d["joint_trials"] <= len(bundle.relevant_memories)
+    result = minimum_evidence(bundle, q, needs, count_input=len, input_budget=2000, item_limit=8)
+    probe.require_primary_and_updates(result, needs, updates)
+    assert probe.joint_witness_plan(q, bundle, d, result, len, budget=2000,
+                                     preserve_baseline=True, rescue_only=True) == (None, ())
+    assert d["joint_trials"] == 0
+    d = {"branch": "ordinary_fill", "update_ids": ids}
+    assert probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"), len, budget=2000,
+                                     preserve_baseline=True, rescue_only=True) == (None, ())
+    assert d["joint_trials"] == 0
