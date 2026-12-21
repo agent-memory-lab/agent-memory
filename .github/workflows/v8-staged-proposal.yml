@@ -1,0 +1,62 @@
+name: V8 staged proposal diagnostic
+on:
+  push:
+    branches: [codex/v8-field-quote-binding-20261222]
+    paths: [.github/workflows/v8-staged-proposal.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-staged-proposal-20261222
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify staged proposal and field binding regressions
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_field_proposal_pilot experiments.public_longmemeval.tests.test_v8_field_quote_binding experiments.public_longmemeval.tests.test_v8_staged_proposal
+      - name: Freeze twelve development sources without questions or labels
+        id: freeze
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          digest=$(python -m experiments.public_longmemeval.v8_field_proposal_pilot freeze --prepared "$RUNNER_TEMP/prepared" --output "$RUNNER_TEMP/field-sources.json")
+          test "$digest" = 702518bbd1b6bc97cada43ad35821941b1e5c6b1ea3a9dd6d1092d031d14c7fd
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Frozen sample SHA256: $digest"
+          rm -rf "$RUNNER_TEMP/prepared"
+      - name: Acquire pinned public weights and CPU runtime
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 8000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Run staged discovery and normalization with gated real-source replay
+        env:
+          SOURCE_SHA: ${{ steps.freeze.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$RUNNER_TEMP/prepared"
+          python -m experiments.public_longmemeval.v8_staged_proposal --frozen "$RUNNER_TEMP/field-sources.json" --digest "$SOURCE_SHA" --model "$RUNNER_TEMP/qwen35"
+      - name: Remove temporary source sample
+        if: always()
+        run: rm -f "$RUNNER_TEMP/field-sources.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json; rm -rf "$RUNNER_TEMP/prepared"
