@@ -1,10 +1,7 @@
-"""Development only. Recover empty personal-history packets using source roles.
+"""Blind personal-history recovery with abstention on possible counterevidence.
 
-Test three bounded policies on identical already guarded sources. Keep all original
-linked update intervals in the strict arm. In the experimental arm distinguish
-assistant advice from first-person evidence. The author-only ablation
-intentionally excludes all assistant updates to measure exposure to lost evidence.
-It is an unsafe diagnostic, never a deployment policy.
+Only the original empty plans may change. Test three lexical screens against
+the earlier author-only ablation. No default policy or claim of entailment.
 """
 import asyncio
 from collections import Counter
@@ -26,8 +23,8 @@ STATE = re.compile(
     r"previous\w*|formerly|updated?|no longer|cancel\w*|unless|except\w*|never|"
     r"you (?:said|wrote|told|asked|mention\w*|were|are|had|have|did|do|don't|didn't)|"
     r"your \w+(?: \w+){0,3} (?:was|is|has|had|will|would|cannot|does))\b", re.I)
-SCHEMA = "v8-personal-recovery/1"
-ARMS = ("strict", "speaker", "author_probe")
+SCHEMA = "v8-personal-recovery/2"
+ARMS = ("advice", "context", "veto")
 MAX_CALLS = 100
 
 
@@ -75,10 +72,85 @@ def support_sets(keys, required, hits):
 
 
 def exclusions(mode, roles, updates):
-    if mode not in ARMS:
+    if mode not in ("strict", "speaker", "author_probe"):
         raise ValueError("unknown policy")
     return {k for k in updates if roles[k][0] == "assistant" and (
         mode == "author_probe" or mode == "speaker" and advice_only(*roles[k]))}
+
+
+# Abstain if an assistant turn could invalidate a personal statement. These
+# lexical checks cannot prove independence. Test an advice allowlist separately
+# from the looser counterevidence screen. Neither grants authority to a source.
+REVISION = re.compile(
+    r"\b(?:correction|corrected|incorrect|wrong|mistake|actually|revised|updated|"
+    r"replaced|changed|cancelled|canceled|postponed|rescheduled|moved|withdrawn|"
+    r"revoked|expired|invalid|superseded|no longer|previously|formerly|rather than|"
+    r"you (?:said|wrote|told|asked|reported|mention\w*|noted|confirmed|stated|"
+    r"indicated|described|explained)|according to|as of|turns out)\b"
+    r"|更正|取消|禁止|撤销|除外|不再|改为|变更", re.I)
+QUALIFIER = re.compile(
+    r"\b(?:except|unless|never|instead|prohibited|denied|only if|not yet|not anymore|"
+    r"not the case|not valid|not approved|not filed|not signed|not accepted|not available|"
+    r"without|ineligible|no such|no record|failed to)\b", re.I)
+NEGATIVE = re.compile(r"\b(?:not|no|cannot|neither|nor)\b|[’']t\b", re.I)
+FACT = re.compile(
+    r"\b(?:is|are|was|were|has|had|have|did|does|do|will|can|could|would)\s+"
+    r"(?:\w+[ -]){0,2}(?:not|no)\b|\b(?:isn|aren|wasn|weren|hasn|hadn|haven|didn|"
+    r"doesn|won|can|couldn|wouldn)[’']t\b|\bcannot\b|"
+    r"\b(?:you|your)\b[^.!?\n]{0,80}(?:\bnot\b|[’']t\b)", re.I)
+IMPERATIVE = re.compile(
+    r"^(?:(?:please|also|just)\s+)?(?:do not|don't|don’t|try not to|avoid|"
+    r"make sure (?:not to|you don't)|remember (?:not to|to)|be careful not to)\b", re.I)
+GENERIC = re.compile(
+    r"^(?:if |when |while |to |you (?:can|could|may|might|should) |"
+    r"consider |try |feel free |here (?:are|is) |i (?:can|hope|suggest|recommend) )", re.I)
+MIXED = re.compile(r"[,;:]|\b(?:but|although|because|since|however|unless|except|and|or)\b", re.I)
+
+
+def scope_decision(mode, roles, updates):
+    """Return a veto category without logging source text or identifiers."""
+    if mode not in ARMS:
+        raise ValueError("unknown gate")
+    for k, (role, body) in roles.items():
+        if role == "assistant" and REVISION.search(body):
+            return "revision"
+        if role == "user" and k not in updates and REVISION.search(body):
+            return "unbound_user_revision"
+    for k, u in updates.items():
+        role, body = roles[k]
+        if role != "assistant":
+            continue
+        if mode == "advice" and QUALIFIER.search(body):
+            return "qualification"
+        # Inspect the exact original update, not an arbitrary matching keyword.
+        full = role + ": " + body
+        if not 0 <= u.span.start < u.span.end <= len(full):
+            raise ValueError("update bounds")
+        span = full[u.span.start:u.span.end].removeprefix("assistant: ")
+        if QUALIFIER.search(span):
+            return "qualification"
+        linked = False
+        for line in re.split(r"(?<=[.!?])\s+|\n+", span):
+            line = re.sub(r"^\s*(?:(?:[-*•]+|\d+[.)])\s*)?", "", line)
+            if not NEGATIVE.search(line):
+                continue
+            linked = True
+            if IMPERATIVE.match(line) and not MIXED.search(line) and len(NEGATIVE.findall(line)) == 1:
+                continue
+            if FACT.search(line) or IMPERATIVE.match(line):
+                return "possible_fact"
+            if mode == "advice":
+                return "ambiguous"
+            # Veto-only is a risk ablation. Unknown forms can conceal a conflicting fact.
+            if mode == "context" and not GENERIC.match(line):
+                return "ambiguous"
+        if not linked:
+            return "unclassified_change"
+        # An instruction in one sentence cannot explain a second negation.
+        check = NEGATIVE if mode == "advice" else FACT
+        if check.search(full[:u.span.start]) or check.search(full[u.span.end:]):
+            return "other_negation"
+    return "propose"
 
 
 def select(question, bundle, roles, diagnostics, count, mode):
@@ -92,7 +164,10 @@ def select(question, bundle, roles, diagnostics, count, mode):
         raise ValueError("original update group drift")
     # Keep the entire turn for every retained update, including author and any
     # antecedent outside the matched interval. Never trim a correction to fit.
-    optional = exclusions(mode, roles, updates)
+    decision = scope_decision(mode, roles, updates)
+    if decision != "propose":
+        return None, [], 0, decision
+    optional = exclusions("author_probe", roles, updates)
     protected = [k for k in updates if k not in optional]
     full = {m.id: SourceEvidence.from_quote(m.id, m.text) for m in records}
     hits = {}
@@ -103,6 +178,8 @@ def select(question, bundle, roles, diagnostics, count, mode):
             hits[m.id] = keys
     best, trials = None, 0
     for keys, reserved in support_sets(list(hits), protected, hits):
+        if not any(SELF.search(roles[k][1]) for k in keys):
+            continue
         refs = tuple(full[k] for k in (*keys, *reserved))
         packet = plan.minimum_evidence(bundle, question, ((refs,),), count_input=count,
                                       input_budget=native.CAP, item_limit=native.src.DEPTH)
@@ -117,7 +194,7 @@ def select(question, bundle, roles, diagnostics, count, mode):
                  sum(8 - i for i, m in enumerate(records) if m.id in keys), -packet.input_tokens)
         if best is None or score > best[0]:
             best = score, packet
-    return (best[1] if best else None), sorted(optional), trials
+    return (best[1] if best else None), sorted(optional), trials, decision
 
 
 def eligible(q, diagnostics, packet):
@@ -156,8 +233,8 @@ async def freeze(root, digest):
                 sent = {}
                 for mode in ARMS:
                     started = perf_counter()
-                    packet, omitted, trials = select(question, snap, roles, diag, counter, mode)
-                    result["arms"][mode] = item = dict(omitted=omitted, trials=trials,
+                    packet, omitted, trials, decision = select(question, snap, roles, diag, counter, mode)
+                    result["arms"][mode] = item = dict(omitted=omitted, trials=trials, decision=decision,
                         selection_ms=round(1000 * (perf_counter()-started), 3))
                     if not packet:
                         continue
@@ -228,7 +305,11 @@ def score(root, digest, data):
                          recovered=int(bool(rec)), omitted=len(omitted), risk=int(bool(omitted & gold.keys())),
                          trials=item.get("trials", 0), unsafe=int(old["branch"] == "unsafe_input"),
                          selection_ms=item.get("selection_ms", 0), exact=0, gain=0)
+                if item:
+                    m["gate_"+item["decision"]] = 1
                 if rec:
+                    if item["decision"] != "propose":
+                        raise ValueError("vetoed dispatch")
                     if (rec["calls"] != 1 or not 0 < rec["input"] <= native.CAP
                             or not 0 <= rec["output"] <= native.OUT or not rec["spans"]
                             or omitted.intersection(k for k, _, _ in rec["spans"])):

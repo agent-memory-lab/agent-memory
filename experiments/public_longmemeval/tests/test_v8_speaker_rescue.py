@@ -58,3 +58,40 @@ class Recovery(unittest.TestCase):
             list(s.support_sets(keys+["a"], [], hits))
         with self.assertRaises(ValueError):
             list(s.support_sets(["a", "a"], [], {"a": {"test"}}))
+
+
+class Counterevidence(unittest.TestCase):
+    def screen(self, mode, text, prefix="", suffix=""):
+        start = len("assistant: "+prefix)
+        u = SimpleNamespace(span=SimpleNamespace(start=start, end=start+len(text)))
+        roles = {"a": ("assistant", prefix+text+suffix), "p": ("user", "I filed it.")}
+        return s.scope_decision(mode, roles, {"a": u})
+
+    def test_instruction_and_ordinary_counterexample(self):
+        for mode in s.ARMS:
+            self.assertEqual(self.screen(mode, "Do not forget the address."), "propose")
+            for text in ["Your application was not accepted.", "Correction: you never filed it.",
+                         "That was not the date.", "Do not call because the pass is invalid.",
+                         "The plan changed today.", "I found that your ticket cannot be used.",
+                         "You told me you didn't file it.", "I submitted a request instead.",
+                         "Try calling first. The permit is not valid.", "Your license expired.",
+                         "The document is valid unless canceled.", "更正，申请已撤销。"]:
+                self.assertNotEqual(self.screen(mode, text), "propose", text)
+
+    def test_disconnected_change_is_still_blocked(self):
+        for mode in s.ARMS:
+            for outside in (" Your appointment moved.", " It was not signed.", " You said it expired."):
+                self.assertNotEqual(self.screen(mode, "Do not forget the address.", suffix=outside), "propose")
+                self.assertNotEqual(self.screen(mode, "Do not forget the address.", prefix=outside), "propose")
+
+    def test_unattached_user_change_and_malformed_interval(self):
+        self.assertEqual(s.scope_decision("context", {"k": ("user", "Correction: tomorrow.")}, {}),
+                         "unbound_user_revision")
+        with self.assertRaises(ValueError):
+            s.scope_decision("context", {"k": ("assistant", "Prepare.")},
+                             {"k": SimpleNamespace(span=SimpleNamespace(start=2, end=120))})
+
+    def test_conditional_suggestion_separated_from_fact(self):
+        self.assertEqual(self.screen("context", "If not needed, skip this step."), "propose")
+        self.assertNotEqual(self.screen("advice", "If not needed, skip this step."), "propose")
+        self.assertNotEqual(self.screen("context", "If your access was not approved, call."), "propose")

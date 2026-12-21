@@ -1,4 +1,4 @@
-name: V8 empty packet recovery and temporal counterfactuals
+name: V8 counterevidence veto for empty personal-history packets
 on:
   push:
     branches: [codex/v8-empty-packet-20261221]
@@ -135,7 +135,7 @@ jobs:
         run: |
           python -m experiments.public_longmemeval.v8_slot_binding_probe freeze --blind "$RUNNER_TEMP/blind.json" --digest "$BLIND_DIGEST" --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/envelope-trace.json"
           echo "digest=$(sha256sum "$RUNNER_TEMP/envelope-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Recover empty packets only and freeze real Qwen calls before scoring
+      - name: Evaluate abstention on possible corrections and freeze the paired Reader trace
         id: rescue
         working-directory: work
         env:
@@ -157,11 +157,3 @@ jobs:
           python -m experiments.public_longmemeval.download_full
           python -m experiments.public_longmemeval.v8_speaker_rescue score "$RUNNER_TEMP" "$RESCUE_DIGEST" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
           rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP"/{rescue,envelope-trace}.json
-      - name: Measure date-only interventions in synthetic matched pairs
-        working-directory: work
-        env:
-          PYTHONPATH: src
-        run: |
-          set -eu
-          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
-          python -m experiments.public_longmemeval.v8_time_anchor "$RUNNER_TEMP/qwen35"
