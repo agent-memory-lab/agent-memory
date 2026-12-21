@@ -68,10 +68,26 @@ jobs:
         run: |
           set -eu
           # Apply only the newly integrated lexical-boundary repair to the frozen control.
-          git -C latest diff 9c3fcb358b245f482fb74520d6751e1cf4b2b5ae 32c6a9e2bd403601a55bd72bbe3cf1dbc8a476fa -- src/agent_memory/kernel.py src/agent_memory/retrieval/sqlite_lexical_index.py src/agent_memory/retrieval/temporal_history.py packages/postgres/src/agent_memory_postgres/repository.py > "$RUNNER_TEMP/r11-boundary.patch"
+          git -C latest diff 9c3fcb358b245f482fb74520d6751e1cf4b2b5ae 32c6a9e2bd403601a55bd72bbe3cf1dbc8a476fa -- src/agent_memory/retrieval/sqlite_lexical_index.py src/agent_memory/retrieval/temporal_history.py packages/postgres/src/agent_memory_postgres/repository.py > "$RUNNER_TEMP/r11-boundary.patch"
           test -s "$RUNNER_TEMP/r11-boundary.patch"
           git -C work apply --check "$RUNNER_TEMP/r11-boundary.patch"
           git -C work apply "$RUNNER_TEMP/r11-boundary.patch"
+          # #71 changes adjacent context, so migrate the two reviewed call sites
+          # exactly rather than replacing kernel.py or using a fuzzy patch.
+          python - <<'PY'
+          from pathlib import Path
+          path = Path("work/src/agent_memory/kernel.py")
+          latest = Path("latest/src/agent_memory/kernel.py").read_text()
+          content = path.read_text()
+          for obj in ("atoms", "historical_state"):
+              before = f"temporal_candidates({obj}, query.text, query.limit * 6)"
+              after = f"temporal_candidates({obj}, query.text, query.limit * 6, skip_unparsed=True)"
+              if content.count(before) != 1 or latest.count(after) != 1:
+                  raise RuntimeError("lexical boundary call-site drift")
+              content = content.replace(before, after)
+          path.write_text(content)
+          PY
+          git -C work diff --check
           for f in adaptive.py governed.py retriever_plugin.py semantic.py sqlite_semantic.py; do
             cp "candidate/src/agent_memory/retrieval/$f" "work/src/agent_memory/retrieval/$f"
           done
