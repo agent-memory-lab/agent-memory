@@ -1,5 +1,6 @@
-"""Development-only explicit slot update binding and leave-one-out feasibility audit.
-No Reader dispatch; different surface fields do not prove semantic independence.
+"""Development-only exact-budget joint lexical witness selection.
+Preserve every detected update; compare frozen plans, never infer sufficiency.
+Prior explicit-slot and oracle helpers retained for reproducibility.
 """
 from __future__ import annotations
 
@@ -19,9 +20,10 @@ from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
 from agent_memory.retrieval.bundle import BundleBudget, pack_memory_bundle
 from agent_memory.retrieval.delivery_guard import require_validated_delivery, snapshot_delivery_bundle
 from agent_memory.retrieval.evidence_research_reader import ExtractiveEvidenceReader
-from agent_memory.retrieval.analyzer import query_content_anchors
-from agent_memory.retrieval.coverage_plan import _term_key
+from agent_memory.retrieval.analyzer import lexical_terms, query_content_anchors
+from agent_memory.retrieval.coverage_plan import _term_key, coverage_plan, explicit_endpoints
 from agent_memory.retrieval.minimum_evidence import minimum_evidence
+from agent_memory.retrieval.evidence import SourceEvidence
 from agent_memory.retrieval.premise_discovery import (
     _context_interval, _update_interval, ranked_evidence,
 )
@@ -34,10 +36,10 @@ from .v8_reader_delivery import (DEPTH, CANDIDATE_BUDGET, CANDIDATE_LIMITS,
                                 ranked, seed, turns, labels, coverage, coordinates)
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-slot-binding/3"
+SCHEMA = "v8-joint-witness/1"
 BUDGET = 256
 RANKERS = ("bm25", "role_aware")
-ARMS = ("envelope", "slot_binding")
+ARMS = ("envelope", "joint_witness")
 
 
 def development_ids():
@@ -197,6 +199,88 @@ def require_primary_and_updates(packet, premises, updates):
         raise ValueError("primary alternative incomplete")
 
 
+def joint_witness_plan(question, bundle, diagnostic, baseline, count, *, budget=BUDGET):
+    """Bounded whole-event subset search with all detected updates reserved.
+
+    Only question, guarded text and rank are read. Optional whole events must
+    hit a query anchor; updates are required even if they do not. Lexical
+    group/anchor coverage and rank-discounted independent witnesses are
+    proposal scores, not semantic proof. Preserve baseline on equal scores.
+    """
+    diagnostic["joint_trials"] = 0
+    diagnostic["joint_feasible"] = 0
+    diagnostic["joint_reason"] = "unchanged"
+    rows = tuple(bundle.relevant_memories)
+    if (not rows or len(rows) > DEPTH or diagnostic["branch"] in
+            ("dependent_all", "incomplete_source", "empty_pool")
+            or any(m.metadata.get("excerpt") for m in rows)):
+        diagnostic["joint_reason"] = "unsupported_pool"
+        return None, ()
+    terms = {_term_key(t) for t in query_content_anchors(question)}
+    if not terms:
+        diagnostic["joint_reason"] = "no_anchors"
+        return None, ()
+    plan = coverage_plan(question, (), explicit_endpoints(question) or (question,))
+    ranks = {m.id: i for i, m in enumerate(rows)}
+    updates = {m.id: ref for m in rows if (ref := _update_interval(m, terms))}
+    if set(updates) != set(diagnostic["update_ids"]):
+        raise ValueError("update set changed")
+    if len(updates) > DEPTH:
+        return None, ()
+    whole = {m.id: SourceEvidence.from_quote(m.id, m.text) for m in rows}
+
+    def quality(packet):
+        if not packet.prompt:
+            return (0, 0, 0)
+        witnesses = {}
+        groups = set()
+        for e in json.loads(packet.prompt)["evidence"]:
+            words = set(lexical_terms(e["text"]))
+            hits = terms.intersection(map(_term_key, words))
+            groups.update(plan.matches(words))
+            for term in hits:
+                witnesses.setdefault(term, set()).add(e["id"])
+        # Capped repeated support; distinct source IDs, not semantic independence.
+        strength = sum(sum(DEPTH-ranks[k] for k in sorted(keys, key=ranks.get)[:2])
+                       for keys in witnesses.values())
+        return (len(groups), len(witnesses), strength)
+
+    def contains_updates(packet):
+        return all(any(c.source_id == r.source_id and c.revision == r.revision
+                       and c.source_chars == r.source_chars
+                       and c.span.start <= r.span.start and c.span.end >= r.span.end
+                       for c in packet.citations) for r in updates.values())
+
+    optional = [m.id for m in rows if terms.intersection(map(_term_key, lexical_terms(m.text)))]
+    best = None
+    threshold = quality(baseline)
+    for mask in range(1, 1 << len(optional)):
+        selected = dict(updates)
+        for i, key in enumerate(optional):
+            if mask & (1 << i):
+                selected[key] = whole[key]
+        refs = tuple(selected[m.id] for m in rows if m.id in selected)
+        premises = ((refs,),)
+        diagnostic["joint_trials"] += 1
+        trial = minimum_evidence(bundle, question, premises, count_input=count,
+                                 input_budget=budget, item_limit=DEPTH)
+        if trial.status != "covered":
+            continue
+        if not contains_updates(trial):
+            raise ValueError("joint trial dropped mandatory update")
+        diagnostic["joint_feasible"] += 1
+        value = quality(trial)
+        if value <= threshold:
+            continue
+        score = (value, -trial.input_tokens, -len(trial.citations))
+        if best is None or score > best[0]:
+            best = (score, premises, trial)
+    if best is None:
+        return None, ()
+    diagnostic["joint_reason"] = "lexical_gain"
+    return best[1], tuple(updates.values())
+
+
 async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
     if set(query) != {"case_id", "question", "question_date"} or query["case_id"] != record["case_id"]:
         raise ValueError("invalid blind query")
@@ -216,7 +300,7 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
         require_validated_delivery(original)
         ordinary_ids = [m.id for m in original.relevant_memories]
         for arm in arms:
-            pipe.arm = "envelope" if arm == "slot_binding" else arm
+            pipe.arm = "envelope" if arm == "joint_witness" else arm
             # Observe the same actual runtime handoff before the public API call.
             q, bundle, _ = await memory._evidence_candidates(question)
             require_validated_delivery(bundle)
@@ -239,10 +323,12 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
             if packet != expected or pipe.last != packed:
                 raise ValueError("public evidence preparation differs from observed native path")
             compact_attempted = False
-            if arm == "slot_binding":
-                premises, updates = slot_binding_plan(
+            if arm == "joint_witness":
+                start = perf_counter()
+                premises, updates = joint_witness_plan(
                     question, snapshot_delivery_bundle(bundle), diagnostics, packet,
                     reader.evidence_counter(q, BUDGET))
+                elapsed += round(1000 * (perf_counter() - start), 3)
                 if premises:
                     compact_attempted = True
                     start = perf_counter()
@@ -255,7 +341,7 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
                         count_input=reader.evidence_counter(q, BUDGET),
                         input_budget=BUDGET, item_limit=DEPTH)
                     if alternative != direct or pipe.last != packed:
-                        raise ValueError("compact plan differs from guarded selection")
+                        raise ValueError("joint plan differs from guarded selection")
                     require_primary_and_updates(alternative, premises, updates)
                     if alternative.status == "covered":
                         from dataclasses import replace
@@ -281,6 +367,9 @@ async def replay(db, query, record, reader, count_text, ranker, *, arms=ARMS):
                               branch=diagnostics["branch"], spans=spans,
                               tokens=packet.input_tokens or 0, ms=elapsed,
                               compact_attempted=compact_attempted,
+                              joint_trials=diagnostics.get("joint_trials", 0),
+                              joint_feasible=diagnostics.get("joint_feasible", 0),
+                              joint_reason=diagnostics.get("joint_reason", "baseline"),
                               binding_relations=diagnostics.get("binding_relations", {}),
                               binding_excluded=diagnostics.get("binding_excluded", []),
                               loo_feasible=diagnostics.get("loo_feasible", 0),
@@ -493,23 +582,22 @@ def score(frozen, digest, data, output, tokenizer_dir):
                                                    or baseline["spans"] != alt["spans"]):
                 raise ValueError("unchanged arm drift")
             metrics = dict(cases=1, answerable=int(bool(gold)),
-                           explicit_query=int(alt["explicit_query"]),
                            mandatory_failure=int(baseline["branch"] == "mandatory_update"
                                                  and baseline["status"] == "over_budget"),
                            attempted=int(alt["compact_attempted"]),
-                           excluded=len(alt["binding_excluded"]),
-                           excluded_gold=len(set(alt["binding_excluded"]) & set(gold)),
-                           loo_feasible=alt["loo_feasible"],
-                           loo_feasible_cases=int(alt["loo_feasible"] > 0),
-                           baseline_full=a["full_turns"], slot_full=b["full_turns"],
-                           baseline_complete=a["all_full"], slot_complete=b["all_full"],
-                           gained=int(b["all_full"] > a["all_full"]),
-                           lost=int(b["all_full"] < a["all_full"]),
+                           joint_trials=alt["joint_trials"], joint_feasible=alt["joint_feasible"],
+                           baseline_full=a["full_turns"], joint_full=b["full_turns"],
+                           baseline_complete=a["all_full"], joint_complete=b["all_full"],
+                           gained=int(bool(gold) and b["all_full"] > a["all_full"]),
+                           lost=int(bool(gold) and b["all_full"] < a["all_full"]),
                            packet_gained=max(b["packet"]-a["packet"], 0),
-                           baseline_tokens=a["tokens"], slot_tokens=b["tokens"],
-                           **alt["binding_relations"],
-                           **counterfactual_metrics(p, baseline, alt, gold),
+                           packet_lost=max(a["packet"]-b["packet"], 0),
+                           baseline_tokens=a["tokens"], joint_tokens=b["tokens"],
+                           baseline_ms=baseline["ms"], joint_ms=alt["ms"],
                            **family_metrics(raw, p, baseline, gold, count_text))
+            if not gold:
+                metrics["abstention_baseline_packet"] = a["packet"]
+                metrics["abstention_joint_packet"] = b["packet"]
             totals[r].update(metrics)
             result[r] = metrics
         cases.append(dict(case_id=key, rankers=result))

@@ -71,3 +71,42 @@ def test_canonical_family_missing_source_never_counts_as_complete():
     ans = canonical_gold_family("q", {"a":"user: apple"}, {"a":(6,11), "b":(0,2)}, ["a"], len, budget=1000)
     assert ans["family_max_turns"] == 1
     assert ans["family_min_all_tokens"] is None
+
+
+def test_joint_witness_uses_complementary_sources_and_keeps_update():
+    from test_v8_minimum_evidence import fixture
+    from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence
+    from agent_memory.retrieval.premise_discovery import _update_interval
+    from experiments.public_longmemeval import v8_slot_binding_probe as probe
+    from agent_memory.retrieval.analyzer import query_content_anchors
+    from agent_memory.retrieval.coverage_plan import _term_key
+    q = "Compare Atlas opening and Beacon closing?"
+    bundle = fixture("Atlas opening Monday.", "Beacon closing Friday.",
+                     "Atlas opening changed to Tuesday.")
+    terms = {_term_key(t) for t in query_content_anchors(q)}
+    ids = [m.id for m in bundle.relevant_memories if _update_interval(m, terms)]
+    d = {"branch": "mandatory_update", "update_ids": ids}
+    needs, updates = probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"),
+                                             len, budget=2000)
+    assert needs and updates and d["joint_feasible"] > 0
+    result = minimum_evidence(bundle, q, needs, count_input=len, input_budget=2000, item_limit=8)
+    assert result.status == "covered"
+    assert {r.source_id for r in result.citations} == {"0", "1", "2"}
+    probe.require_primary_and_updates(result, needs, updates)
+    # Strictly identical quality must not replace the baseline.
+    d2 = {"branch": "mandatory_update", "update_ids": ids}
+    assert probe.joint_witness_plan(q, bundle, d2, result, len, budget=2000) == (None, ())
+
+
+def test_joint_witness_preserves_failed_update_and_dependent_group():
+    from test_v8_minimum_evidence import fixture
+    from agent_memory.retrieval.minimum_evidence import EvidencePacket
+    from experiments.public_longmemeval import v8_slot_binding_probe as probe
+    q = "Atlas opening?"
+    bundle = fixture("Atlas opening Monday.", "Atlas opening changed to Tuesday.")
+    d = {"branch": "mandatory_update", "update_ids": ["1"]}
+    assert probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"),
+                                    len, budget=1) == (None, ())
+    d = {"branch": "dependent_all", "update_ids": []}
+    assert probe.joint_witness_plan(q, bundle, d, EvidencePacket("over_budget"),
+                                    len, budget=2000) == (None, ())
