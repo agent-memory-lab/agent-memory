@@ -1,0 +1,93 @@
+name: V8-24 current R11 lexical boundary paired database audit
+on:
+  push:
+    branches: [codex/v8-24-lexical-audit-20261221]
+permissions:
+  contents: read
+concurrency:
+  group: v8-24-lexical-audit-20261221
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: memory
+          POSTGRES_PASSWORD: memory-test-password
+          POSTGRES_DB: agent_memory_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U memory -d agent_memory_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      AGENT_MEMORY_TEST_POSTGRES_DSN: postgresql://memory:memory-test-password@localhost:5432/agent_memory_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9c3fcb358b245f482fb74520d6751e1cf4b2b5ae
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f77257038f5d6c8448a9cae1ee0f400f8d29ef50
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Same dependencies for base and candidate
+        working-directory: candidate
+        run: |
+          python -m pip install -e '.[dev]' -e packages/postgres -e packages/python-sdk -e 'packages/mcp-server[dev]'
+          python -m pip freeze | sha256sum
+      - name: Reproduce actual boundary failure on pinned base
+        working-directory: base
+        run: |
+          set -eu
+          export PYTHONPATH="$PWD/src:$PWD/packages/postgres/src"
+          python -c 'import agent_memory, agent_memory_postgres, pathlib; assert pathlib.Path(agent_memory.__file__).resolve().is_relative_to(pathlib.Path.cwd()); assert pathlib.Path(agent_memory_postgres.__file__).resolve().is_relative_to(pathlib.Path.cwd())'
+          cp ../candidate/tests/test_v8_empty_lexical_query.py tests/
+          set +e
+          python -m pytest -q tests/test_v8_empty_lexical_query.py --junitxml="$RUNNER_TEMP/base.xml"
+          status=$?
+          set -e
+          test "$status" -eq 1
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          rows=list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"],"base.xml")).iter("testcase"))
+          assert len(rows)==5 and all(r.find("error") is None and r.find("skipped") is None for r in rows)
+          fail=[r for r in rows if r.find("failure") is not None]
+          assert fail and all("AssertionError" in (r.find("failure").text or "") or "assert " in (r.find("failure").text or "") for r in fail)
+          print("LEXICAL_BASE",len(rows),len(fail),[r.attrib["name"] for r in fail])
+          PY
+      - name: Verify same tests and affected routes on candidate
+        working-directory: candidate
+        run: |
+          set -eu
+          export PYTHONPATH="$PWD/src:$PWD/packages/postgres/src"
+          python -c 'import agent_memory, agent_memory_postgres, pathlib; assert pathlib.Path(agent_memory.__file__).resolve().is_relative_to(pathlib.Path.cwd()); assert pathlib.Path(agent_memory_postgres.__file__).resolve().is_relative_to(pathlib.Path.cwd())'
+          python examples/v8_mvp.py
+          python -m pytest -q tests/test_v8_empty_lexical_query.py --junitxml="$RUNNER_TEMP/fixed.xml"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          rows=list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"],"fixed.xml")).iter("testcase"))
+          assert len(rows)==5 and all(r.find(x) is None for r in rows for x in ("error","failure","skipped"))
+          print("LEXICAL_FIXED",len(rows))
+          PY
+          python -m pytest -q tests/test_registered_fact_lookup.py tests/test_bitemporal_claims.py tests/test_temporal_precision.py tests/test_lexical_retrieval.py tests/test_sqlite_lexical_index.py tests/test_architecture.py packages/postgres/tests/test_native_lexical_analyzer.py --junitxml="$RUNNER_TEMP/regression.xml"
+      - name: Retain audit receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v8-24-lexical-audit
+          path: |
+            ${{ runner.temp }}/base.xml
+            ${{ runner.temp }}/fixed.xml
+            ${{ runner.temp }}/regression.xml
+          if-no-files-found: warn
