@@ -39,6 +39,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          gh api repos/agent-memory-lab/agent-memory/actions/jobs/156504751148/logs > "$RUNNER_TEMP/old.log"
+          gh api --allow-escape-sequences repos/agent-memory-lab/agent-memory/actions/jobs/156504751148/logs > "$RUNNER_TEMP/old.log"
           python -m experiments.public_longmemeval.v8_duration_guard_audit "$RUNNER_TEMP/old.log"
           rm -f "$RUNNER_TEMP/old.log"
