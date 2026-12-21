@@ -283,6 +283,9 @@ def candidates(connection, scope, text, *, source_table, limit, eligibility="1",
                    for group in required_term_groups)
     if any(not group for group in groups):
         return ()
+    # Only a blank query asks to browse. An unsupported script is still a search.
+    if not terms and text.strip():
+        return ()
     keys = partitions(scope, exact=exact)
     key_marks = ",".join("?" for _ in keys)
     join = (
