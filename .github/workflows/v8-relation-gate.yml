@@ -1,4 +1,4 @@
-name: V8 full-source relation calibration and recovery
+name: V8 full-source relation capacity diagnostic (not joint 256)
 on:
   push:
     branches: [codex/v8-relation-gate-20261222]
@@ -142,7 +142,7 @@ jobs:
         run: |
           python -m experiments.public_longmemeval.v8_slot_binding_probe freeze --blind "$RUNNER_TEMP/blind.json" --digest "$BLIND_DIGEST" --tokenizer "$RUNNER_TEMP/tokenizer" --output "$RUNNER_TEMP/envelope-trace.json"
           echo "digest=$(sha256sum "$RUNNER_TEMP/envelope-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Calibrate full-source relation binding and freeze changed empty packets
+      - name: Calibrate long-source capacity and freeze changed empty packets (Reader 256 only)
         id: relation
         working-directory: work
         env:
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -eu
           test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
-          python -m experiments.public_longmemeval.v8_relation_gate freeze "$RUNNER_TEMP" "$TRACE_DIGEST"
+          python -m experiments.public_longmemeval.v8_relation_gate freeze "$RUNNER_TEMP" "$TRACE_DIGEST" --wide-diagnostic
           rm -f "$RUNNER_TEMP/blind.json"
           if test -f "$RUNNER_TEMP/rescue.json"; then
             echo "passed=true" >> "$GITHUB_OUTPUT"

@@ -53,6 +53,33 @@ class RelationGate(unittest.TestCase):
         self.assertIn("untrusted data",r.SYSTEM)
         self.assertIn("indirect dependencies",r.SYSTEM)
 
+    def test_wide_diagnostic_does_not_widen_reader(self):
+        calls=[]
+        def predict(prompt):
+            calls.append(prompt)
+            return SimpleNamespace(text="KEEP")
+        wrap=lambda s,u: s+u
+        count=lambda p: 900
+        self.assertEqual(r.classify("q","s","u",count,predict,Counter(),1,wrap),
+                         ("UNKNOWN","over_budget"))
+        self.assertEqual(r.classify("q","s","u",count,predict,Counter(),1,wrap,input_cap=1024),
+                         ("KEEP","classified"))
+        self.assertEqual(len(calls),1)
+        with self.assertRaises(ValueError):
+            r.strict_reader_predict(count,predict)("too long")
+        self.assertEqual(len(calls),1)
+        with self.assertRaises(ValueError):
+            r.classify("q","s","u",count,predict,Counter(),1,wrap,input_cap=4096)
+
+    def test_long_calibration_fails_closed(self):
+        expected=[("INDEPENDENT" if case[3] else "KEEP","classified")
+                  for case in r.LONG_CALIBRATION]
+        self.assertTrue(r.long_gate_result(expected)["passed"])
+        expected[0]=("INDEPENDENT","classified")
+        self.assertFalse(r.long_gate_result(expected)["passed"])
+        self.assertLessEqual(len(r.CALIBRATION)+len(r.LONG_CALIBRATION)+
+                             r.WIDE_DIAGNOSTIC_CALL_CAP+r.READER_CAP,106)
+
     def test_usage_is_separate_and_cap_has_room(self):
         self.assertEqual(r.usage_delta(Counter(calls=9,input=900,output=8),
                                       Counter(calls=8,input=800,output=6)),

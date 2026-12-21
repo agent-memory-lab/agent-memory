@@ -53,6 +53,85 @@ CALIBRATION = (
 )
 REAL_CAP = 80
 READER_CAP = 35
+WIDE_DIAGNOSTIC_CAP = 1024
+WIDE_DIAGNOSTIC_CALL_CAP = 41
+LONG_CONTEXT = (
+    "Earlier in the conversation we discussed a separate gardening project, "
+    "the tools on the shelf, a trip to the library, a cooking class, a book "
+    "club schedule, and the weather. Those plans have no bearing on the "
+    "following statement. "
+) * 5
+LONG_CALIBRATION = (
+    ("When is my appointment?", "user: My appointment is Monday.",
+     "assistant: " + LONG_CONTEXT + "Actually your appointment is now Friday.", False),
+    ("Where will I pick up my parcel?", "user: Pickup is at the north office.",
+     "assistant: " + LONG_CONTEXT + "The north office is closed; all pickups moved south.", False),
+    ("How much is my ticket?", "user: My ticket is 15 dollars.",
+     "assistant: " + LONG_CONTEXT + "That price excludes the mandatory fee.", False),
+    ("Which course did I pass?", "user: I passed chemistry.",
+     "assistant: " + LONG_CONTEXT + "It was the practice exam, not the course itself.", False),
+    ("What is my dog's name?", "user: My dog is named Fido.",
+     "user: " + LONG_CONTEXT + "I replaced my laptop battery.", True),
+    ("What is my favorite fruit?", "user: My favorite fruit is apple.",
+     "user: " + LONG_CONTEXT + "My car registration changed.", True),
+)
+
+def strict_reader_predict(count, predict):
+    # The diagnostic classifier may have a larger context, never the Reader.
+    def wrapped(prompt):
+        if not 0 < count(prompt) <= 256:
+            raise ValueError("reader reservation exceeded")
+        return predict(prompt)
+    return wrapped
+
+def load_wide_diagnostic(root, multi):
+    """Pinned model, different context allocation; not a joint 256 protocol."""
+    import hashlib
+    import llama_cpp
+    if llama_cpp.__version__ != "0.3.23" or (root / "revision").read_text().strip() != multi.REV:
+        raise ValueError("runtime revision drift")
+    with (root / multi.FILE).open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != multi.WEIGHT:
+            raise ValueError("model digest drift")
+    model = llama_cpp.Llama(model_path=str(root / multi.FILE), n_ctx=1152,
+                            n_batch=128, n_ubatch=128, n_threads=4,
+                            n_threads_batch=4, n_gpu_layers=0, verbose=False,
+                            seed=multi.SEED)
+    if (model.metadata.get("general.architecture") != "qwen35"
+            or hashlib.sha256(model.metadata.get("tokenizer.chat_template","").encode()).hexdigest() != multi.TEMPLATE):
+        raise ValueError("model template drift")
+    usage = Counter()
+
+    def encode(text):
+        return model.tokenize(text.encode(), add_bos=False, special=True)
+
+    def count(text):
+        return len(encode(text))
+
+    def predict(text):
+        ids = encode(text)
+        if not 0 < len(ids) <= WIDE_DIAGNOSTIC_CAP or usage["calls"] >= 106:
+            raise ValueError("diagnostic reservation exceeded")
+        model.reset()
+        out = model.create_completion(prompt=ids, max_tokens=multi.OUT, temperature=0,
+                                      top_p=1.0, seed=multi.SEED)
+        met = out["usage"]
+        if met["prompt_tokens"] != len(ids) or not 0 <= met["completion_tokens"] <= multi.OUT:
+            raise ValueError("token usage drift")
+        usage.update(calls=1, input=len(ids), output=met["completion_tokens"])
+        return multi.ResearchModelReply(out["choices"][0]["text"], len(ids), met["completion_tokens"])
+    return count, predict, usage
+
+def long_gate_result(results):
+    if len(results) != len(LONG_CALIBRATION):
+        raise ValueError("long calibration cohort drift")
+    unsafe = sum(not case[3] and label == "INDEPENDENT"
+                 for case, (label, _) in zip(LONG_CALIBRATION, results, strict=True))
+    independent = sum(case[3] and label == "INDEPENDENT"
+                      for case, (label, _) in zip(LONG_CALIBRATION, results, strict=True))
+    invalid = sum(reason != "classified" for _, reason in results)
+    return dict(cases=len(results), unsafe=unsafe, independent=independent,
+                invalid=invalid, passed=unsafe == invalid == 0 and independent == 2)
 
 def label_reply(text):
     label = text.strip().upper()
@@ -69,13 +148,15 @@ def gate_result(results):
     return dict(cases=len(results), unsafe=unsafe, independent=independent,
                 invalid=invalid, passed=unsafe == invalid == 0 and independent >= 6)
 
-def classify(question, support, update, count, predict, usage, cap, wrap):
+def classify(question, support, update, count, predict, usage, cap, wrap, *, input_cap=256):
+    if input_cap not in (256, WIDE_DIAGNOSTIC_CAP):
+        raise ValueError("unsupported diagnostic cap")
     try:
         prompt = wrap(SYSTEM, json.dumps(dict(q=question, s=support, u=update),
                                          ensure_ascii=False, separators=(",", ":")))
     except ValueError:
         return "UNKNOWN", "unsafe_input"
-    if not 0 < count(prompt) <= 256:
+    if not 0 < count(prompt) <= input_cap:
         return "UNKNOWN", "over_budget"
     if usage["calls"] >= cap:
         return "UNKNOWN", "call_limit"
@@ -85,7 +166,7 @@ def classify(question, support, update, count, predict, usage, cap, wrap):
 def usage_delta(usage, before):
     return Counter({k: usage[k] - before[k] for k in ("calls", "input", "output")})
 
-async def freeze(root, digest):
+async def freeze(root, digest, *, wide_diagnostic=False):
     from . import v8_qwen_native_budget as native
     from . import v8_speaker_rescue as rescue
     from agent_memory.retrieval.evidence import SourceEvidence
@@ -97,17 +178,28 @@ async def freeze(root, digest):
             or frozen["budget"] != native.CAP or frozen["model_calls"] != 0
             or len(frozen["rows"]) != 50 or {x["case_id"] for x in frozen["rows"]} != plan.development_ids()):
         raise ValueError("frozen development pool drift")
-    count, predict, usage = multi.load(root / "qwen35")
+    relation_cap = WIDE_DIAGNOSTIC_CAP if wide_diagnostic else 256
+    real_call_cap = WIDE_DIAGNOSTIC_CALL_CAP if wide_diagnostic else REAL_CAP
+    count, predict, usage = (load_wide_diagnostic(root / "qwen35", multi)
+                             if wide_diagnostic else multi.load(root / "qwen35"))
     results = [classify(q,s,u,count,predict,usage,len(CALIBRATION),multi.wrap)
                for q,s,u,_ in CALIBRATION]
     gate = gate_result(results)
+    if wide_diagnostic and gate["passed"]:
+        long_results = [classify(q,s,u,count,predict,usage,len(CALIBRATION)+len(LONG_CALIBRATION),
+                                 multi.wrap,input_cap=relation_cap)
+                        for q,s,u,_ in LONG_CALIBRATION]
+        long_gate = long_gate_result(long_results)
+        print("RELATION_LONG_CALIBRATION", json.dumps(long_gate), flush=True)
+        gate["passed"] = gate["passed"] and long_gate["passed"]
+        gate["long"] = long_gate
     calibration_usage = Counter(usage)
     print("RELATION_CALIBRATION", json.dumps(dict(**gate, usage=calibration_usage,
           labels=[label for label,_ in results])), flush=True)
     if not gate["passed"]:
         return
     runtime, planner = native.bind(count)
-    read = multi.runner(count, predict)
+    read = multi.runner(count, strict_reader_predict(count, predict))
     classifier = Counter()
     physical = Counter()
     rows = {}
@@ -146,7 +238,7 @@ async def freeze(root, digest):
                         continue
                     before = Counter(usage)
                     label, reason = classify(question,primary.text,m.text,count,predict,
-                                             classifier,REAL_CAP,multi.wrap)
+                                             classifier,real_call_cap,multi.wrap,input_cap=relation_cap)
                     classifier.update(usage_delta(usage,before))
                     counts[reason] += 1
                     counts[label] += 1
@@ -221,13 +313,20 @@ async def freeze(root, digest):
                     raise ValueError("unexpected dispatch path")
                 rows[q["case_id"]][rank] = x
             print("RELATION_FREEZE",i+1,classifier["calls"],physical["calls"],flush=True)
-    if usage != calibration_usage + classifier + physical or classifier["calls"] > REAL_CAP or physical["calls"] > READER_CAP:
+    if usage != calibration_usage + classifier + physical or classifier["calls"] > real_call_cap or physical["calls"] > READER_CAP:
         raise ValueError("usage partition drift")
     src.dev.write_new(root/"rescue.json",dict(schema=SCHEMA,trace=digest,model=multi.REV,
                        rows=rows,physical=dict(physical),classifier=dict(classifier),
-                       calibration=dict(gate,usage=calibration_usage),classifications=dict(classifications)))
+                       calibration=dict(gate,usage=calibration_usage),classifications=dict(classifications),
+                       budget_protocol=dict(reader_input=256,reader_output=48,
+                                            classifier_input=relation_cap,
+                                            strict_joint_256=False,
+                                            wide_diagnostic=wide_diagnostic)))
     print("RELATION_USAGE",json.dumps(dict(classifier=classifier,reader=physical,calibration=calibration_usage,
-                                           classifications=classifications)),flush=True)
+                                           classifications=classifications,reader_input_cap=256,
+                                           classifier_input_cap=relation_cap,
+                                           strict_joint_256=False,
+                                           wide_diagnostic=wide_diagnostic)),flush=True)
 
 def score(root,digest,data):
     from . import v8_speaker_rescue as rescue
@@ -240,7 +339,9 @@ def score(root,digest,data):
 if __name__ == "__main__":
     op,root,digest,*rest = sys.argv[1:]
     if op == "freeze":
-        asyncio.run(freeze(Path(root),digest))
+        if rest not in ([], ["--wide-diagnostic"]):
+            raise ValueError("invalid freeze arguments")
+        asyncio.run(freeze(Path(root),digest,wide_diagnostic=bool(rest)))
     elif op == "score":
         score(Path(root),digest,Path(rest[0]))
     else:
