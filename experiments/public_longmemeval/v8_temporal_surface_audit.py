@@ -17,8 +17,12 @@ from .public_retrieval import DATASET_SHA256, blind_sessions, sha, stable
 from .v8_candidate_depth import MAX_CHARS, _read_selected, labelled_turn_ids, ranked_turns
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-temporal-surface-audit/2"
+SCHEMA = "v8-temporal-surface-audit/3"
 RELATIVE_POLICY = "session-anchor-exact-day-proposal/1"
+# public_retrieval.timestamp attaches UTC to the upstream wall clock;
+# it does not observe a real timezone or a per-turn utterance clock.
+ANCHOR_PROVENANCE = "benchmark-session-wall-clock/assumed-utc"
+
 MONTHS = ("January February March April May June July August September October November December".split())
 MONTH = "(?:" + "|".join(m if len(m) == 3 else m[:3] + "(?:" + m[3:] + ")?" for m in MONTHS) + "|Sept)"
 MONTH_NUM = {m[:3].casefold(): i for i,m in enumerate(MONTHS,1)}
@@ -66,8 +70,10 @@ def surfaces(text):
 def propose_relative_day(surface, anchor):
     """Narrow hypothesis, not a DateWitness or verified event date.
 
-    Use the source's encoded local calendar date, never the query date or
-    runner clock. No default timezone, inferred year, or ambiguous weekday.
+    Use the source's encoded calendar date, never the query date or runner
+    clock. An explicit offset in a prepared record is not proof of its
+    provenance: LongMemEval's UTC offset is a serialization assumption.
+    No inferred year or ambiguous weekday.
     Reported speech, hypothetical events and session-day uncertainty still
     need semantic review; a successful proposal proves arithmetic only.
     """
@@ -119,9 +125,11 @@ def turn_inventory(record, question_date):
             counts["relative_unresolved"] = sum(day is None for _,_,day in proposals)
             # Bind every surface to the exact source text without publishing it.
             payload = (key, session["occurred_at"], sha256(text.encode()).hexdigest(), spans,
-                       RELATIVE_POLICY, proposals)
+                       RELATIVE_POLICY, ANCHOR_PROVENANCE, proposals)
             digest = sha256(json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
-            inventory[key] = {"counts":counts,"digest":digest}
+            inventory[key] = {"counts":counts,"digest":digest, "role":turn["role"],
+                              "anchor_provenance":ANCHOR_PROVENANCE,
+                              "proposal_days":sorted({day for _,_,day in proposals if day is not None})}
     return {"case_id":record["case_id"],"sessions":sessions},inventory
 
 
@@ -154,6 +162,29 @@ def counts_for(keys,inventory):
             for kind in KINDS + ("relative_exact_proposal","relative_unresolved")}
 
 
+def proposal_profile(keys, inventory):
+    """Private inventory in, aggregate counts out; no dates or text published.
+
+    Distinct sources/days are necessary diagnostics, never event bindings.
+    A synthetic benchmark session timestamp cannot issue a trusted witness.
+    """
+    rows = [inventory[k] for k in keys]
+    if any(r["anchor_provenance"] != ANCHOR_PROVENANCE or
+           r["role"] not in ("user", "assistant") for r in rows):
+        raise ValueError("unexpected proposal provenance")
+    nonempty = [r for r in rows if r["proposal_days"]]
+    users = [r for r in nonempty if r["role"] == "user"]
+    assistants = [r for r in nonempty if r["role"] == "assistant"]
+    return {
+        "source_turns":len(nonempty),
+        "user_turns":len(users),
+        "assistant_turns":len(assistants),
+        "distinct_days":len({d for r in nonempty for d in r["proposal_days"]}),
+        "distinct_user_days":len({d for r in users for d in r["proposal_days"]}),
+        "trusted_anchor_turns":0,
+    }
+
+
 def score(prepared, frozen, expected_sha, data):
     if sha(frozen) != expected_sha:
         raise ValueError("frozen digest drift")
@@ -182,6 +213,7 @@ def score(prepared, frozen, expected_sha, data):
             item[name] = counts_for(keys,r["inventory"])
             item[name+"_labelled_hits"] = counts_for(keys&eligible,r["inventory"])
             item[name+"_labelled_occurrences"] = len(keys&eligible)
+            item[name+"_proposal_profile"] = proposal_profile(keys & eligible, r["inventory"])
         report.append(item)
     if rows:
         raise ValueError("incomplete evaluator cohort")
@@ -192,6 +224,12 @@ def score(prepared, frozen, expected_sha, data):
         field = pool+"_labelled_hits"
         summary[pool] = {
             "questions":len(assessable),
+            "with_two_proposal_turns":sum(r[pool+"_proposal_profile"]["source_turns"]>=2 for r in assessable),
+            "with_two_distinct_days":sum(r[pool+"_proposal_profile"]["distinct_days"]>=2 for r in assessable),
+            "with_two_distinct_user_days":sum(r[pool+"_proposal_profile"]["distinct_user_days"]>=2 for r in assessable),
+            "with_user_proposal":sum(r[pool+"_proposal_profile"]["user_turns"]>0 for r in assessable),
+            "with_assistant_proposal":sum(r[pool+"_proposal_profile"]["assistant_turns"]>0 for r in assessable),
+            "trusted_anchor_turns":sum(r[pool+"_proposal_profile"]["trusted_anchor_turns"] for r in assessable),
             "with_iso":sum(r[field]["iso"]>0 for r in assessable),
             "with_two_iso":sum(r[field]["iso"]>=2 for r in assessable),
             "with_complete_date_surface":sum(r[field]["iso"]+r[field]["absolute_text"]>0 for r in assessable),
@@ -206,7 +244,7 @@ def score(prepared, frozen, expected_sha, data):
     return {"schema":SCHEMA,"frozen_sha256":expected_sha,"temporal_cases":len(report),
             "assessable_nonabstention":len(assessable),"summary":summary,
             "model_calls":0,"qa_accuracy":None,"formal_gate":False,
-            "relative_policy":RELATIVE_POLICY,
+            "relative_policy":RELATIVE_POLICY,"anchor_provenance":ANCHOR_PROVENANCE,
             "scope":"surface inventory and unverified calendar hypotheses only, no event/date binding or proof"}
 
 
