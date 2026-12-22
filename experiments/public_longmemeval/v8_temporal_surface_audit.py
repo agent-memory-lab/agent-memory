@@ -7,7 +7,7 @@ Only counts and digests leave the temporary runner.
 """
 import argparse
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -17,7 +17,8 @@ from .public_retrieval import DATASET_SHA256, blind_sessions, sha, stable
 from .v8_candidate_depth import MAX_CHARS, _read_selected, labelled_turn_ids, ranked_turns
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
-SCHEMA = "v8-temporal-surface-audit/1"
+SCHEMA = "v8-temporal-surface-audit/2"
+RELATIVE_POLICY = "session-anchor-exact-day-proposal/1"
 MONTHS = ("January February March April May June July August September October November December".split())
 MONTH = "(?:" + "|".join(m if len(m) == 3 else m[:3] + "(?:" + m[3:] + ")?" for m in MONTHS) + "|Sept)"
 MONTH_NUM = {m[:3].casefold(): i for i,m in enumerate(MONTHS,1)}
@@ -62,6 +63,35 @@ def surfaces(text):
     return tuple(sorted(found,key=lambda row:row[1:3]))
 
 
+def propose_relative_day(surface, anchor):
+    """Narrow hypothesis, not a DateWitness or verified event date.
+
+    Use the source's encoded local calendar date, never the query date or
+    runner clock. No default timezone, inferred year, or ambiguous weekday.
+    Reported speech, hypothetical events and session-day uncertainty still
+    need semantic review; a successful proposal proves arithmetic only.
+    """
+    if type(anchor) is not datetime or anchor.utcoffset() is None:
+        raise ValueError("relative proposal requires an explicit timezone")
+    phrase = " ".join(surface.casefold().split())
+    if phrase in ("today","yesterday","tomorrow"):
+        delta = {"today":0,"yesterday":-1,"tomorrow":1}[phrase]
+    else:
+        match = re.fullmatch(r"(\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|a)\s+days?\s+ago",phrase)
+        if not match:
+            return None
+        number = match.group(1)
+        words = dict(zip(("a","one","two","three","four","five","six","seven","eight","nine","ten"),
+                         (1,1,2,3,4,5,6,7,8,9,10),strict=True))
+        delta = -int(number) if number.isascii() and number.isdigit() else -words.get(number,10000)
+        if not -3660 <= delta <= 0:
+            return None
+    try:
+        return (anchor.date() + timedelta(days=delta)).isoformat()
+    except OverflowError:
+        return None
+
+
 def turn_inventory(record, question_date):
     blind_sessions(record)
     cutoff = datetime.fromisoformat(question_date)
@@ -83,8 +113,13 @@ def turn_inventory(record, question_date):
             text = turn["role"] + ": " + turn["content"]
             spans = surfaces(text)
             counts = dict(Counter(kind for kind,_,_,_ in spans))
+            proposals = tuple((start,end,propose_relative_day(text[start:end],when))
+                              for kind,start,end,_ in spans if kind == "relative")
+            counts["relative_exact_proposal"] = sum(day is not None for _,_,day in proposals)
+            counts["relative_unresolved"] = sum(day is None for _,_,day in proposals)
             # Bind every surface to the exact source text without publishing it.
-            payload = (key, session["occurred_at"], sha256(text.encode()).hexdigest(), spans)
+            payload = (key, session["occurred_at"], sha256(text.encode()).hexdigest(), spans,
+                       RELATIVE_POLICY, proposals)
             digest = sha256(json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
             inventory[key] = {"counts":counts,"digest":digest}
     return {"case_id":record["case_id"],"sessions":sessions},inventory
@@ -115,7 +150,8 @@ def freeze(prepared):
 
 
 def counts_for(keys,inventory):
-    return {kind:sum(inventory[k]["counts"].get(kind,0) for k in keys) for kind in KINDS}
+    return {kind:sum(inventory[k]["counts"].get(kind,0) for k in keys)
+            for kind in KINDS + ("relative_exact_proposal","relative_unresolved")}
 
 
 def score(prepared, frozen, expected_sha, data):
@@ -161,11 +197,17 @@ def score(prepared, frozen, expected_sha, data):
             "with_complete_date_surface":sum(r[field]["iso"]+r[field]["absolute_text"]>0 for r in assessable),
             "with_two_complete_date_surfaces":sum(r[field]["iso"]+r[field]["absolute_text"]>=2 for r in assessable),
             "with_relative":sum(r[field]["relative"]>0 for r in assessable),
+            "with_exact_relative_proposal":sum(r[field]["relative_exact_proposal"]>0 for r in assessable),
+            "with_two_exact_relative_proposals":sum(r[field]["relative_exact_proposal"]>=2 for r in assessable),
+            "with_unresolved_relative":sum(r[field]["relative_unresolved"]>0 for r in assessable),
+            "relative_exact_proposals":sum(r[field]["relative_exact_proposal"] for r in assessable),
+            "relative_unresolved":sum(r[field]["relative_unresolved"] for r in assessable),
             "surface_counts":{k:sum(r[field][k] for r in assessable) for k in KINDS}}
     return {"schema":SCHEMA,"frozen_sha256":expected_sha,"temporal_cases":len(report),
             "assessable_nonabstention":len(assessable),"summary":summary,
             "model_calls":0,"qa_accuracy":None,"formal_gate":False,
-            "scope":"surface inventory only, no event/date binding or proof"}
+            "relative_policy":RELATIVE_POLICY,
+            "scope":"surface inventory and unverified calendar hypotheses only, no event/date binding or proof"}
 
 
 def main():
