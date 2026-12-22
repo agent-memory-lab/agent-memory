@@ -53,6 +53,27 @@ class CausalQA(unittest.TestCase):
         self.assertIsNone(digest_answer(""))
         self.assertEqual((INPUT, OUTPUT, MAX_CALLS), (256, 48, 200))
 
+    def test_native_packer_path_with_bound_sources(self):
+        # The workflow runs this on the exact #71 checkout, not on dev/v8.
+        import asyncio
+        from experiments.public_longmemeval.v8_native_e5_causal_qa import pack
+        query = {"case_id": "case-demo", "question": "What color is the Atlas car?",
+                 "question_date": "2026-01-02T00:00:00+00:00"}
+        record = {"case_id": "case-demo", "sessions": [
+            {"source_id": "session-0000", "occurred_at": "2026-01-01T00:00:00+00:00",
+             "turns": [{"role": "user", "content": "The Atlas car is green."}]}
+        ]}
+        spans, rendered, status = asyncio.run(pack(
+            query, record, ["session-0000.t0000"], lambda t: len(t.split())))
+        self.assertEqual(status, "ready")
+        self.assertEqual(spans, [["session-0000.t0000", 0, len("user: The Atlas car is green.")]])
+        self.assertIn("The Atlas car is green.", rendered)
+        with self.assertRaises(ValueError):
+            asyncio.run(pack(query, record, ["unknown"], lambda t: len(t.split())))
+        spans, rendered, status = asyncio.run(pack(
+            query, record, ["session-0000.t0000"], lambda t: 257))
+        self.assertEqual((spans, rendered, status), ([], None, "over_budget"))
+
 
 if __name__ == "__main__":
     unittest.main()
