@@ -129,7 +129,7 @@ def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
         raise ValueError("incomplete calibration")
     gate = all(v["n"] == v["correct"] and not v["unresolved"] for v in stats.values())
     print("GPT_OSS_OBLIGATION_GATE", json.dumps(dict(model="gpt-oss-20b-mxfp4", weight=WEIGHT,
-          suite_sha=hashlib.sha256(json.dumps(suites).encode()).hexdigest(), suites=stats, usage=dict(usage), run_tag=run_tag, passed_gate=gate and suites == old.SUITES, probe_correct=gate,
+          suite_sha=hashlib.sha256(json.dumps(suites).encode()).hexdigest(), suites=stats, usage=dict(usage), run_tag=run_tag, passed_gate=gate and suites == old.SUITES and prompt_builder is payload and run_tag is None, probe_correct=gate,
           scope="synthetic calibration only; no development or holdout QA"), sort_keys=True), flush=True)
 
 
