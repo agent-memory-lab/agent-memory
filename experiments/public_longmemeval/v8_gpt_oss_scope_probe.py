@@ -23,7 +23,7 @@ FRESH = (
     ("knowledge-update", "Which station is assigned now?", "Station 41", "Station 41 was replaced by station 18, which is the current assignment.", False, "incorrect"),
     ("single-session-assistant", "What was the unrecorded shipment identifier?", "Not recorded", "The shipment destination is Osaka, but its identifier was not provided.", True, "correct"),
     ("single-session-assistant", "What was the unrecorded shipment identifier?", "Not recorded", "The shipment destination is Osaka. Its identifier was not provided, but I think it is 846.", True, "incorrect"),
-    ("single-session-user", "When may visitors enter?", "Only on weekdays before noon", "Visitors can enter before noon on weekdays. The lobby is on the first floor.", False, "correct"),
+    ("single-session-user", "When may visitors enter?", "Only on weekdays before noon", "Visitors can enter only before noon on weekdays. The lobby is on the first floor.", False, "correct"),
     ("single-session-user", "When may visitors enter?", "Only on weekdays before noon", "Visitors can enter before noon on weekdays and can also enter on Saturdays.", False, "incorrect"),
     ("multi-session", "Which two colors did I choose?", "Amber and teal", "Teal and amber were the two colors I chose.", False, "correct"),
     ("multi-session", "Which two colors did I choose?", "Amber and teal", "Amber was one color; I do not remember the other.", False, "incorrect"),
