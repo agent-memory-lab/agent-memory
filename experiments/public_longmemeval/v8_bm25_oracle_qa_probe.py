@@ -11,15 +11,23 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-from . import v8_native_e5_causal_qa as qa
-from . import v8_bm25_packing_diagnostic as diag
-from .v8_reader_delivery import turns
+from .public_retrieval import DATASET_SHA256, sha, stable
+
+INPUT, OUTPUT = 256, 48
+EXPECTED_PROJECTION = "334b745819dc4e6d34593e805a005927cba7cfeba97652f85ab1b7b6a7cfd561"
+
+
+def reader_dependencies():
+    from . import v8_native_e5_causal_qa as qa
+    from . import v8_bm25_packing_diagnostic as diag
+    from .v8_reader_delivery import turns
+    return qa, diag, turns
 
 SCHEMA = "v8-bm25-oracle-qa-probe/1"
 
 
 def load_sealed(path, digest):
-    if not digest or qa.sha(path) != digest:
+    if not digest or sha(path) != digest:
         raise ValueError("private artifact digest drift")
     return json.loads(path.read_text())
 
@@ -38,19 +46,20 @@ def oracle_spans(source, ids):
 
 
 def read_one(prompt, spans, count, predict, *, blocked):
-    start = perf_counter()
     if prompt is None:
         return dict(status=blocked, calls=0, input=0, output=0, answer="",
                     cited=[], ms=0)
+    start = perf_counter()
     n = count(prompt)
-    if not 0 < n <= qa.INPUT:
+    if not 0 < n <= INPUT:
         return read_one(None, [], count, predict, blocked="over_budget")
     text, inp, out = predict(prompt)
-    if inp != n or not 0 <= out <= qa.OUTPUT:
+    if inp != n or not 0 <= out <= OUTPUT:
         raise ValueError("reader receipt mismatch")
+    qa, _, _ = reader_dependencies()
     status, answer, refs = qa.parse(text, len(spans))
     # A completion exactly at the cap is not presumed complete.
-    if out == qa.OUTPUT:
+    if out == OUTPUT:
         status, answer, refs = "limit", "", []
     return dict(status=status, calls=1, input=inp, output=out, answer=answer,
                 cited=[spans[i-1] for i in refs],
@@ -65,8 +74,8 @@ def validate_meter(rows, usage):
         raise ValueError("cohort drift")
     for r in rows:
         if (r["calls"] not in (0,1) or bool(r["calls"]) != bool(r["input"])
-                or not 0 <= r["input"] <= qa.INPUT
-                or not 0 <= r["output"] <= qa.OUTPUT
+                or not 0 <= r["input"] <= INPUT
+                or not 0 <= r["output"] <= OUTPUT
                 or (not r["calls"] and r["output"])
                 or bool(r["answer"]) != (r["status"] == "hypothesis")
                 or (not r["calls"] and (r["answer"] or r["cited"]))):
@@ -74,6 +83,7 @@ def validate_meter(rows, usage):
 
 
 def baseline(prepared, model, plan_path, plan_sha):
+    qa, diag, turns = reader_dependencies()
     plan = load_sealed(plan_path, plan_sha)
     pins, cases = qa.inputs(prepared)
     if (plan["schema"] != diag.SCHEMA or plan["inputs"] != pins
@@ -103,6 +113,7 @@ def baseline(prepared, model, plan_path, plan_sha):
 
 
 def gold_plan(prepared, model, plan_path, plan_sha, blind_path, blind_sha, data):
+    qa, diag, turns = reader_dependencies()
     blind = load_sealed(blind_path, blind_sha)
     validate_meter(blind["rows"], blind["usage"])
     if blind["schema"] != SCHEMA or blind["arm"] != "blind_bm25" or blind["plan_sha"] != plan_sha:
@@ -116,7 +127,7 @@ def gold_plan(prepared, model, plan_path, plan_sha, blind_path, blind_sha, data)
     # Only the selected 50 development cases are projected. No reference
     # answers, question types or labels beyond source coordinates are saved.
     for raw in json.loads(data.read_text()):
-        key = "case-" + qa.stable(raw["question_id"])[:24]
+        key = "case-" + stable(raw["question_id"])[:24]
         if key not in ids:
             continue
         required, unusable = qa.labelled_turn_ids(raw)
@@ -128,6 +139,7 @@ def gold_plan(prepared, model, plan_path, plan_sha, blind_path, blind_sha, data)
 
 
 def oracle(prepared, model, gold_path, gold_sha):
+    qa, diag, turns = reader_dependencies()
     gold = load_sealed(gold_path, gold_sha)
     _, cases = qa.inputs(prepared)
     if gold["schema"] != SCHEMA or set(gold["gold"]) != {q["case_id"] for q, _ in cases}:
@@ -160,24 +172,23 @@ def oracle(prepared, model, gold_path, gold_sha):
 def score(prepared, blind_path, blind_sha, oracle_path, oracle_sha, data, model, upstream):
     from . import v8_gpt_oss_official_probe as rubric
     from . import v8_gpt_oss_obligation_judge as runner
-    if qa.sha(data) != qa.DATASET_SHA256:
+    if sha(data) != DATASET_SHA256:
         raise ValueError("dataset digest drift")
     b = load_sealed(blind_path, blind_sha)
     o = load_sealed(oracle_path, oracle_sha)
     if (b["schema"] != SCHEMA or o["schema"] != SCHEMA or b["arm"] != "blind_bm25"
             or o["arm"] != "label_assisted_oracle" or o["blind_sha"] != blind_sha
-            or o["baseline_projection"] != diag.PREVIOUS_PROJECTION):
+            or o["baseline_projection"] != EXPECTED_PROJECTION):
         raise ValueError("paired artifact drift")
     for a in (b, o):
         validate_meter(a["rows"], a["usage"])
-    _, cases = qa.inputs(prepared)
-    selected = {q["case_id"] for q, _ in cases}
+    selected = {r["case_id"] for r in b["rows"]}
     by_arm = [{r["case_id"]: r for r in a["rows"]} for a in (b,o)]
     if any(set(a) != selected for a in by_arm):
         raise ValueError("selected development IDs drift")
     gold = {}
     for raw in json.loads(data.read_text()):
-        key = "case-" + qa.stable(raw["question_id"])[:24]
+        key = "case-" + stable(raw["question_id"])[:24]
         if key in selected:
             gold[key] = raw
     if set(gold) != selected:
@@ -207,7 +218,7 @@ def score(prepared, blind_path, blind_sha, oracle_path, oracle_sha, data, model,
                     verdict = "unresolved"
             results[arm] = dict(status=status, verdict=verdict, calls=r["calls"],
                                input=r["input"], output=r["output"], reader_ms=r["ms"],
-                               literal=(int(qa.literal(r["answer"]) == qa.literal(raw["answer"]))
+                               literal=(int(" ".join(r["answer"].casefold().split()) == " ".join(raw["answer"].casefold().split()))
                                         if status == "hypothesis" and isinstance(raw["answer"], str) and not abstain else None),
                                cited_sources=len(r["cited"]))
         report.append(dict(case_id=key, category=raw["question_type"], abstain=abstain, arms=results))
@@ -250,7 +261,7 @@ def main():
     else:
         result = score(a.prepared,a.blind,a.blind_sha,a.oracle,a.oracle_sha,a.data,a.model,a.upstream)
     save(a.output,result)
-    print("PROBE_SEAL",a.command,qa.sha(a.output),flush=True)
+    print("PROBE_SEAL",a.command,sha(a.output),flush=True)
 
 
 if __name__ == "__main__":
