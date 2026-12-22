@@ -1,0 +1,175 @@
+name: V8 semantic ranking of feasible source packets
+on:
+  push:
+    branches: [codex/v8-exact-turn-feasibility-20261222]
+    paths: [.github/workflows/v8-oracle-semantic-packet-rank.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-exact-turn-feasibility-20261222
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 851e0529bdca64606a00135acbe3aadd92f94cf2
+          path: reader-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ee526a6ea12aee93a4e915253f860d857a7d1164
+          path: qa-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3271dc8898d173fbf861ba038d07783a7874fb03
+          path: judge-probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9e0b455f4ef0e2ab8f2e582289761153549043fc
+          path: upstream
+          repository: xiaowu0162/LongMemEval
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate pinned checkouts and new diagnostic contract
+        run: |
+          set -euo pipefail
+          test "$(git -C reader-work rev-parse HEAD)" = 851e0529bdca64606a00135acbe3aadd92f94cf2
+          test "$(git -C qa-work rev-parse HEAD)" = ee526a6ea12aee93a4e915253f860d857a7d1164
+          test "$(git -C judge-probe rev-parse HEAD)" = 3271dc8898d173fbf861ba038d07783a7874fb03
+          cmp reader-work/experiments/public_longmemeval/public_retrieval.py judge-work/experiments/public_longmemeval/public_retrieval.py
+          cp qa-work/experiments/public_longmemeval/v8_native_e5_causal_qa.py reader-work/experiments/public_longmemeval/
+          for f in v8_bm25_packing_diagnostic.py v8_exact_turn_feasibility.py v8_bm25_oracle_qa_probe.py v8_oracle_budget_sensitivity.py v8_shadow_fragment_fallback.py v8_oracle_source_complete_fragment.py v8_oracle_semantic_packet_rank.py; do
+            cp "experiments/public_longmemeval/$f" reader-work/experiments/public_longmemeval/
+          done
+          cp experiments/public_longmemeval/tests/test_v8_{oracle_budget_sensitivity,oracle_source_complete_fragment,oracle_semantic_packet_rank}.py reader-work/experiments/public_longmemeval/tests/
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py judge-work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py judge-work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
+          cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/{v8_bm25_oracle_qa_probe,v8_oracle_budget_sensitivity,v8_shadow_fragment_fallback,v8_oracle_source_complete_fragment,v8_oracle_semantic_packet_rank,v8_candidate_depth}.py judge-work/experiments/public_longmemeval/
+          (cd reader-work && python -m unittest -v experiments.public_longmemeval.tests.test_v8_oracle_budget_sensitivity experiments.public_longmemeval.tests.test_v8_oracle_source_complete_fragment experiments.public_longmemeval.tests.test_v8_oracle_semantic_packet_rank)
+          (cd judge-work && python -c 'from experiments.public_longmemeval.v8_candidate_depth import labelled_turn_ids; from experiments.public_longmemeval.v8_oracle_semantic_packet_rank import score; assert labelled_turn_ids({"haystack_sessions":[[{"role":"user","content":"synthetic","has_answer":True}]]}) == ({"session-0000.t0000"},0)')
+          (cd judge-work && python -m experiments.public_longmemeval.v8_gpt_oss_official_probe ../upstream/src/evaluation/evaluate_qa.py)
+      - name: Prepare development projection and remove evaluator data
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/v8qa-private/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8qa-private/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire pinned Reader and local runtime
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+          dir="$RUNNER_TEMP/v8qa-private/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 9000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 1 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Development-only labelled source projection (no Reader calls)
+        working-directory: reader-work
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_oracle_budget_sensitivity project --prepared "$dir/prepared" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$dir/gold.json"
+          sha256sum "$dir/gold.json" | cut -d' ' -f1 > "$dir/gold.sha"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Semantic packet ranking and changed-packet generation
+        id: semantic
+        working-directory: reader-work
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$dir/prepared/gold.evaluator-only.jsonl"
+          python -m experiments.public_longmemeval.v8_oracle_semantic_packet_rank generate --prepared "$dir/prepared" --model "$dir/qwen35" --gold "$dir/gold.json" --gold-sha "$(cat "$dir/gold.sha")" --output "$dir/pred.json"
+          sha256sum "$dir/pred.json" | cut -d' ' -f1 > "$dir/pred.sha"
+          python - "$dir/pred.json" <<'PY'
+          import json, os, sys
+          a = json.load(open(sys.argv[1]))
+          keys = ("case_id","capacity","full_input","control_input","calls","status","input","output","planner_calls","planner_input","planner_output","planner_ms","alternatives","decision","scans","control_scans")
+          rows = [{k: r[k] for k in keys} for r in a["rows"] if r["focused"]]
+          assert len(rows) == 13
+          calls = a["usage"].get("calls", 0)
+          assert calls == sum(r["calls"] for r in rows)
+          print("SEMANTIC_PACKET_DIAGNOSTIC", json.dumps({"variant": a["variant"], "n": len(rows), "calls": calls, "reader_usage": a["usage"], "planner_usage": a["planner_usage"], "cases": rows}))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"calls={calls}", file=out)
+          PY
+          rm -rf "$dir/qwen35" "$dir/gold.json" "$dir/gold.sha" "$dir/prepared"
+      - name: Check resources and acquire pinned independent local judge
+        if: steps.semantic.outputs.calls != '0'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/v8qa-private"
+          disk=$(df -PB1 "$dir" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          printf 'RESOURCE_GATE disk=%s ram=%s cgroup=%s\n' "$disk" "$ram" "$limit"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+          if [[ "$limit" != max ]]; then test "$limit" -ge 14000000000; fi
+          f="$dir/gpt-oss-20b-mxfp4.gguf"
+          curl -fsSL --retry 1 --max-time 1000 --max-filesize 12500000000 "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/b148c1bccb1500267bc93c8c6976e58f48c23b5e/gpt-oss-20b-mxfp4.gguf" -o "$f"
+          echo "52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4  $f" | sha256sum -c -
+      - name: Score changed sealed predictions (local rubric diagnostic)
+        if: steps.semantic.outputs.calls != '0'
+        working-directory: judge-work
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_oracle_semantic_packet_rank score --pred "$dir/pred.json" --pred-sha "$(cat "$dir/pred.sha")" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --model "$dir/gpt-oss-20b-mxfp4.gguf" --upstream ../upstream/src/evaluation/evaluate_qa.py --output "$dir/report.json"
+          cat "$dir/report.json"
+      - name: Remove temporary source, predictions and models
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/v8qa-private"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json reader-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json judge-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json
