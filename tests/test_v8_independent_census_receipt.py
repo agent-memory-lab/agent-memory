@@ -50,6 +50,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.ticket = await self._accept_sender(self.ledger, self.sender)
         self.args = (self.ticket, self.contract, ROUTE)
         self.inbox = self._inbox()
+        self.inbox.provision_new()
 
     async def _open(self, name):
         memory = await self.handles.enter_async_context(
@@ -72,10 +73,11 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(await sender.accept(ticket, self.contract, ROUTE), "accepted")
         return ticket
 
-    def _inbox(self, live_read=None):
+    def _inbox(self, live_read=None, generation="receiver-generation-1"):
         return SQLiteCensusReceiptInbox(self.home / "receiver.db",
             authority_id="trusted-sender", scope=self.scope,
-            recipient=ROUTE.recipient, live_read=live_read or self.sender.read)
+            recipient=ROUTE.recipient, generation=generation,
+            live_read=live_read or self.sender.read)
 
     def _rows(self):
         with closing(sqlite3.connect(self.home / "receiver.db")) as db:
@@ -83,16 +85,50 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             self.assertEqual([x[1] for x in cols], ["request_key", "binding"])
             return db.execute("SELECT * FROM census_receiver_receipts").fetchall()
 
-    async def test_no_read_before_receipt_and_no_receiver_creation(self):
+    async def test_no_read_before_receipt(self):
         with self.assertRaises(PermissionError):
             await self.inbox.read(*self.args)
-        self.assertFalse((self.home / "receiver.db").exists())
+        self.assertEqual(self._rows(), [])
         self.assertEqual(await self.inbox.accept(*self.args), "accepted")
         result = await self.inbox.read(*self.args)
         self.assertEqual(result.count, 1)
         [(key, binding)] = self._rows()
         self.assertRegex(key, r"^[0-9a-f]{64}$")
         self.assertEqual(binding, result.proof_sha256)
+
+    async def test_missing_receiver_after_accept_never_recreated(self):
+        await self.inbox.accept(*self.args)
+        path = self.home / "receiver.db"
+        path.unlink()
+        for method in (self.inbox.accept, self.inbox.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertFalse(path.exists())
+
+    async def test_explicit_provision_cannot_overwrite_existing_store(self):
+        await self.inbox.accept(*self.args)
+        original = self._rows()
+        with self.assertRaises(FileExistsError):
+            self._inbox().provision_new()
+        self.assertEqual(self._rows(), original)
+
+    async def test_wrong_generation_and_incomplete_store_fail_closed(self):
+        await self.inbox.accept(*self.args)
+        original = self._rows()
+        different = self._inbox(generation="replacement-generation")
+        for method in (different.accept, different.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertEqual(self._rows(), original)
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            db.execute("DROP TABLE census_receiver_store")
+            db.commit()
+        for method in (self.inbox.accept, self.inbox.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master "
+                "WHERE name='census_receiver_store'").fetchone())
 
     async def test_lost_ack_and_concurrent_retry_only_one_receipt(self):
         original = self.inbox._record
