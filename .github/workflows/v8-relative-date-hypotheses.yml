@@ -1,0 +1,58 @@
+name: V8 source-anchored relative date hypotheses
+on:
+  push:
+    branches: [codex/v8-temporal-surface-audit-20261222]
+    paths: [.github/workflows/v8-relative-date-hypotheses.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-temporal-surface-audit-20261222
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: src
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate source surface boundaries
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_temporal_surface_audit experiments.public_longmemeval.tests.test_v8_candidate_depth
+      - name: Prepare frozen data without evaluator files
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8-date-audit"
+          mkdir -p "$dir"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$dir/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$dir/prepared/gold.evaluator-only.jsonl"
+      - name: Freeze all 50 blind development inventories
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8-date-audit"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          test ! -e "$dir/prepared/gold.evaluator-only.jsonl"
+          python -m experiments.public_longmemeval.v8_temporal_surface_audit freeze --prepared "$dir/prepared" --output "$dir/frozen.json"
+          sha256sum "$dir/frozen.json" | cut -d' ' -f1 > "$dir/frozen.sha"
+      - name: Reproduce blind inventory then score temporal development source labels
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8-date-audit"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_temporal_surface_audit score --prepared "$dir/prepared" --frozen "$dir/frozen.json" --frozen-sha256 "$(cat "$dir/frozen.sha")" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$dir/report.json"
+          cat "$dir/report.json"
+      - name: Remove raw data and private frozen inventory
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/v8-date-audit"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
