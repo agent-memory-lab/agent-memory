@@ -1,0 +1,117 @@
+name: V8 GPT OSS question-scoped obligation diagnostic
+on:
+  push:
+    branches: [codex/v8-gpt-oss-judge-preflight-20261222]
+    paths: [.github/workflows/v8-gpt-oss-scope-probe.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-gpt-oss-judge-preflight-20261222
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: probe
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify unchanged evaluator and frozen synthetic gate
+        run: |
+          set -euo pipefail
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py work/experiments/public_longmemeval/
+          cp probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe}.py work/experiments/public_longmemeval/
+          python -m pip install --no-cache-dir pytest==8.4.2
+          cd work
+          export PYTHONPATH=src:packages/local-models/src
+          python -m pytest -q -o addopts='' tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_gpt_oss_scope_probe self-test
+      - name: Check actual free resources before installing
+        id: preflight
+        run: |
+          set -euo pipefail
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          printf 'RESOURCE_PREFLIGHT disk_bytes=%s ram_available_bytes=%s cgroup_limit=%s\n' "$disk" "$ram" "$limit"
+          if [[ "$limit" != max ]] && (( limit < 14000000000 )); then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "PREFLIGHT_BLOCKED cgroup memory"
+          elif (( disk < 14500000000 || ram < 13500000000 )); then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "PREFLIGHT_BLOCKED disk or memory"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install pinned CPU runtime and official Harmony
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+      - name: Check resources again before any large download
+        id: modelgate
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'MODEL_GATE disk_bytes=%s ram_available_bytes=%s\n' "$disk" "$ram"
+          if (( disk < 14000000000 || ram < 13500000000 )); then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "PREFLIGHT_BLOCKED resources after install"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download one pinned GGUF and verify digest
+        if: steps.modelgate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
+          curl -fsSL --retry 1 --max-time 1000 --max-filesize 12500000000 "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/b148c1bccb1500267bc93c8c6976e58f48c23b5e/gpt-oss-20b-mxfp4.gguf" -o "$f"
+          echo "52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4  $f" | sha256sum -c -
+      - name: Evaluate paired scope diagnostic (80 calls, synthetic only)
+        if: steps.modelgate.outputs.ready == 'true'
+        working-directory: work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+        run: |
+          set -euo pipefail
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_gpt_oss_scope_probe baseline "$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
+          python -m experiments.public_longmemeval.v8_gpt_oss_scope_probe scoped "$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Clean model file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
