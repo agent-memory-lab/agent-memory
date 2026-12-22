@@ -62,7 +62,7 @@ def validate(rows, usage):
             raise ValueError("meter drift")
 
 
-def load_reader(root):
+def load_reader(root, *, grammar_factory=None):
     import llama_cpp
     if llama_cpp.__version__ != "0.3.23":
         raise ValueError("runtime drift")
@@ -83,13 +83,18 @@ def load_reader(root):
     usage = Counter()
     def encode(text):
         return model.tokenize(text.encode(), add_bos=False, special=True)
-    def predict(text, budget):
+    def predict(text, budget, span_count=None):
         ids = encode(text)
         if not 0 < len(ids) <= budget or usage["calls"] >= MAX_CALLS:
             raise ValueError("reservation exceeded")
         model.reset()
+        kwargs = {}
+        if grammar_factory is not None:
+            if span_count is None:
+                raise ValueError("constrained Reader requires explicit span count")
+            kwargs["grammar"] = llama_cpp.LlamaGrammar.from_string(grammar_factory(span_count), verbose=False)
         out = model.create_completion(prompt=ids, max_tokens=OUTPUT, temperature=0,
-                                      top_p=1.0, seed=20261222)
+                                      top_p=1.0, seed=20261222, **kwargs)
         met = out["usage"]
         if met["prompt_tokens"] != len(ids) or not 0 <= met["completion_tokens"] <= OUTPUT:
             raise ValueError("receipt drift")
