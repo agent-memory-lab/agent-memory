@@ -1,6 +1,7 @@
 from unittest import TestCase
+from datetime import datetime
 
-from experiments.public_longmemeval.v8_temporal_surface_audit import surfaces, turn_inventory, counts_for
+from experiments.public_longmemeval.v8_temporal_surface_audit import surfaces, turn_inventory, counts_for, propose_relative_day
 
 
 class TemporalSurfaceAuditTests(TestCase):
@@ -52,3 +53,31 @@ class TemporalSurfaceAuditTests(TestCase):
             turn_inventory(record,"2026-01-03")
         with self.assertRaises(ValueError):
             turn_inventory({**record,"answer":"hidden"},"2026-01-03T00:00:00+00:00")
+
+    def test_exact_relative_proposal_calendar_boundaries(self):
+        anchor = datetime.fromisoformat("2024-03-01T00:30:00+08:00")
+        self.assertEqual(propose_relative_day("yesterday",anchor),"2024-02-29")
+        self.assertEqual(propose_relative_day("today",anchor),"2024-03-01")
+        self.assertEqual(propose_relative_day("two days ago",anchor),"2024-02-28")
+        self.assertEqual(propose_relative_day("tomorrow",anchor),"2024-03-02")
+
+    def test_ambiguous_or_unbound_relative_expressions_refuse(self):
+        anchor = datetime.fromisoformat("2026-01-03T00:00:00+00:00")
+        for phrase in ("last Monday","next week","two days after","3 days later","9999 days ago","a month ago","this year"):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(propose_relative_day(phrase,anchor))
+        with self.assertRaisesRegex(ValueError,"timezone"):
+            propose_relative_day("today",datetime(2026,1,3))
+
+    def test_relative_hypothesis_binds_source_anchor_not_question_date(self):
+        record = {"case_id":"synthetic","sessions":[{"source_id":"session-0000",
+            "occurred_at":"2026-01-01T00:30:00+08:00",
+            "turns":[{"role":"user","content":"Yesterday was busy; last week was quiet."}]}]}
+        _, a = turn_inventory(record,"2026-01-03T00:00:00+00:00")
+        _, b = turn_inventory(record,"2026-02-03T00:00:00+00:00")
+        self.assertEqual(a,b)
+        c = counts_for(a,a)
+        self.assertEqual((c["relative"],c["relative_exact_proposal"],c["relative_unresolved"]),(2,1,1))
+        record["sessions"][0]["occurred_at"] = "2026-01-02T00:30:00+08:00"
+        _, changed = turn_inventory(record,"2026-02-03T00:00:00+00:00")
+        self.assertNotEqual(a,changed)
