@@ -33,8 +33,8 @@ class ProtectedBudgetAuditTest(unittest.TestCase):
         self.assertEqual(result["original"], len(measured[0]))
         self.assertEqual(result["compact"], len(measured[1]))
         self.assertEqual(len(measured), 8)
-        self.assertTrue(all("Current value 42." in p for p in measured[4:]))
-        self.assertTrue(all("Correction" in p or "Except" in p for p in measured[4:]))
+        self.assertTrue(all("Current value 42." in p for p in measured[2:6]))
+        self.assertTrue(all("Correction" in p or "Except" in p for p in measured[2:6]))
         self.assertNotIn("spans", result)
         self.assertNotIn("omissions", result)
 
