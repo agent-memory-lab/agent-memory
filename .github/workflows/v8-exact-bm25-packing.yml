@@ -1,0 +1,87 @@
+name: V8 exact causal BM25 packing diagnostic
+on:
+  push:
+    branches: [codex/v8-exact-turn-feasibility-20261222]
+    paths: [.github/workflows/v8-exact-bm25-packing.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-exact-bm25-packing-20261222
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 851e0529bdca64606a00135acbe3aadd92f94cf2
+          path: reader-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ee526a6ea12aee93a4e915253f860d857a7d1164
+          path: qa-work
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate exact oracle and pinned plan implementation
+        run: |
+          set -euo pipefail
+          test "$(git -C reader-work rev-parse HEAD)" = 851e0529bdca64606a00135acbe3aadd92f94cf2
+          test "$(git -C qa-work rev-parse HEAD)" = ee526a6ea12aee93a4e915253f860d857a7d1164
+          cp qa-work/experiments/public_longmemeval/v8_native_e5_causal_qa.py reader-work/experiments/public_longmemeval/
+          for f in v8_bm25_packing_diagnostic.py v8_exact_turn_feasibility.py; do
+            cp "experiments/public_longmemeval/$f" reader-work/experiments/public_longmemeval/
+          done
+          cp experiments/public_longmemeval/tests/test_v8_exact_turn_feasibility.py reader-work/experiments/public_longmemeval/tests/
+          (cd reader-work && python -m unittest -v experiments.public_longmemeval.tests.test_v8_exact_turn_feasibility)
+      - name: Prepare identical causal development projection without evaluator labels
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire only original Reader tokenizer runtime and pinned GGUF
+        run: |
+          set -euo pipefail
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Freeze original BM25 plans and packing branch diagnostics
+        id: frozen
+        working-directory: reader-work
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_bm25_packing_diagnostic plan --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/qwen35" --output "$RUNNER_TEMP/plan.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/plan.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Reproduce completed anonymous projection and score exact full-turn ceiling
+        working-directory: reader-work
+        env:
+          PLAN_SHA: ${{ steps.frozen.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_bm25_packing_diagnostic score --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/qwen35" --frozen "$RUNNER_TEMP/plan.json" --digest "$PLAN_SHA" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/packing-report.json"
+          cat "$RUNNER_TEMP/packing-report.json"
+      - name: Remove temporary source and plan
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35"
+          rm -f "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/packing-report.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json reader-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json
