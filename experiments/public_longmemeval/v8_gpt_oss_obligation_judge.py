@@ -43,12 +43,10 @@ def self_test():
             assert payload(row, "coverage") != payload(row, "conflict")
 
 
-def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
-    self_test()
-    suites = old.SUITES if suites is None else suites
-    max_calls = 2 * sum(len(s) for _, s in suites)
-    if not 0 < max_calls <= MAX_CALLS:
-        raise ValueError("invalid calibration allowance")
+def open_classifier(path, max_calls, prompt_builder, *, case_sensitive=True):
+    """Reuse the pinned binary runtime without granting a judge gate."""
+    if type(max_calls) is not int or not 1 <= max_calls <= MAX_CALLS:
+        raise ValueError("invalid classifier allowance")
     import llama_cpp
     from openai_harmony import (
         load_harmony_encoding, HarmonyEncodingName, Role, Message,
@@ -66,7 +64,7 @@ def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
     if model.metadata.get("general.architecture") not in ("gpt-oss", "gpt_oss"):
         raise ValueError("architecture drift")
     stops = set(encoding.stop_tokens_for_assistant_actions())
-    usage, stats = Counter(), {}
+    usage = Counter()
 
     def classify(row, axis):
         rule, raw = prompt_builder(row, axis)
@@ -99,11 +97,25 @@ def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
             if len(finals) != 1 or any(m.channel not in ("analysis", "final") or m.recipient is not None for m in messages):
                 return None, "invalid"
             final = "".join(getattr(c, "text", "") for c in finals[0].content).strip()
+            if not case_sensitive:
+                final = final.capitalize()
             if final not in ("Yes", "No"):
                 return None, "invalid"
             return final == "Yes", "valid"
         except (RuntimeError, ValueError):
             return None, "invalid"
+
+    return classify, usage
+
+
+def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
+    self_test()
+    suites = old.SUITES if suites is None else suites
+    max_calls = 2 * sum(len(s) for _, s in suites)
+    if not 0 < max_calls <= MAX_CALLS:
+        raise ValueError("invalid calibration allowance")
+    classify, usage = open_classifier(path, max_calls, prompt_builder)
+    stats = {}
 
     for name, suite in suites:
         c = Counter()
