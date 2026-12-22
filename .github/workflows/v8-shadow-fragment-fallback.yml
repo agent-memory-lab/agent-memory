@@ -85,6 +85,10 @@ jobs:
           cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
           cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
           cp experiments/public_longmemeval/{v8_bm25_oracle_qa_probe,v8_shadow_fragment_fallback}.py judge-work/experiments/public_longmemeval/
+          # Scoring imports this pinned label-coordinate helper only after prediction seal.
+          cp experiments/public_longmemeval/v8_candidate_depth.py judge-work/experiments/public_longmemeval/
+          # Fail before downloading models if the isolated judge lacks a scoring dependency.
+          (cd judge-work && python -c 'from experiments.public_longmemeval.v8_candidate_depth import labelled_turn_ids; from experiments.public_longmemeval.v8_shadow_fragment_fallback import score; assert labelled_turn_ids({"haystack_sessions":[[{"role":"user","content":"synthetic","has_answer":True}]]}) == ({"session-0000.t0000"},0)')
           (cd reader-work && python -m unittest -v experiments.public_longmemeval.tests.test_v8_shadow_fragment_fallback)
           (cd judge-work && python -m experiments.public_longmemeval.v8_gpt_oss_official_probe ../upstream/src/evaluation/evaluate_qa.py)
       - name: Prepare development projection and remove evaluator data
