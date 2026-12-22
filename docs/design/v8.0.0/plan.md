@@ -183,5 +183,5 @@ python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_reg
 ## 共同验收与回退
 
 - 每次保存代码 SHA、数据和候选摘要、配置、随机种子、复现命令、逐题记录、模型和裁判、实际 token、冷启动与热缓存、构建与维护、每题费用、P50/P95。无法核实的指标记为未知。
-- LongMemEval、LoCoMo 的目标各为 97%，LoCoMo 按题型报告原始评分并分列裁判准确率。BEAM 1M、10M 各以 60% 为内部目标，先固定通过阈值和分母，另报原分。单列同协议 BM25、Hindsight、Mem0、Graphiti 与可复现的强基线。
+- LongMemEval、LoCoMo 的目标各为 97%，LoCoMo 按题型报告原始评分并分列裁判准确率。BEAM 1M ≥93%、10M ≥88%，按完整分档原始平均分独立验收。按[架构验收规则](../AGENT_MEMORY_DESIGN_V8.0.0.md)另行验证同协议领先性。单列同协议 BM25、Hindsight、Mem0、Graphiti 与可复现的强基线。
 - 禁止交付条件触发后撤销旧结果。按特性开关停用实验能力，保留权限、版本与范围校验。合并前核对完整 CI、真实回归和效果验收。不得将实验脚本、单元测试或覆盖率写成端到端成绩。

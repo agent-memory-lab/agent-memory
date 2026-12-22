@@ -947,11 +947,11 @@ class MemoryKernel:
             discovered = await self._repository.search(query, query.limit * 6)
             candidates = await self._guard_atom_candidates(query.scope, discovered)
             if MemoryChannel.SEMANTIC in query.channels:
-                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6))
+                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6, skip_unparsed=True))
                 candidates += atom_candidates
         else:
             candidates = (
-                temporal_candidates(historical_state, query.text, query.limit * 6)
+                temporal_candidates(historical_state, query.text, query.limit * 6, skip_unparsed=True)
                 if MemoryChannel.SEMANTIC in query.channels else ()
             )
         packed, stages = await self._rank_and_pack(
@@ -1493,13 +1493,10 @@ class MemoryKernel:
     ) -> ForgetResult:
         async with self.serving_access(scope):
             self._require_block_capability()
-            block = await self._repository.read_block(scope, block_id)
-            if block is None:
-                return ForgetResult(0, 0, 0, mode)
-            forget = getattr(self._repository, "guarded_forget", self._repository.forget)
-            return await forget(
-                ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
-            )
+            forget = getattr(self._repository, "guarded_forget_block", None)
+            if forget is None:
+                raise NotImplementedError("repository lacks atomic block deletion")
+            return await forget(ForgetRequest(scope=scope, memory_ids=(block_id,), mode=mode))
 
     def manifest(self) -> ProviderManifest:
         return self._manifest

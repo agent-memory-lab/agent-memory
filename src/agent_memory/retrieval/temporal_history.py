@@ -176,8 +176,14 @@ def claim_as_known(claim: Claim, known_at: datetime) -> Claim:
     return claim
 
 
-def temporal_candidates(claims, text: str, limit: int) -> tuple[MemoryItem, ...]:
+def temporal_candidates(
+    claims, text: str, limit: int, *, skip_unparsed: bool = False,
+) -> tuple[MemoryItem, ...]:
+    # Only open search uses this gate. Point reads and final authorization
+    # reconstruct known claims by identity, independently of the query language.
     terms = set(lexical_terms(text))
+    if skip_unparsed and not terms and text.strip():
+        return ()
     items = []
     for claim in claims:
         document_terms = set(lexical_terms(" ".join((

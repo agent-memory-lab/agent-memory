@@ -1516,7 +1516,7 @@ class PostgresMemoryRepository:
                 query.scope, valid_at=query.valid_at or now, known_at=query.known_at or now
             )
             return (
-                temporal_candidates(claims, query.text, limit)
+                temporal_candidates(claims, query.text, limit, skip_unparsed=True)
                 if MemoryChannel.SEMANTIC in query.channels else ()
             )
         where, params = self._visible_scope_clause(query.scope)
@@ -1700,6 +1700,18 @@ class PostgresMemoryRepository:
         from agent_memory.operations.restore_readiness import serving_write
 
         async with serving_write(self) as uow:
+            return await self._forget_on_connection(uow.connection, request)
+
+    async def guarded_forget_block(self, request: ForgetRequest) -> ForgetResult:
+        from agent_memory.operations.block_forget import POSTGRES_BLOCK_LOOKUP, block_parameters
+        from agent_memory.operations.restore_readiness import serving_write
+
+        params = block_parameters(request)
+        async with serving_write(self) as uow:
+            await admission.lock_scope(uow.connection, request.scope)
+            cursor = await uow.connection.execute(POSTGRES_BLOCK_LOOKUP, params)
+            if await cursor.fetchone() is None:
+                return ForgetResult(0, 0, 0, request.mode)
             return await self._forget_on_connection(uow.connection, request)
 
     async def _artifact_dependency_rows(

@@ -2669,6 +2669,20 @@ class SQLiteMemoryRepository:
         async with serving_write(self) as uow:
             return await uow.run_sync(self._forget_on_connection, request)
 
+    async def guarded_forget_block(self, request: ForgetRequest) -> ForgetResult:
+        from .operations.block_forget import SQLITE_BLOCK_LOOKUP, block_parameters
+        from .operations.restore_readiness import serving_write
+
+        params = block_parameters(request)
+
+        def apply(connection):
+            if connection.execute(SQLITE_BLOCK_LOOKUP, params).fetchone() is None:
+                return ForgetResult(0, 0, 0, request.mode)
+            return self._forget_on_connection(connection, request)
+
+        async with serving_write(self) as uow:
+            return await uow.run_sync(apply)
+
     def _forget_admission_records(
         self, connection: sqlite3.Connection, request: ForgetRequest
     ) -> set[str]:
