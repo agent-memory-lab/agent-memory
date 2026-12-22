@@ -43,8 +43,12 @@ def self_test():
             assert payload(row, "coverage") != payload(row, "conflict")
 
 
-def calibrate(path):
+def calibrate(path, *, suites=None, prompt_builder=payload, run_tag=None):
     self_test()
+    suites = old.SUITES if suites is None else suites
+    max_calls = 2 * sum(len(s) for _, s in suites)
+    if not 0 < max_calls <= MAX_CALLS:
+        raise ValueError("invalid calibration allowance")
     import llama_cpp
     from openai_harmony import (
         load_harmony_encoding, HarmonyEncodingName, Role, Message,
@@ -65,14 +69,14 @@ def calibrate(path):
     usage, stats = Counter(), {}
 
     def classify(row, axis):
-        rule, raw = payload(row, axis)
+        rule, raw = prompt_builder(row, axis)
         convo = Conversation.from_messages([
             Message.from_role_and_content(Role.SYSTEM, SystemContent.new().with_reasoning_effort(ReasoningEffort.LOW)),
             Message.from_role_and_content(Role.DEVELOPER, DeveloperContent.new().with_instructions(rule)),
             Message.from_role_and_content(Role.USER, raw),
         ])
         prefill = list(encoding.render_conversation_for_completion(convo, Role.ASSISTANT))
-        if (not 0 < len(prefill) <= MAX_INPUT or usage["calls"] >= MAX_CALLS
+        if (not 0 < len(prefill) <= MAX_INPUT or usage["calls"] >= max_calls
                 or usage["input"] + len(prefill) > old.MAX_TOTAL_INPUT):
             raise ValueError("calibration allowance exceeded")
         if model.tokenize(encoding.decode_utf8(prefill).encode(), add_bos=False, special=True) != prefill:
@@ -101,7 +105,7 @@ def calibrate(path):
         except (RuntimeError, ValueError):
             return None, "invalid"
 
-    for name, suite in old.SUITES:
+    for name, suite in suites:
         c = Counter()
         for i, row in enumerate(suite, 1):
             cat, q, ref, pred, abstain, expected = row
@@ -117,15 +121,15 @@ def calibrate(path):
                      false_accept=int(verdict == "correct" and expected == "incorrect"),
                      false_reject=int(verdict == "incorrect" and expected == "correct"))
             print("GPT_OSS_OBLIGATION_CASE", json.dumps(dict(suite=name, index=i, category=cat,
-                  expected=expected, coverage=cover, conflict=conflict, coverage_status=cs, conflict_status=fs,
+                  expected=expected, coverage=cover, conflict=conflict, coverage_status=cs, conflict_status=fs, run_tag=run_tag,
                   raw=raw, guard=g, verdict=verdict, ms=round(1000*(perf_counter()-started),3)),
                   sort_keys=True), flush=True)
         stats[name] = dict(c)
-    if usage["calls"] != MAX_CALLS:
+    if usage["calls"] != max_calls:
         raise ValueError("incomplete calibration")
     gate = all(v["n"] == v["correct"] and not v["unresolved"] for v in stats.values())
     print("GPT_OSS_OBLIGATION_GATE", json.dumps(dict(model="gpt-oss-20b-mxfp4", weight=WEIGHT,
-          suite_sha=SUITE_SHA, suites=stats, usage=dict(usage), passed_gate=gate,
+          suite_sha=hashlib.sha256(json.dumps(suites).encode()).hexdigest(), suites=stats, usage=dict(usage), run_tag=run_tag, passed_gate=gate and suites == old.SUITES, probe_correct=gate,
           scope="synthetic calibration only; no development or holdout QA"), sort_keys=True), flush=True)
 
 
