@@ -221,7 +221,7 @@ async def pack(query, record, ids, count):
                 return [], None, "unsafe_input"
             spans = [[r.source_id,r.span.start,r.span.end] for r in packet.citations]
             if not spans:
-                return [], None, "no_plan"
+                return [], None, packet.status
             if any(k not in ids for k,_,_ in spans):
                 raise ValueError("citation outside candidate pool")
             rendered = packet_text(question, date, spans, source)
