@@ -1,4 +1,4 @@
-name: V8 question-blind extractive source views
+name: V8 feasible-only question-blind extractive source views
 on:
   push:
     branches: [codex/v8-exact-turn-feasibility-20261222]
@@ -133,9 +133,11 @@ jobs:
           python - "$dir/pred.json" <<'PY'
           import json, os, sys
           a = json.load(open(sys.argv[1]))
-          keys = ("case_id","capacity","full_input","calls","status","input","output","writer_calls","writer_input","writer_output","writer_ms","views_ready","writer_status")
+          keys = ("case_id","capacity","full_input","calls","status","input","output","writer_calls","writer_input","writer_output","writer_ms","views_ready","writer_status","view_scans","feasible_views","offered_views")
           rows = [{k: r[k] for k in keys} for r in a["rows"] if r["focused"]]
           assert len(rows) == 13
+          assert a["variant"] == "question-blind-extractive-source-view/2-feasible"
+          assert all(0 <= r["offered_views"] <= r["feasible_views"] <= r["view_scans"] for r in rows)
           calls = a["usage"].get("calls", 0)
           assert calls == sum(r["calls"] for r in rows)
           print("SOURCE_VIEW_DIAGNOSTIC", json.dumps({"variant": a["variant"], "n": len(rows), "calls": calls, "reader_usage": a["usage"], "writer_usage": a["writer_usage"], "cases": rows}))
