@@ -1,0 +1,187 @@
+"""01I prototype: two real SQLite stores and native sender guards."""
+import asyncio
+import io
+import sqlite3
+from contextlib import AsyncExitStack, closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from agent_memory import AgentMemory, MemoryScope
+from agent_memory.domain import MemoryQuery, ForgetRequest, ForgetMode
+from agent_memory.operations.purge_restore import PurgeRestore
+from agent_memory.operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+from agent_memory.retrieval.evidence_research import EvidenceRequirement, QueryContract
+from agent_memory.retrieval.evidence_research_adapters import (
+    SQLiteCensusPolicy, SQLiteCensusWindow, SQLiteResearchBackend,
+)
+from agent_memory.retrieval.sqlite_census_delivery import SQLiteCensusDelivery
+from agent_memory.retrieval.sqlite_census_handoff import CensusRoute, SQLiteCensusHandoff
+from agent_memory.retrieval.sqlite_census_receipt_inbox import SQLiteCensusReceiptInbox
+
+START = datetime(2025, 8, 1, tzinfo=UTC)
+END = datetime(2025, 9, 1, tzinfo=UTC)
+POLICY = SQLiteCensusPolicy("aug", "project",
+    window=SQLiteCensusWindow(START, END), current_revisions=True)
+ROUTE = CensusRoute("sender", "recipient", "auditor", "audit", "aug")
+
+
+class IndependentReceiptTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.handles = await self.enterAsyncContext(AsyncExitStack())
+        self.scope = MemoryScope("independent", user_id="test-user")
+        self.backend, self.ledger, self.sender = await self._open("sender.db")
+        await self._grant(self.ledger, self.sender)
+        self.event = await self.backend.observe_census_revision(
+            ROUTE.domain, source_id="private-source", revision=1,
+            content="Private project", occurred_at=START, actor="host")
+        self.contract = QueryContract(
+            MemoryQuery(self.scope, "Private query", request_id="business-1"),
+            (EvidenceRequirement("rows", "project", "enumeration",
+                                 ("census",), ROUTE.domain),), actor=ROUTE.sender)
+        # Snapshot before the sender registers or accepts the business request.
+        with closing(self.backend.repository._connect()) as db, closing(
+            sqlite3.connect(self.home / "backup.db")) as target:
+            db.backup(target)
+        self.ticket = await self._accept_sender(self.ledger, self.sender)
+        self.args = (self.ticket, self.contract, ROUTE)
+        self.inbox = self._inbox()
+
+    async def _open(self, name):
+        memory = await self.handles.enter_async_context(
+            AgentMemory.local(self.home / name, scope=self.scope))
+        backend = SQLiteResearchBackend.from_memory(memory, census_policies=(POLICY,))
+        await backend.enable_census_epochs(self.scope)
+        ledger = SQLiteCensusDelivery(backend)
+        return backend, ledger, SQLiteCensusHandoff(ledger)
+
+    async def _grant(self, ledger, sender):
+        await ledger.set_access(actor=ROUTE.sender, purpose=ROUTE.purpose,
+                                domain=ROUTE.domain, allowed=True)
+        await sender.set_route(ROUTE, allowed=True)
+
+    async def _accept_sender(self, ledger, sender):
+        actor = dict(actor=ROUTE.sender, purpose=ROUTE.purpose)
+        ticket = await ledger.prepare(self.contract, **actor)
+        self.assertEqual(await ledger.commit(ticket, self.contract, **actor), "accepted")
+        self.assertEqual(await sender.stage(ticket, self.contract, ROUTE), "staged")
+        self.assertEqual(await sender.accept(ticket, self.contract, ROUTE), "accepted")
+        return ticket
+
+    def _inbox(self, live_read=None):
+        return SQLiteCensusReceiptInbox(self.home / "receiver.db",
+            authority_id="trusted-sender", scope=self.scope,
+            recipient=ROUTE.recipient, live_read=live_read or self.sender.read)
+
+    def _rows(self):
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            cols = db.execute("PRAGMA table_info(census_receiver_receipts)").fetchall()
+            self.assertEqual([x[1] for x in cols], ["request_key", "binding"])
+            return db.execute("SELECT * FROM census_receiver_receipts").fetchall()
+
+    async def test_no_read_before_receipt_and_no_receiver_creation(self):
+        with self.assertRaises(PermissionError):
+            await self.inbox.read(*self.args)
+        self.assertFalse((self.home / "receiver.db").exists())
+        self.assertEqual(await self.inbox.accept(*self.args), "accepted")
+        result = await self.inbox.read(*self.args)
+        self.assertEqual(result.count, 1)
+        [(key, binding)] = self._rows()
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertEqual(binding, result.proof_sha256)
+
+    async def test_lost_ack_and_concurrent_retry_only_one_receipt(self):
+        original = self.inbox._record
+        def lose_ack(*args):
+            original(*args)
+            raise ConnectionError("simulated receiver ACK loss after commit")
+        with patch.object(self.inbox, "_record", lose_ack):
+            with self.assertRaises(ConnectionError):
+                await self.inbox.accept(*self.args)
+        reopened = self._inbox()
+        result = await asyncio.gather(reopened.accept(*self.args),
+                                     self._inbox().accept(*self.args))
+        self.assertEqual(result, ["already_accepted", "already_accepted"])
+        self.assertEqual(len(self._rows()), 1)
+        self.assertEqual((await reopened.read(*self.args)).count, 1)
+
+    async def test_concurrent_first_accepts_only_one_new_receipt(self):
+        results = await asyncio.gather(self.inbox.accept(*self.args),
+                                       self._inbox().accept(*self.args))
+        self.assertCountEqual(results, ["accepted", "already_accepted"])
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_live_revocation_erasure_and_unavailable_authority(self):
+        await self.inbox.accept(*self.args)
+        async def unavailable(*args):
+            raise ConnectionError("authority unavailable")
+        offline = self._inbox(unavailable)
+        for method in (offline.accept, offline.read):
+            with self.assertRaises(ConnectionError):
+                await method(*self.args)
+        await self.sender.set_route(ROUTE, allowed=False)
+        await self.sender.set_route(ROUTE, allowed=True)
+        for method in (self.inbox.accept, self.inbox.read):
+            with self.assertRaises((PermissionError, ValueError)):
+                await method(*self.args)
+        await self.backend.kernel.forget(ForgetRequest(
+            self.scope, memory_ids=(self.event.event_id,), mode=ForgetMode.ERASE))
+        with self.assertRaises((PermissionError, ValueError)):
+            await self.inbox.read(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_revoke_between_receiver_commit_and_ack(self):
+        calls = 0
+        async def live(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                await self.sender.set_route(ROUTE, allowed=False)
+            return await self.sender.read(*args)
+        inbox = self._inbox(live)
+        with self.assertRaises((PermissionError, ValueError)):
+            await inbox.accept(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+        with self.assertRaises((PermissionError, ValueError)):
+            await self.inbox.read(*self.args)
+
+    async def test_wrong_recipient_is_denied_before_live_lookup(self):
+        async def never(*args):
+            self.fail("untrusted route should not reach authority")
+        inbox = self._inbox(never)
+        with self.assertRaises(PermissionError):
+            await inbox.accept(self.ticket, self.contract, replace(ROUTE, recipient="other"))
+
+    async def test_sender_restore_reissue_cannot_create_second_business_receipt(self):
+        await self.inbox.accept(*self.args)
+        original = self._rows()
+        restored, ledger, sender = await self._open("backup.db")
+        pins, streams = {}, {}
+        options = dict(authority_id="host", secret=b"x"*32, actor="operator")
+        for scope in (self.scope, MemoryScope(self.scope.tenant_id)):
+            stream = io.BytesIO()
+            pins[scope] = await PurgeRestore(
+                self.backend.repository, scope, **options).export_stream(stream)
+            streams[scope] = stream.getvalue()
+        gate = SQLiteRestoreReadiness(lambda: pins, recovery_id="receiver-test-restore")
+        await gate.begin(restored.repository)
+        restored.kernel.restore_readiness = gate
+        for scope, body in streams.items():
+            await gate.replay(PurgeRestore(restored.repository, scope, **options),
+                              io.BytesIO(body), reason="receipt test restore")
+        await gate.complete(restored.repository)
+        await self._grant(ledger, sender)
+        fresh_ticket = await self._accept_sender(ledger, sender)
+        fresh = (fresh_ticket, self.contract, ROUTE)
+        self.assertNotEqual((await sender.read(*fresh)).proof_sha256, original[0][1])
+        receiver = self._inbox(sender.read)
+        for method in (receiver.accept, receiver.read):
+            with self.assertRaises((PermissionError, ValueError)):
+                await method(*self.args)
+            with self.assertRaises(PermissionError):
+                await method(*fresh)
+        self.assertEqual(self._rows(), original)
