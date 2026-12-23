@@ -85,6 +85,16 @@ class _Stop(Exception):
     pass
 
 
+def _input_cost(inputs, overhead=0):
+    if type(overhead) is not int or not 0 <= overhead <= 32768:
+        raise _Stop("invalid_adapter_reservation")
+    return (len(canonical_json(inputs).encode()) if inputs else 0) + overhead
+
+
+def _reader_inputs(contract, records):
+    return contract.reader_view(), tuple(asdict(r) for r in records)
+
+
 class _Session:
     def __init__(self, contract, sink):
         self.contract, self.sink = contract, sink
@@ -102,9 +112,7 @@ class _Session:
         # A final revalidation slot is never spent on a reader or a planner.
         if self.calls >= limits.max_calls - (not final):
             raise _Stop("call_budget_exhausted")
-        if type(overhead) is not int or not 0 <= overhead <= 32768:
-            raise _Stop("invalid_adapter_reservation")
-        input_tokens = (len(canonical_json(inputs).encode()) if inputs else 0) + overhead
+        input_tokens = _input_cost(inputs, overhead)
         reserved = input_tokens + output
         if self.tokens + reserved > limits.max_reserved_tokens:
             raise _Stop("token_budget_exhausted")
@@ -506,6 +514,24 @@ class EvidenceResearchLoop:
                             "wave_budget",
                             f"tokens={search_contract.query.token_budget};items={search_contract.query.limit}",
                         ))
+                    search_inputs = (
+                        search_contract.fingerprint,
+                        requirement.search_text if requirement else contract.query.text,
+                    )
+                    if budgeted and gap_index and before != {r.key for r in records}:
+                        # A new search cannot shrink the append-only reader input.
+                        # Preserve the existing packet when even this lower bound
+                        # would no longer fit. The actual call is checked again.
+                        floor = _input_cost(
+                            _reader_inputs(contract, records),
+                            getattr(self.reader, "input_overhead_bytes", 0),
+                        ) + contract.limits.reader_output_tokens
+                        extra = _input_cost(search_inputs) + search_contract.query.token_budget
+                        if session.tokens + extra + floor > contract.limits.max_reserved_tokens:
+                            session.events.append(ResearchEvent(
+                                "wave_budget", "reserved_for_validation"
+                            ))
+                            break
                     batch = await session.call(
                         "retrieve_" + route,
                         lambda a, r=requirement, p=route, c=search_contract: self.backend.search(
@@ -514,10 +540,7 @@ class EvidenceResearchLoop:
                             p,
                             a,
                         ),
-                        inputs=(
-                            search_contract.fingerprint,
-                            requirement.search_text if requirement else contract.query.text,
-                        ),
+                        inputs=search_inputs,
                         output=search_contract.query.token_budget,
                         models=1
                         if route == "semantic" and getattr(self.backend, "semantic_model_calls", 0)
@@ -601,7 +624,7 @@ class EvidenceResearchLoop:
                     lambda a, records=records: self.reader(
                         deepcopy(contract), deepcopy(records), a
                     ),
-                    inputs=(contract.reader_view(), tuple(asdict(r) for r in records)),
+                    inputs=_reader_inputs(contract, records),
                     output=contract.limits.reader_output_tokens,
                     models=reader_model_calls,
                     overhead=getattr(self.reader, "input_overhead_bytes", 0),

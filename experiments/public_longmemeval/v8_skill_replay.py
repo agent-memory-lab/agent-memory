@@ -66,12 +66,12 @@ class Skill:
     exposures: tuple[Cohort, ...]
     prefixes: tuple[str, ...]
     training_ids: tuple[str, ...]
-    rules: tuple[tuple[str, str], ...]
+    rules: tuple[tuple[tuple[str, tuple[str, ...]], str], ...]
     target_tool: str
 
     @property
     def fingerprint(self):
-        return _digest(("offline-skill/1", self))
+        return _digest(("offline-skill/2", self))
 
     def choose(self, observation, *, enabled_sha256, authorized):
         """A host must explicitly pin this policy and revalidate all dependencies."""
@@ -87,14 +87,16 @@ class Skill:
                        or c.tool_version == target.tool_version or c.at >= target.at
                        for c in self.exposures)):
             return observation.baseline
-        action = dict(self.rules).get(observation.memory_sha256)
+        context = observation.memory_sha256, tuple(sorted(observation.allowed_actions))
+        action = dict(self.rules).get(context)
         return action if action in observation.allowed_actions else observation.baseline
 
 
 def distill(trials, *, target_tool, authorized):
     """Require two independent users and task families and no counterexample.
 
-    A conflicting success or failure of the proposed action vetoes transfer.
+    Only voluntary choices from the same action set count as support.
+    Conflicting successes or failures veto transfer across action sets.
     Never extrapolate a successful action from an untried alternative.
     """
     _text(target_tool, "target tool version")
@@ -110,23 +112,28 @@ def distill(trials, *, target_tool, authorized):
     for keys in (prefixes, pins, training_ids):
         if len(set(keys)) != len(rows):
             raise ValueError("duplicate training observation")
-    successes = defaultdict(lambda: defaultdict(list))
+    successes = defaultdict(set)
+    support = defaultdict(list)
     failures = set()
     for trial in rows:
         obs = trial.observation
         if obs.memory_sha256 is None:
             continue
         if trial.succeeded:
-            successes[obs.memory_sha256][obs.baseline].append(obs.cohort)
+            successes[obs.memory_sha256].add(obs.baseline)
+            if len(obs.allowed_actions) > 1:
+                support[obs.memory_sha256, tuple(sorted(obs.allowed_actions))].append(obs.cohort)
         else:
             failures.add((obs.memory_sha256, obs.baseline))
     rules = []
-    for state, actions in successes.items():
+    for context, cohorts in support.items():
+        state, _ = context
+        actions = successes[state]
         if len(actions) == 1:
-            action, cohorts = next(iter(actions.items()))
+            action = next(iter(actions))
             if ((state, action) not in failures and len({c.user_id for c in cohorts}) >= 2
                     and len({c.task_family for c in cohorts}) >= 2):
-                rules.append((state, action))
+                rules.append((context, action))
     return Skill(_digest(rows), pins, tuple(t.observation.cohort for t in rows),
                  prefixes, training_ids, tuple(sorted(rules)), target_tool)
 
@@ -146,6 +153,8 @@ def replay_skill(plan, skill, observations, *, baseline, expected_plan_sha256, a
     previous = {d.case_id: d for d in baseline.decisions}
     cases = {h.case_id: (p.cohort, h.prefix_sha256, h.allowed_actions)
              for p in plan.pairs for h in (p.left, p.right)}
+    if len({prefix for _, prefix, _ in cases.values()}) != len(cases):
+        raise ValueError("duplicate holdout prefix")
     if type(observations) is not tuple or len(observations) != len(cases):
         raise ValueError("incomplete replay")
     if previous.keys() != cases.keys() or len(baseline.decisions) != len(cases):

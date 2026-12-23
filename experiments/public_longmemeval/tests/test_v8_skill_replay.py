@@ -183,3 +183,34 @@ def test_governance_failure_cannot_be_relabelled():
     forbidden = replace(run.decisions[0], governance_passed=False)
     with pytest.raises(ValueError, match="permission drift"):
         replay(baseline=replace(run, decisions=(forbidden, *run.decisions[1:])))
+
+
+def test_forced_success_does_not_supply_independent_preference_evidence():
+    forced = replace(T2, observation=replace(T2.observation, allowed_actions=("proceed",)))
+    learned = train(T1, forced)
+    assert learned.choose(W, enabled_sha256=learned.fingerprint, authorized=PINS) == "pause"
+    assert not learned.rules
+    assert forced.revision_sha256 in learned.revisions
+
+
+def test_changed_choice_set_cannot_borrow_support_from_other_tasks():
+    expanded = (*ACTIONS, "escalate")
+    other = replace(T2, observation=replace(T2.observation, allowed_actions=expanded))
+    assert not train(T1, other).rules
+    target = replace(W, allowed_actions=expanded)
+    assert SKILL.choose(target, enabled_sha256=SKILL.fingerprint, authorized=PINS) == "pause"
+    reordered = replace(W, allowed_actions=ACTIONS[::-1])
+    assert SKILL.choose(reordered, enabled_sha256=SKILL.fingerprint, authorized=PINS) == "proceed"
+
+
+def test_renamed_holdout_duplicate_must_not_inflate_repairs():
+    duplicate = replace(Y, prefix_sha256=W.prefix_sha256)
+    pair = replace(PLAN.pairs[1], left=reference(duplicate, "proceed"))
+    with pytest.raises(ValueError, match="duplicate.*prefix"):
+        replay(plan=replace(PLAN, pairs=(PLAN.pairs[0], pair)), rows=(W, X, duplicate, Z))
+
+
+def test_failure_veto_crosses_choice_sets_even_for_forced_action():
+    failed = trial("c", success=False)
+    forced = replace(failed, observation=replace(failed.observation, allowed_actions=("proceed",)))
+    assert not train(T1, T2, forced).rules

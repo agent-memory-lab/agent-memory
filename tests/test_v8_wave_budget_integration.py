@@ -1,5 +1,6 @@
 """Native SQLite checks for opt-in research waves and final revalidation."""
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -76,7 +77,7 @@ def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_
 
 
 @pytest.mark.parametrize("journal", [False, True])
-@pytest.mark.parametrize("outcome", ["both", "one", "erased", "split"])
+@pytest.mark.parametrize("outcome", ["both", "one", "erased", "split", "transport"])
 def test_followup_keeps_room_to_read_and_revalidate(tmp_path, journal, outcome):
     """One native result can fill two gaps. Another search would starve the reader."""
     async def run():
@@ -127,10 +128,24 @@ def test_followup_keeps_room_to_read_and_revalidate(tmp_path, journal, outcome):
                 return ReaderAssessment("" if gaps else "Mei, Oslo", tuple(uses), tuple(gaps))
 
             backend.search = observe
-            result = await EvidenceResearchLoop(
+            loop = EvidenceResearchLoop(
                 backend, read, reserve_research_budget=True, reader_model_calls=0,
                 decision_sink=sink if journal else None,
-            ).answer(contract)
+            )
+            if outcome == "transport":
+                # Measure a successful two-search run on the same inputs. One
+                # extra call slot cannot justify spending the reader's bytes.
+                read.input_overhead_bytes = 256
+                baseline = await loop.answer(contract)
+                assert baseline.status == "answered"
+                contract = replace(contract, limits=replace(
+                    limits, max_calls=limits.max_calls + 1,
+                    max_reserved_tokens=baseline.reserved_tokens,
+                ))
+                searches.clear()
+                reads.clear()
+                entries.clear()
+            result = await loop.answer(contract)
             assert searches == ([None, "owner", "city"] if split else [None, "owner"])
             assert reads == [contract.fingerprint] * 2
             assert result.calls <= contract.limits.max_calls
@@ -140,9 +155,10 @@ def test_followup_keeps_room_to_read_and_revalidate(tmp_path, journal, outcome):
                 for e in result.events
             )
             assert deferred == (not split)
-            if outcome in ("both", "split"):
+            if outcome in ("both", "split", "transport"):
                 assert result.status == "answered" and result.answer == "Mei, Oslo"
-                assert result.calls == contract.limits.max_calls
+                assert result.calls == limits.max_calls
+                assert result.reserved_tokens <= contract.limits.max_reserved_tokens
                 assert len(entries) == (3 if journal else 0)
             else:
                 assert result.status == "partial" and result.answer is None and not result.evidence
