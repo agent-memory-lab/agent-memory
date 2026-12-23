@@ -36,7 +36,7 @@ class BoundPreview(fixtures.Amendments):
             self.assertFalse(rejected.citations)
         self.assertFalse(runtime.receipts)
 
-    async def dispatch(self, when=None, budget=256):
+    async def dispatch(self, when=None, budget=256, automatic=False):
         from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
         from .v8_reviewed_amendments import answer_reviewed
 
@@ -64,10 +64,18 @@ class BoundPreview(fixtures.Amendments):
                              input_tokens=256, output_tokens=48, min_count_mode="exact")
         runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
                                count_input=lambda binding, args: (len(args[0].encode()) + 3) // 4)
+        mode = {"vocabulary": (self.room,)} if automatic else {"reviews": tuple(self.rows)}
         answer = await answer_reviewed(self.m, self.question, fields=(self.room,), at=self.at,
-                                       reviews=tuple(self.rows), reader=runtime.bind(route), budget=budget)
+                                       reader=runtime.bind(route), budget=budget, **mode)
         self.assertEqual(answer.model_calls, len(sent))
         return answer, sent
+
+    async def test_inferred_dispatch(self):
+        from .v8_reviewed_amendments import Field
+        self.room = Field("Atlas meeting", "room")
+        result, sent = await self.dispatch(automatic=True)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(set(result.citations), {r.source for r in self.rows})
 
     async def test_accounted_reader(self):
         result, sent = await self.dispatch()

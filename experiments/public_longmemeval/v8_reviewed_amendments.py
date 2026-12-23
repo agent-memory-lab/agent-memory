@@ -66,6 +66,15 @@ class Review:
             raise ValueError("omit incomplete reviews, do not assert irrelevance")
 
 
+def _whole_source(m):
+    if (m.kind is not MemoryKind.EVENT or m.metadata.get("excerpt") or m.metadata.get("context_only")
+            or not complete_source_metadata_matches(m)
+            or tuple(m.metadata.get("source_event_ids", ())) != (m.id,)):
+        raise ValueError("whole authorized events required")
+    return SourceEvidence(m.id, sha256(m.text.encode()).hexdigest(), len(m.text),
+                          SourceSpan(0, len(m.text)))
+
+
 def compile_premises(bundle, *, scope, fields, at, reviews):
     """Bind one authorized pool. Keep all matching turns and transitive dependencies."""
     require_validated_delivery(bundle)
@@ -82,14 +91,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     items = bundle.relevant_memories
     if not 1 <= len(items) <= 16 or len({m.id for m in items}) != len(items):
         raise ValueError("empty, ambiguous or unbounded candidate set")
-    whole = []
-    for m in items:
-        if (m.kind is not MemoryKind.EVENT or m.metadata.get("excerpt") or m.metadata.get("context_only")
-                or not complete_source_metadata_matches(m)
-                or tuple(m.metadata.get("source_event_ids", ())) != (m.id,)):
-            raise ValueError("whole authorized events required")
-        whole.append(SourceEvidence(m.id, sha256(m.text.encode()).hexdigest(), len(m.text),
-                                    SourceSpan(0, len(m.text))))
+    whole = [_whole_source(m) for m in items]
     index = {r.source:r for r in reviews}
     if (len(index) != len(reviews) or not set(index) <= set(whole)
             or any(not set(r.dependencies) <= set(whole) for r in reviews)):
@@ -116,7 +118,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((tuple(ref for ref in whole if ref in keep),),)
 
 
-async def _reviewed(memory, question, *, fields, at, reviews, reader, budget=256):
+async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, budget=256):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -124,11 +126,16 @@ async def _reviewed(memory, question, *, fields, at, reviews, reader, budget=256
     from agent_memory.retrieval.delivery_guard import snapshot_delivery_bundle
     if type(reader) is not BoundReader or type(budget) is not int or not 1 <= budget <= 256:
         raise ValueError("bound counter and strict budget required")
+    if (reviews is None) == (vocabulary is None):
+        raise ValueError("choose either reviewed or explicit-change mode")
     memory._require_initialized()
     if budget > reader.exact_input_budget:
         raise ValueError("budget exceeds reader reservation")
     query, bundle, guard = await memory._evidence_candidates(question)
     snap = snapshot_delivery_bundle(bundle)
+    if vocabulary is not None:
+        from .v8_explicit_changes import infer_changes
+        reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
     return query, snap, guard, premises
 
