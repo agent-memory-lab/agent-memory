@@ -1,0 +1,134 @@
+"""Compile host-reviewed current evidence into atomic #71 premises.
+
+A host reviews the *whole* turn, including qualifications, dependencies and
+counterclaims, in the same scope. Missing review stays mandatory. A fact's
+business date does not authorize historical access or establish known time.
+This compiler neither infers truth nor grants read permission.
+"""
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+
+from agent_memory.domain import MemoryKind, MemoryScope
+from agent_memory.retrieval.delivery_guard import require_validated_delivery
+from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
+
+
+def _instant(t):
+    if type(t) is not datetime or t.utcoffset() is None:
+        raise ValueError("timezone required")
+
+
+@dataclass(frozen=True, slots=True)
+class Field:
+    subject: str
+    attribute: str
+
+    def __post_init__(self):
+        for s in (self.subject, self.attribute):
+            if type(s) is not str or not s or s.strip() != s or len(s) > 128:
+                raise ValueError("canonical host identifiers required")
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    field: Field
+    start: datetime | None = None
+    end: datetime | None = None
+
+    def __post_init__(self):
+        if type(self.field) is not Field:
+            raise ValueError("typed field required")
+        for t in (self.start, self.end):
+            if t is not None:
+                _instant(t)
+        if self.start and self.end and self.start >= self.end:
+            raise ValueError("empty validity interval")
+
+    def active(self, at):
+        return (self.start is None or self.start <= at) and (self.end is None or at < self.end)
+
+
+@dataclass(frozen=True, slots=True)
+class Review:
+    scope: MemoryScope
+    source: SourceEvidence
+    claims: tuple[Claim, ...]
+    dependencies: tuple[SourceEvidence, ...] = ()
+
+    def __post_init__(self):
+        if type(self.source) is not SourceEvidence or not self.source.revision:
+            raise ValueError("source revision required")
+        for group, kind in ((self.claims, Claim), (self.dependencies, SourceEvidence)):
+            if type(group) is not tuple or len(group) > 16 or any(type(c) is not kind for c in group):
+                raise ValueError("invalid review")
+        if not self.claims:
+            raise ValueError("omit incomplete reviews, do not assert irrelevance")
+
+
+def compile_premises(bundle, *, scope, fields, at, reviews):
+    """Bind one authorized pool. Keep all matching turns and transitive dependencies."""
+    require_validated_delivery(bundle)
+    _instant(at)
+    if type(scope) is not MemoryScope:
+        raise ValueError("wrong scope")
+    if (type(fields) is not tuple or not 1 <= len(fields) <= 16
+            or any(type(f) is not Field for f in fields) or len(set(fields)) != len(fields)):
+        raise ValueError("invalid target")
+    if type(reviews) is not tuple or len(reviews) > 16 or any(type(r) is not Review for r in reviews):
+        raise ValueError("invalid inventory")
+    if any(type(r.scope) is not MemoryScope or r.scope != scope for r in reviews):
+        raise ValueError("foreign review")
+    items = bundle.relevant_memories
+    if not 1 <= len(items) <= 16 or len({m.id for m in items}) != len(items):
+        raise ValueError("empty, ambiguous or unbounded candidate set")
+    whole = []
+    for m in items:
+        if (m.kind is not MemoryKind.EVENT or m.metadata.get("excerpt") or m.metadata.get("context_only")
+                or tuple(m.metadata.get("source_event_ids", ())) != (m.id,)):
+            raise ValueError("whole authorized events required")
+        whole.append(SourceEvidence(m.id, sha256(m.text.encode()).hexdigest(), len(m.text),
+                                    SourceSpan(0, len(m.text))))
+    index = {r.source:r for r in reviews}
+    if (len(index) != len(reviews) or not set(index) <= set(whole)
+            or any(not set(r.dependencies) <= set(whole) for r in reviews)):
+        raise ValueError("missing, changed or duplicate evidence")
+    keep, covered = set(whole) - set(index), set()
+    for ref, review in index.items():
+        hits = {c.field for c in review.claims if c.field in fields and c.active(at)}
+        if hits:
+            covered.update(hits)
+            keep.add(ref)
+    if covered != set(fields):
+        raise ValueError("missing reviewed field")
+    pending = list(keep)
+    while pending:
+        ref = pending.pop()
+        if ref not in index:
+            # Its dependencies are unknown too. Retain the original pool.
+            keep = set(whole)
+            break
+        for dep in index[ref].dependencies:
+            if dep not in keep:
+                keep.add(dep)
+                pending.append(dep)
+    return ((tuple(ref for ref in whole if ref in keep),),)
+
+
+async def prepare_reviewed(memory, question, *, fields, at, reviews, reader, budget=256):
+    """#71 preview on one candidate snapshot. Never authorize a subsequent send."""
+    if not callable(getattr(memory, "_evidence_candidates", None)):
+        raise NotImplementedError("requires pinned #71 preview runtime")
+    from agent_memory.model_execution import BoundReader
+    from agent_memory.retrieval.delivery_guard import snapshot_delivery_bundle
+    from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
+    if type(reader) is not BoundReader or type(budget) is not int or not 1 <= budget <= 256:
+        raise ValueError("bound counter and strict budget required")
+    query, bundle, guard = await memory._evidence_candidates(question)
+    snap = snapshot_delivery_bundle(bundle)
+    premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
+    result = minimum_evidence(snap, question, premises, count_input=reader.evidence_counter(query, budget),
+                              input_budget=budget, item_limit=8)
+    if result.citations and not await still_available(guard, query, snap):
+        return EvidencePacket("delivery_changed")
+    return result
