@@ -1,6 +1,8 @@
 """01I prototype: two real SQLite stores and native sender guards."""
 import asyncio
 import io
+import multiprocessing
+import os
 import sqlite3
 from contextlib import AsyncExitStack, closing
 from dataclasses import replace
@@ -27,6 +29,36 @@ END = datetime(2025, 9, 1, tzinfo=UTC)
 POLICY = SQLiteCensusPolicy("aug", "project",
     window=SQLiteCensusWindow(START, END), current_revisions=True)
 ROUTE = CensusRoute("sender", "recipient", "auditor", "audit", "aug")
+
+
+def _crash_receiver(home, ticket, contract, before_commit):
+    class CrashInbox(SQLiteCensusReceiptInbox):
+        @staticmethod
+        def _checked_receipt(db, key):
+            row = SQLiteCensusReceiptInbox._checked_receipt(db, key)
+            if before_commit and row and db.in_transaction:
+                # Both receipt rows and both headers have been written.
+                os._exit(41)
+            return row
+
+        def _record(self, key, proof):
+            if super()._record(key, proof) == "accepted":
+                # Real commit completed. No ACK has reached the host.
+                os._exit(42)
+            raise AssertionError("expected first acceptance")
+
+    async def child():
+        scope = contract.query.scope
+        async with AgentMemory.local(home / "sender.db", scope=scope) as memory:
+            backend = SQLiteResearchBackend.from_memory(memory, census_policies=(POLICY,))
+            await backend.enable_census_epochs(scope)
+            sender = SQLiteCensusHandoff(SQLiteCensusDelivery(backend))
+            inbox = CrashInbox(home / "receiver.db", checkpoint_path=home / "host-checkpoint.db",
+                               authority_id="trusted-sender", scope=scope, recipient=ROUTE.recipient,
+                               generation="receiver-generation-1", live_read=sender.read)
+            await inbox.accept(ticket, contract, ROUTE)
+
+    asyncio.run(child())
 
 
 class IndependentReceiptTests(IsolatedAsyncioTestCase):
@@ -353,3 +385,53 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
             db.execute("DROP TRIGGER skip")
         self.assertEqual(await self.inbox.accept(*self.args), "accepted")
+
+    async def _run_crash(self, *, before_commit):
+        worker = multiprocessing.get_context("spawn").Process(
+            target=_crash_receiver, args=(self.home, self.ticket, self.contract, before_commit))
+        worker.start()
+        try:
+            await asyncio.to_thread(worker.join, 30)
+            self.assertEqual(worker.exitcode, 41 if before_commit else 42)
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            worker.close()
+
+    async def test_process_exit_before_commit_leaves_no_half_receipt(self):
+        await self._run_crash(before_commit=True)
+        reopened = self._inbox()
+        with self.assertRaises(PermissionError):
+            await reopened.read(*self.args)
+        self.assertEqual(await reopened.accept(*self.args), "accepted")
+        self.assertEqual((await reopened.read(*self.args)).count, 1)
+
+    async def test_process_exit_after_commit_deduplicates_retry(self):
+        await self._run_crash(before_commit=False)
+        reopened = self._inbox()
+        self.assertEqual(await reopened.accept(*self.args), "already_accepted")
+        self.assertEqual((await reopened.read(*self.args)).count, 1)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_revoke_after_process_exit_blocks_lost_ack_retry(self):
+        await self._run_crash(before_commit=False)
+        await self.sender.set_route(ROUTE, allowed=False)
+        await self.sender.set_route(ROUTE, allowed=True)
+        reopened = self._inbox()
+        for method in (reopened.accept, reopened.read):
+            with self.assertRaises((PermissionError, ValueError)):
+                await method(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_erase_alone_after_process_exit_blocks_lost_ack_retry(self):
+        await self._run_crash(before_commit=False)
+        self.assertEqual((await self._inbox().read(*self.args)).count, 1)
+        # Keep the role grant unchanged to isolate the source-erasure guard.
+        await self.backend.kernel.forget(ForgetRequest(
+            self.scope, memory_ids=(self.event.event_id,), mode=ForgetMode.ERASE))
+        reopened = self._inbox()
+        for method in (reopened.accept, reopened.read):
+            with self.assertRaises((PermissionError, ValueError)):
+                await method(*self.args)
+        self.assertEqual(len(self._rows()), 1)
