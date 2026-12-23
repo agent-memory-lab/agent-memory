@@ -147,3 +147,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### 2026-12-24 · V8-02/26 · 固定 Qwen Tokenizer 的原生预算边界（待 CI）
 
 复用真实 SQLite 与固定 #71 分组 Reader 探针，新增恰好等于完整输入计数的正边界，与差一拒绝、派发前/中擦除对照。原有四字节代理保留，独立轻量工作流额外下载 Qwen/Qwen3.5-9B 固定修订 3770784d47152821ff8b46455b3abc794854235b 的 tokenizer.json（SHA256 5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42），使用 tokenizers==0.21.4 对完整原生渲染字符串计量，模拟传输记录相同计数。只下载 tokenizer，不载入权重、不启动四路推理、不访问评测数据；仅验证 raw completion 输入约定，尚不证明 GGUF tokenizer 一致、额外 chat 模板开销或真实模型 QA、成本与时延。待轻量工作流及完整 CI。回退本批探针、工作流及台账清单。
+
+### V8-26 · 分片 Reader 绑定受审角色与观察日期（2026-12-24，待验收）
+
+复用 #71 原生 Grouped Reader 与 #81 的每来源角色/日期思路。新增 `SourceBoundGroupedReader` 实验适配器：宿主显式提供整源 revision、角色及可选观察日期，不从正文推断角色，不把观察日期当成业务生效日期；沿用原生分片序号、原文区间、完整模板计量和派发前后授权刷新。未绑定或修订不匹配拒绝渲染；日期可省略，默认路径不变。新增四项真实 SQLite/渲染专项，固定 #71 428cac4f，复用真实 Qwen tokenizer 轻量工作流，不触发长四路推理。复现 `python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe`（PYTHONPATH 指向固定 #71）。本提交尚未执行，GGUF、开放语义义务、独立 QA、成本与时延仍待验证。回退为停用该实验适配器；宿主负责元数据授权及变动后重新绑定。

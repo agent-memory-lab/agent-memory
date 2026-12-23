@@ -13,19 +13,25 @@ from agent_memory.retrieval.evidence_research_reader import (
 )
 from .tests import test_v8_reviewed_amendments as fixtures
 from .v8_reviewed_amendments import Claim, Review, answer_reviewed, prepare_reviewed
+from .v8_source_bound_reader import SourceBoundGroupedReader, SourceMeta
 
 
 class GroupedReviewed(fixtures.Amendments):
-    async def run_grouped(self, when):
+    async def run_grouped(self, when, *, bind_metadata=False):
         await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
         before = "Atlas meeting room West."
         after = "Atlas meeting room changed to East, except holidays."
-        text = before + " Archived notes." * 120 + " " + after
+        text = ("user: " if bind_metadata else "") + before + " Archived notes." * 120 + " " + after
         key = (await self.m.remember(text)).event_id
         whole = SourceEvidence.from_quote(key, text)
         refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
         review = Review(self.scope, whole, (Claim(self.room),), fragments=refs)
         baseline = Review(self.scope, whole, (Claim(self.room),))
+        observed_date = None
+        if bind_metadata:
+            bundle = await self.m.recall(self.question)
+            row = next(m for m in bundle.relevant_memories if m.id == key)
+            observed_date = row.occurred_at.date().isoformat()
         sent = []
 
         tokenizer_path = os.environ.get("V8_QWEN_TOKENIZER")
@@ -52,8 +58,11 @@ class GroupedReviewed(fixtures.Amendments):
 
         async def transport(prompt, allowance):
             sent.append(prompt)
+            group = [[1, before], [2, after]]
+            if bind_metadata:
+                group = ["user", observed_date, group]
             self.assertEqual(json.loads(prompt.split("INPUT_JSON=", 1)[1]),
-                             {"q": self.question, "e": [[[1, before], [2, after]]]})
+                             {"q": self.question, "e": [group]})
             self.assertNotIn("Archived notes", prompt)
             if when == "transport":
                 await self.m.forget(memory_ids=(key,), erase=True)
@@ -61,7 +70,11 @@ class GroupedReviewed(fixtures.Amendments):
             return ResearchModelReply(reply, input_tokens=measure(prompt),
                                       output_tokens=measure(reply) if tokenizer_path else 4)
 
-        adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda x: len(x.split()))
+        if bind_metadata:
+            adapter = SourceBoundGroupedReader(transport, count_output=lambda x: len(x.split()),
+                                               metadata=(SourceMeta(whole, "user", observed_date),))
+        else:
+            adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda x: len(x.split()))
         binding = ModelBinding(task="reader", endpoint="local", adapter_id="grouped",
                                adapter=adapter, context_tokens=304, max_output_tokens=48,
                                count_mode="exact")
@@ -114,6 +127,45 @@ class GroupedReviewed(fixtures.Amendments):
 
     async def test_native_grouped_revoked_during_dispatch(self):
         await self.run_grouped("transport")
+
+
+    async def test_native_grouped_role_bound(self):
+        await self.run_grouped("normal", bind_metadata=True)
+
+    async def test_native_grouped_role_budget(self):
+        await self.run_grouped("budget", bind_metadata=True)
+
+    async def test_native_grouped_role_revoked_during_dispatch(self):
+        await self.run_grouped("transport", bind_metadata=True)
+
+    def test_source_metadata_identity_and_ordinals(self):
+        from dataclasses import replace
+        a, b = self.rows[:2]
+        by_id = {m.id: m.text for m in self.bundle.relevant_memories}
+        rows = [{"id": r.source.source_id, "revision": r.source.revision,
+                 "start": 0, "end": r.source.source_chars, "text": by_id[r.source.source_id]}
+                for r in (a, b)]
+        packet = json.dumps({"question": self.question, "evidence": rows})
+        async def unused(*args):
+            raise AssertionError("renderer must not dispatch")
+        first = SourceMeta(a.source, "user")
+        second = SourceMeta(b.source, "assistant", "2026-12-01")
+        def render(metadata):
+            adapter = SourceBoundGroupedReader(unused, count_output=len, metadata=metadata)
+            return json.loads(adapter.render(packet).split("INPUT_JSON=", 1)[1])
+        self.assertEqual(render((second, first))["e"],
+                         [["user", None, [[1, rows[0]["text"]]]],
+                          ["assistant", "2026-12-01", [[2, rows[1]["text"]]]]])
+        with self.assertRaises(ValueError):
+            render((first,))
+        with self.assertRaises(ValueError):
+            render((first, replace(second, source=replace(b.source, revision="a"*64))))
+        with self.assertRaises(ValueError):
+            render((first, first))
+        with self.assertRaises(ValueError):
+            SourceMeta(a.source, "untrusted")
+        with self.assertRaises(ValueError):
+            SourceMeta(a.source, "user", "20261201")
 
 
 if __name__ == "__main__":
