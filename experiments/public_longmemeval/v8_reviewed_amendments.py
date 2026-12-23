@@ -11,7 +11,7 @@ from hashlib import sha256
 
 from agent_memory.domain import MemoryKind, MemoryScope
 from agent_memory.retrieval.delivery_guard import require_validated_delivery
-from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
+from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan, complete_source_metadata_matches
 
 
 def _instant(t):
@@ -85,6 +85,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     whole = []
     for m in items:
         if (m.kind is not MemoryKind.EVENT or m.metadata.get("excerpt") or m.metadata.get("context_only")
+                or not complete_source_metadata_matches(m)
                 or tuple(m.metadata.get("source_event_ids", ())) != (m.id,)):
             raise ValueError("whole authorized events required")
         whole.append(SourceEvidence(m.id, sha256(m.text.encode()).hexdigest(), len(m.text),
@@ -115,20 +116,52 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((tuple(ref for ref in whole if ref in keep),),)
 
 
-async def prepare_reviewed(memory, question, *, fields, at, reviews, reader, budget=256):
-    """#71 preview on one candidate snapshot. Never authorize a subsequent send."""
+async def _reviewed(memory, question, *, fields, at, reviews, reader, budget=256):
+    """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
     from agent_memory.model_execution import BoundReader
     from agent_memory.retrieval.delivery_guard import snapshot_delivery_bundle
-    from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
     if type(reader) is not BoundReader or type(budget) is not int or not 1 <= budget <= 256:
         raise ValueError("bound counter and strict budget required")
+    memory._require_initialized()
+    if budget > reader.exact_input_budget:
+        raise ValueError("budget exceeds reader reservation")
     query, bundle, guard = await memory._evidence_candidates(question)
     snap = snapshot_delivery_bundle(bundle)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
+    return query, snap, guard, premises
+
+
+async def prepare_reviewed(memory, question, *, reader, budget=256, **review):
+    """Preview only. A packet never authorizes a subsequent send."""
+    query, snap, guard, premises = await _reviewed(memory, question, reader=reader, budget=budget, **review)
+    from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
     result = minimum_evidence(snap, question, premises, count_input=reader.evidence_counter(query, budget),
                               input_budget=budget, item_limit=8)
     if result.citations and not await still_available(guard, query, snap):
         return EvidencePacket("delivery_changed")
     return result
+
+
+async def answer_reviewed(memory, question, *, reader, budget=256, **review):
+    """Opt-in #71 native current-query Reader. No packet reuse."""
+    query, snap, guard, premises = await _reviewed(memory, question, reader=reader, budget=budget, **review)
+    if getattr(memory, "_recall_pipeline", None) is not None:
+        raise ValueError("requires native candidate refresh")
+    retrieve = getattr(memory._provider, "retrieve_event_candidates", None)
+    if not callable(retrieve):
+        raise NotImplementedError("requires native candidate refresh")
+
+    async def current_pool(request, original):
+        # A guard over old IDs alone cannot see a newly inserted correction.
+        # BoundReader compares these rows and citations before and after I/O.
+        fresh = await retrieve(request)
+        require_validated_delivery(fresh)
+        if (fresh.relevant_memories != original.relevant_memories
+                or fresh.citations != original.citations):
+            return fresh
+        return await guard(request, original)
+
+    return await reader.read_evidence(query, snap, premises, guard=current_pool, item_limit=8,
+                                      search_limit=1024, input_budget=budget)

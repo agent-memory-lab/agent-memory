@@ -36,6 +36,67 @@ class BoundPreview(fixtures.Amendments):
             self.assertFalse(rejected.citations)
         self.assertFalse(runtime.receipts)
 
+    async def dispatch(self, when=None, budget=256):
+        from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
+        from .v8_reviewed_amendments import answer_reviewed
+
+        sent = []
+
+        async def change():
+            await self.m.remember("Atlas meeting room changed again to North.")
+
+        async def authorize(*args):
+            if when == "before":
+                await change()
+            return when != "denied"
+
+        async def adapter(prompt, records, allowance):
+            sent.append(json.loads(prompt))
+            if when == "during":
+                await change()
+            elif when == "erase":
+                await self.m.forget(memory_ids=(self.rows[1].source.source_id,), erase=True)
+            return ReaderAssessment(answer="East", model_calls=1, input_tokens=(len(prompt.encode()) + 3) // 4, output_tokens=1)
+
+        binding = ModelBinding(task="reader", endpoint="local", adapter_id="probe", adapter=adapter,
+                               context_tokens=304, max_output_tokens=48, count_mode="exact")
+        route = RouteRequest(task="reader", endpoint="local", authorized_ids={"probe"},
+                             input_tokens=256, output_tokens=48, min_count_mode="exact")
+        runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
+                               count_input=lambda binding, args: (len(args[0].encode()) + 3) // 4)
+        answer = await answer_reviewed(self.m, self.question, fields=(self.room,), at=self.at,
+                                       reviews=tuple(self.rows), reader=runtime.bind(route), budget=budget)
+        self.assertEqual(answer.model_calls, len(sent))
+        return answer, sent
+
+    async def test_accounted_reader(self):
+        result, sent = await self.dispatch()
+        self.assertEqual(result.answer, "East")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(set(result.citations), {r.source for r in self.rows[:2]})
+        self.assertEqual(result.input_tokens, result.counted_input)
+        self.assertLessEqual(result.input_tokens, 256)
+        rejected, sent = await self.dispatch(budget=result.input_tokens - 1)
+        self.assertEqual((rejected.status, sent), ("over_budget", []))
+
+    async def test_new_correction_before_send(self):
+        result, sent = await self.dispatch("before")
+        self.assertEqual((result.status, sent), ("delivery_changed", []))
+
+    async def test_new_correction_during_read(self):
+        result, sent = await self.dispatch("during")
+        self.assertEqual((result.status, len(sent)), ("delivery_changed", 1))
+        self.assertFalse(result.answer or result.citations)
+
+    async def test_erased_during_read(self):
+        result, sent = await self.dispatch("erase")
+        self.assertEqual((result.status, len(sent)), ("delivery_changed", 1))
+        self.assertFalse(result.answer or result.citations)
+
+    async def test_denied_reader(self):
+        with self.assertRaises(PermissionError):
+            await self.dispatch("denied")
+
 
 if __name__ == "__main__":
     main()
