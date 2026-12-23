@@ -617,3 +617,58 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             self.inbox.audit_recovery()
         with self.assertRaises(PermissionError):
             await self._inbox().accept(*self.args)
+
+    async def test_live_inbox_rejects_all_files_rolled_back_after_lost_ack(self):
+        files = ("receiver.db", "host-checkpoint.db", "host/anchor.db")
+        for i, name in enumerate(files):
+            self._backup(name, f"before-{i}")
+        record = self.inbox._record
+
+        def lose_ack(*args):
+            record(*args)
+            raise ConnectionError("ACK unavailable")
+
+        with patch.object(self.inbox, "_record", lose_ack):
+            with self.assertRaises(ConnectionError):
+                await self.inbox.accept(*self.args)
+        for i, name in enumerate(files):
+            self._backup(name, f"after-{i}")
+            self._backup(f"before-{i}", name)
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await self.inbox.accept(*self.args)
+        self.assertEqual(self._rows(), [])
+        for i, name in enumerate(files):
+            self._backup(f"after-{i}", name)
+        self.assertEqual(self.inbox.audit_recovery(), 1)
+        self.assertEqual(await self.inbox.accept(*self.args), "already_accepted")
+
+    async def test_audited_inbox_rejects_same_height_replacement(self):
+        await self.inbox.accept(*self.args)
+        observer = self._inbox()
+        self.assertEqual(observer.audit_recovery(), 1)
+        other = SQLiteCensusReceiptInbox(
+            self.home / "other.db", checkpoint_path=self.home / "other-pin.db",
+            anchor_path=self.home / "host" / "other.db", authority_id="trusted-sender",
+            scope=self.scope, recipient=ROUTE.recipient, generation="receiver-generation-1",
+            live_read=self.sender.read)
+        other.provision_new()
+        await other.accept(*self.args)
+        for src, dst in zip(other._paths, observer._paths, strict=True):
+            self._backup(src, dst)
+        with self.assertRaises(PermissionError):
+            observer.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await observer.read(*self.args)
+
+    async def test_concurrent_distinct_requests_advance_live_commit_twice(self):
+        self.contract = replace(self.contract, query=replace(
+            self.contract.query, request_id="business-2"))
+        ticket = await self._accept_sender(self.ledger, self.sender)
+        other = (ticket, self.contract, ROUTE)
+        results = await asyncio.gather(self.inbox.accept(*self.args), self.inbox.accept(*other))
+        self.assertEqual(results, ["accepted", "accepted"])
+        self.assertEqual(self.inbox.audit_recovery(), 2)
+        self.assertEqual(await self.inbox.accept(*self.args), "already_accepted")
+        self.assertEqual(await self.inbox.accept(*other), "already_accepted")

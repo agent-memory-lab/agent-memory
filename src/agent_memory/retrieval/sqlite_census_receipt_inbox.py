@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import sqlite3
+from threading import Lock
 
 from .census_handoff import CensusRoute, CensusSummary
 from .evidence_research_contracts import bounded_text, digest
@@ -30,8 +31,10 @@ class SQLiteCensusReceiptInbox:
     set. All three paths require durable DELETE journals on the same local
     SQLite VFS. The anchor holds only a commit header and opaque request pins.
     Restoring the receiver and checkpoint together cannot roll back the anchor
-    under this custody assumption. A coordinated rollback of all three stores
-    is undetectable; no remote effects or distributed snapshot are covered.
+    under this custody assumption. A live instance remembers its last observed
+    commit. A fresh instance cannot detect a coordinated rollback of all three
+    stores. A higher sequence does not prove ancestry. No remote effects or
+    distributed snapshot are covered.
     First use audits all receipt tables. The host must quiesce serving and
     discard existing instances (or explicitly audit again) after recovery.
     Never provision as a repair or while restoring.
@@ -52,6 +55,8 @@ class SQLiteCensusReceiptInbox:
         self._recipient = recipient
         self._live_read = live_read
         self._startup_verified = False
+        self._last_commit = None
+        self._local_lock = Lock()
         # Earlier stores lack a host anchor. Never rebuild it from a restore.
         self._store_binding = digest(("census-receiver-store/4", authority_id,
                                       scope.partition_key(), recipient, generation))
@@ -96,7 +101,10 @@ class SQLiteCensusReceiptInbox:
             if any(a.samefile(b) for a, b in combinations(self._paths, 2)):
                 raise PermissionError("census_receipt_unavailable")
             uris = [path.as_uri() + "?mode=" + mode for path in self._paths]
-            with closing(sqlite3.connect(uris[0], uri=True, isolation_level=None)) as db:
+            # Serialize the local observation with COMMIT, never the live
+            # authority callback. Other instances still use SQLite locks.
+            with self._local_lock, closing(sqlite3.connect(
+                    uris[0], uri=True, isolation_level=None)) as db:
                 for schema, uri in zip(_SCHEMAS[1:], uris[1:], strict=True):
                     db.execute(f"ATTACH DATABASE ? AS {schema}", (uri,))
                 if mode == "rw":
@@ -122,7 +130,11 @@ class SQLiteCensusReceiptInbox:
                 or type(row[1]) is not int or not 0 <= row[1] < 2**63 - 1
                 or type(row[2]) is not str or not re.fullmatch(r"[0-9a-f]{64}", row[2])):
             raise PermissionError("census_receipt_unavailable")
-        return row[1]
+        stamp = row[1:]
+        prior = self._last_commit
+        if prior and stamp != prior and stamp[0] <= prior[0]:
+            raise PermissionError("census_receipt_unavailable")
+        return stamp
 
     @staticmethod
     def _audit_snapshot(db, sequence):
@@ -153,26 +165,26 @@ class SQLiteCensusReceiptInbox:
         ).fetchone() is not None:
             raise PermissionError("census_receipt_unavailable")
 
-    def _verify_startup(self, db):
-        sequence = self._verify_store(db)
-        if not self._startup_verified:
-            self._audit_snapshot(db, sequence)
+    def _verify_startup(self, db, *, force=False):
+        stamp = self._verify_store(db)
+        if force or not self._startup_verified:
+            self._audit_snapshot(db, stamp[0])
+        self._last_commit = stamp
 
     def audit_recovery(self):
         """Audit a quiescent restore before serving, without repairing any store.
 
         This is a linear integrity check, not an external monotonic authority.
-        Coordinated equal-size replacement or full rollback of all copies
-        remains outside the custody guarantee. Do not run restore concurrently
-        with service. A failed audit leaves this instance requiring re-audit.
+        A failed audit preserves the instance's last known commit. An equal
+        header cannot reveal a coordinated same-size rewrite of all tables.
+        Stop serving during restore. A failed audit requires re-audit.
         """
         self._startup_verified = False
         with self._connect_existing("ro") as db:
             db.execute("BEGIN")
-            sequence = self._verify_store(db)
-            self._audit_snapshot(db, sequence)
-        self._startup_verified = True
-        return sequence
+            self._verify_startup(db, force=True)
+            self._startup_verified = True
+            return self._last_commit[0]
 
     def _key(self, contract, route):
         if (type(route) is not CensusRoute or route.recipient != self._recipient
@@ -227,11 +239,14 @@ class SQLiteCensusReceiptInbox:
                                              (nonce,))
                         if updated.rowcount != 1:
                             raise PermissionError("census_receipt_unavailable")
-                    self._verify_store(db)
-                    if self._checked_receipt(db, key) != (proof,):
+                    stamp = self._verify_store(db)
+                    if (stamp != (self._last_commit[0] + 1, nonce)
+                            or self._checked_receipt(db, key) != (proof,)):
                         raise PermissionError("census_receipt_unavailable")
                     status = "accepted"
                 db.commit()
+                if row is None:
+                    self._last_commit = stamp
                 self._startup_verified = True
                 return status
             except BaseException:
@@ -244,7 +259,7 @@ class SQLiteCensusReceiptInbox:
             db.execute("BEGIN")
             self._verify_startup(db)
             row = self._checked_receipt(db, key)
-        self._startup_verified = True
+            self._startup_verified = True
         if row is None:
             raise PermissionError("census_receipt_unavailable")
         return row[0]
