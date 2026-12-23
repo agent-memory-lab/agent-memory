@@ -89,11 +89,15 @@ jobs:
             cp "experiments/public_longmemeval/$f" "reader-work/experiments/public_longmemeval/$f"
           done
           cp experiments/public_longmemeval/tests/test_v8_native_e5_causal_qa.py reader-work/experiments/public_longmemeval/tests/
+          python -m unittest experiments.public_longmemeval.tests.test_v8_budget_{audit,delivery,windows,portfolio}
+          sha256sum experiments/public_longmemeval/v8_budget_*.py
+          cp experiments/public_longmemeval/v8_budget_*.py reader-work/experiments/public_longmemeval/
           # Expose the parsed answer only inside the private, short-lived prediction file.
           python - <<'PYTHON'
           from pathlib import Path
           p = Path('reader-work/experiments/public_longmemeval/v8_native_e5_causal_qa.py')
-          s = p.read_text()
+          from experiments.public_longmemeval.v8_budget_delivery import install
+          s = install(p.read_text())
           marker = '"answer_digest":digest_answer(answer),'
           if s.count(marker) != 1:
               raise ValueError('pinned prediction format changed')
@@ -105,7 +109,7 @@ jobs:
           set -euo pipefail
           python -m experiments.public_longmemeval.download_full
           python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
-          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl" "$RUNNER_TEMP/prepared/split.json"
       - name: Acquire pinned public E5 and Qwen artifacts
         run: |
           set -euo pipefail
@@ -130,7 +134,11 @@ jobs:
           test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
           test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
           python -m experiments.public_longmemeval.v8_native_e5_causal_qa retrieve --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/e5" --output "$RUNNER_TEMP/candidates.json"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/candidates.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          digest=$(sha256sum "$RUNNER_TEMP/candidates.json" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          pool=$(python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/candidates.json" "$digest")
+          echo "pool=$pool" >> "$GITHUB_OUTPUT"
+          echo "BUDGET_POOL $pool"
       - name: Run four arms under real 256-token Reader cap
         id: predictions
         working-directory: reader-work
@@ -148,8 +156,10 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ steps.candidates.outputs.digest }}
           PREDICTION_SHA: ${{ steps.predictions.outputs.digest }}
+          POOL_SHA: ${{ steps.candidates.outputs.pool }}
         run: |
           set -euo pipefail
+          python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/candidates.json" "$CANDIDATE_SHA" "$POOL_SHA" "$RUNNER_TEMP/v8qa-private/predictions.json" "$PREDICTION_SHA"
           python -m experiments.public_longmemeval.download_full
           python -m experiments.public_longmemeval.v8_native_e5_causal_qa score --prepared "$RUNNER_TEMP/prepared" --candidates "$RUNNER_TEMP/candidates.json" --candidate-digest "$CANDIDATE_SHA" --predictions "$RUNNER_TEMP/v8qa-private/predictions.json" --prediction-digest "$PREDICTION_SHA" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/v8qa-private/report.json"
           dir="$RUNNER_TEMP/v8qa-private"
