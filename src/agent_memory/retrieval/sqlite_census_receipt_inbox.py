@@ -131,18 +131,25 @@ class SQLiteCensusReceiptInbox:
         # key and binding must match the independently retained copies.
         tables = ("main.census_receiver_receipts", "witness.census_receiver_pins",
                   "anchor.census_receiver_pins")
-        if any(db.execute(f"SELECT count(*) FROM {table}").fetchone() != (sequence,)
-               for table in tables):
-            raise PermissionError("census_receipt_unavailable")
+        for table in tables:
+            # A table-only import can lose its primary key. Counts and a
+            # one-way join imply equality only for unique, non-null keys.
+            schema, name = table.split(".")
+            columns = db.execute(f"PRAGMA {schema}.table_info({name})")
+            if ([column[1] for column in columns if column[5]] != ["request_key"]
+                    or db.execute(f"SELECT count(*) FROM {table}").fetchone() != (sequence,)):
+                raise PermissionError("census_receipt_unavailable")
+        # SQLite text length and GLOB stop at NUL. Check byte lengths too.
         if db.execute(
             "SELECT 1 FROM main.census_receiver_receipts r "
-            "LEFT JOIN witness.census_receiver_pins w ON w.request_key=r.request_key "
-            "LEFT JOIN anchor.census_receiver_pins a ON a.request_key=r.request_key "
-            "WHERE w.binding IS NOT r.binding OR a.binding IS NOT r.binding "
+            "LEFT JOIN witness.census_receiver_pins w ON w.request_key COLLATE BINARY=r.request_key "
+            "LEFT JOIN anchor.census_receiver_pins a ON a.request_key COLLATE BINARY=r.request_key "
+            "WHERE w.binding COLLATE BINARY IS NOT r.binding "
+            "OR a.binding COLLATE BINARY IS NOT r.binding "
             "OR typeof(r.request_key)!='text' OR length(r.request_key)!=64 "
-            "OR r.request_key GLOB '*[^a-f0-9]*' "
+            "OR length(CAST(r.request_key AS BLOB))!=64 OR r.request_key GLOB '*[^a-f0-9]*' "
             "OR typeof(r.binding)!='text' OR length(r.binding)!=64 "
-            "OR r.binding GLOB '*[^a-f0-9]*' LIMIT 1"
+            "OR length(CAST(r.binding AS BLOB))!=64 OR r.binding GLOB '*[^a-f0-9]*' LIMIT 1"
         ).fetchone() is not None:
             raise PermissionError("census_receipt_unavailable")
 

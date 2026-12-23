@@ -584,3 +584,36 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self._backup("current.db", "receiver.db")
         self.assertEqual(self.inbox.audit_recovery(), 1)
         self.assertEqual(await self.inbox.accept(*self.args), "already_accepted")
+
+    async def test_restore_with_duplicate_rows_cannot_hide_an_unrelated_missing_key(self):
+        await self.inbox.accept(*self.args)
+        self.contract = replace(self.contract, query=replace(
+            self.contract.query, request_id="business-2"))
+        ticket = await self._accept_sender(self.ledger, self.sender)
+        await self.inbox.accept(ticket, self.contract, ROUTE)
+        self.assertEqual(self.inbox.audit_recovery(), 2)
+        # A table-only export/import dropped the primary key and duplicated
+        # the first row. The total and every surviving binding still match.
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            db.execute("ALTER TABLE census_receiver_receipts RENAME TO old_receipts")
+            db.execute("CREATE TABLE census_receiver_receipts AS "
+                       "SELECT * FROM old_receipts ORDER BY rowid LIMIT 1")
+            db.execute("INSERT INTO census_receiver_receipts SELECT * FROM census_receiver_receipts")
+            db.commit()
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await self._inbox().read(*self.args)
+
+    async def test_restore_rejects_trailing_data_after_nul_in_digest(self):
+        await self.inbox.accept(*self.args)
+        for path, table in (("receiver.db", "census_receiver_receipts"),
+                            ("host-checkpoint.db", "census_receiver_pins"),
+                            ("host/anchor.db", "census_receiver_pins")):
+            with closing(sqlite3.connect(self.home / path)) as db:
+                db.execute(f"UPDATE {table} SET request_key=request_key || ?", ("\0suffix",))
+                db.commit()
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await self._inbox().accept(*self.args)
