@@ -47,18 +47,60 @@ def _crash_receiver(home, ticket, contract, before_commit):
                 os._exit(42)
             raise AssertionError("expected first acceptance")
 
-    async def child():
-        scope = contract.query.scope
-        async with AgentMemory.local(home / "sender.db", scope=scope) as memory:
-            backend = SQLiteResearchBackend.from_memory(memory, census_policies=(POLICY,))
-            await backend.enable_census_epochs(scope)
-            sender = SQLiteCensusHandoff(SQLiteCensusDelivery(backend))
-            inbox = CrashInbox(home / "receiver.db", checkpoint_path=home / "host-checkpoint.db",
-                               authority_id="trusted-sender", scope=scope, recipient=ROUTE.recipient,
-                               generation="receiver-generation-1", live_read=sender.read)
-            await inbox.accept(ticket, contract, ROUTE)
+    asyncio.run(_receive(home, ticket, contract, CrashInbox))
 
-    asyncio.run(child())
+
+async def _receive(home, ticket, contract, inbox_type, *, race=None):
+    scope = contract.query.scope
+    async with AgentMemory.local(home / "sender.db", scope=scope) as memory:
+        backend = SQLiteResearchBackend.from_memory(memory, census_policies=(POLICY,))
+        await backend.enable_census_epochs(scope)
+        sender = SQLiteCensusHandoff(SQLiteCensusDelivery(backend))
+        inbox = inbox_type(home / "receiver.db", checkpoint_path=home / "host-checkpoint.db",
+                           authority_id="trusted-sender", scope=scope, recipient=ROUTE.recipient,
+                           generation="receiver-generation-1", live_read=sender.read)
+        args = ticket, contract, ROUTE
+        return await inbox.accept(*args) if race is None else await _contend(inbox, args, race)
+
+
+def _other_receiver(home, ticket, contract, race, result):
+    with result:
+        result.send(asyncio.run(_receive(home, ticket, contract, SQLiteCensusReceiptInbox, race=race)))
+
+
+async def _contend(inbox, args, race, admin=None):
+    original = inbox._record
+
+    def compete(*params):
+        # Both processes have passed the sender guard before either can insert.
+        race.wait()
+        return original(*params)
+
+    with patch.object(inbox, "_record", compete):
+        status = await inbox.accept(*args)
+    live = inbox._live_read
+    calls = 0
+
+    async def revoke_before_retry_ack(*params):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            # Both retries have committed. Rotate the grant before either ACK.
+            await asyncio.to_thread(race.wait)
+            if admin is not None:
+                await admin.set_route(ROUTE, allowed=False)
+                await admin.set_route(ROUTE, allowed=True)
+            await asyncio.to_thread(race.wait)
+        return await live(*params)
+
+    with patch.object(inbox, "_live_read", revoke_before_retry_ack):
+        try:
+            await inbox.accept(*args)
+        except PermissionError as exc:
+            if calls != 2 or str(exc) != "census_handoff_unavailable":
+                raise
+            return status
+        raise AssertionError("retry returned ACK after concurrent revocation")
 
 
 class IndependentReceiptTests(IsolatedAsyncioTestCase):
@@ -178,11 +220,29 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(self._rows()), 1)
         self.assertEqual((await reopened.read(*self.args)).count, 1)
 
-    async def test_concurrent_first_accepts_only_one_new_receipt(self):
-        results = await asyncio.gather(self.inbox.accept(*self.args),
-                                       self._inbox().accept(*self.args))
-        self.assertCountEqual(results, ["accepted", "already_accepted"])
-        self.assertEqual(len(self._rows()), 1)
+    async def test_cross_process_first_accept_and_revoked_retry(self):
+        ctx = multiprocessing.get_context("spawn")
+        race = ctx.Barrier(2, timeout=20)
+        reader, writer = ctx.Pipe(duplex=False)
+        with reader, writer:
+            worker = ctx.Process(target=_other_receiver,
+                                 args=(self.home, self.ticket, self.contract, race, writer))
+            worker.start()
+            try:
+                local = await _contend(self.inbox, self.args, race, self.sender)
+                await asyncio.to_thread(worker.join, 30)
+                self.assertEqual(worker.exitcode, 0)
+                self.assertTrue(reader.poll())
+                self.assertCountEqual([local, reader.recv()], ["accepted", "already_accepted"])
+            finally:
+                self._close_worker(worker)
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            self.assertEqual(db.execute("SELECT * FROM census_receiver_pins").fetchall(), rows)
+            self.assertEqual(db.execute("SELECT sequence FROM census_receiver_store").fetchone(), (1,))
+        with self.assertRaisesRegex(PermissionError, "census_handoff_unavailable"):
+            await self._inbox().read(*self.args)
 
     async def test_live_revocation_erasure_and_unavailable_authority(self):
         await self.inbox.accept(*self.args)
@@ -394,10 +454,13 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             await asyncio.to_thread(worker.join, 30)
             self.assertEqual(worker.exitcode, 41 if before_commit else 42)
         finally:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join()
-            worker.close()
+            self._close_worker(worker)
+
+    def _close_worker(self, worker):
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+        worker.close()
 
     async def test_process_exit_before_commit_leaves_no_half_receipt(self):
         await self._run_crash(before_commit=True)
