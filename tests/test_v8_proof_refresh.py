@@ -256,3 +256,66 @@ def test_native_watch_ignores_rollback_and_preserves_cancelled_work(tmp_path):
             assert len(seen) == 2
             assert await watch.next_change() is None
     asyncio.run(run())
+
+
+def test_native_append_filters_only_invisible_partitions(tmp_path):
+    async def run():
+        scope = MemoryScope("proof-filter", user_id="alice", agent_id="bot",
+                            workspace_id="office", session_id="one")
+        path = tmp_path / "native.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract)
+            validate_proven_result(await watch.next_change())
+            for other in (replace(scope, tenant_id="elsewhere"), replace(scope, namespace="other"),
+                          replace(scope, session_id="two"), replace(scope, user_id="bob")):
+                async with AgentMemory.local(path, scope=other) as outside:
+                    await outside.remember("Cobalt rehearsal 2026-03-12")
+                assert await watch.next_change() is None
+            assert len(seen) == 1
+            shared = replace(scope, user_id=None, workspace_id=None)
+            async with AgentMemory.local(path, scope=shared) as parent:
+                row = await parent.remember("Cobalt rehearsal 2026-04-14")
+            conflict = await watch.next_change()
+            assert conflict.status == "partial" and row.event_id in seen[-1]
+            assert await watch.next_change() is None
+            # A move or removal must invalidate both sides, including the old owner.
+            with loop.backend.repository._connection() as db:
+                db.execute("DELETE FROM events WHERE id=?", (row.event_id,))
+            validate_proven_result(await watch.next_change())
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["replacement", "missing_key", "lost_range"])
+def test_append_fallback_or_unavailable_range_never_skips_refresh(tmp_path, change):
+    async def run():
+        scope = MemoryScope("proof-fallback", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            row = await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract)
+            validate_proven_result(await watch.next_change())
+            with loop.backend.repository._connection() as db:
+                if change == "lost_range":
+                    db.execute("DELETE FROM open_proof_ranges WHERE partition_key=?",
+                               (scope.partition_key(),))
+                else:
+                    # A REPLACE can silently delete a visible row when the new
+                    # row has the same id but is outside the watched scope.
+                    source = dict(db.execute("SELECT * FROM events WHERE id=?", (row.event_id,)).fetchone())
+                    other = replace(scope, session_id="other")
+                    source.update(session_id=other.session_id, partition_key=other.partition_key())
+                    if change == "missing_key":
+                        source.update(id="unbound", partition_key="")
+                    marks = ",".join("?" for _ in source)
+                    db.execute(f"INSERT OR REPLACE INTO events VALUES({marks})", tuple(source.values()))
+            if change == "lost_range":
+                with pytest.raises(ValueError, match="range_unavailable"):
+                    await watch.next_change()
+                return
+            updated = await watch.next_change()
+            assert updated is not None and len(seen) > 1
+            if change == "replacement":
+                assert updated.status == "partial" and updated.answer is None
+    asyncio.run(run())

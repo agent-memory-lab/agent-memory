@@ -1,7 +1,8 @@
 """Opt-in, file-backed source change detection for native open questions.
 
-A database-wide nonce covers inserts, updates and deletes, even on previously
-empty ranges. Deliberately exclude retrieval telemetry, decision journals and
+Native event appends use the same partition keys as scoped lexical retrieval.
+All other mutations remain database-wide, including moves and shared dependencies.
+Deliberately exclude retrieval telemetry, decision journals and
 model accounting: those writes must not schedule another read. Changes outside
 the watched tables (including time, external policy and restores) require host
 invalidation. No background task, cached answers or cross-process publication.
@@ -12,6 +13,7 @@ from contextlib import closing
 
 from .evidence_research import EvidenceResearchLoop
 from .evidence_research_adapters import SQLiteResearchBackend
+from .fact_lookup import visible_partitions
 from .proof_refresh import OpenProofRefresh
 
 
@@ -30,18 +32,46 @@ for _table in _TABLES:
         )
 
 
+# Only optimize a normal append. Updates, deletes, malformed keys, and
+# INSERT OR REPLACE of an existing identity can affect an old scope as well.
+_APPEND = "open_proof_watch_events_INSERT"
+_LEGACY_APPEND = _TRIGGERS[_APPEND]
+_TRIGGERS[_APPEND] = (
+    f"CREATE TRIGGER {_APPEND} AFTER INSERT ON events BEGIN "
+    "UPDATE open_proof_ranges SET revision=hex(randomblob(16)) "
+    "WHERE partition_key=NEW.partition_key; END"
+)
+_COLLISION = "open_proof_watch_append_fallback"
+_TRIGGERS[_COLLISION] = (
+    f"CREATE TRIGGER {_COLLISION} BEFORE INSERT ON events WHEN "
+    "typeof(NEW.partition_key)!='text' OR length(NEW.partition_key)!=64 "
+    "OR NEW.partition_key GLOB '*[^a-f0-9]*' "
+    "OR EXISTS(SELECT 1 FROM events WHERE id=NEW.id OR rowid=NEW.rowid) BEGIN "
+    "UPDATE open_proof_epoch SET revision=hex(randomblob(16)) WHERE id=1; END"
+)
+
+
 def _installed(db):
     return dict(db.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'open_proof_watch_*'"
     ))
 
 
-def _install(repository):
+def _install(repository, keys):
     with repository._connection() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS open_proof_epoch "
                    "(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS open_proof_ranges "
+                   "(partition_key TEXT PRIMARY KEY, revision TEXT NOT NULL) WITHOUT ROWID")
+        db.executemany(
+            "INSERT OR IGNORE INTO open_proof_ranges VALUES(?,hex(randomblob(16)))",
+            ((key,) for key in keys),
+        )
         installed = _installed(db)
+        if installed.get(_APPEND) == _LEGACY_APPEND:
+            db.execute(f"DROP TRIGGER {_APPEND}")
+            del installed[_APPEND]
         if any(_TRIGGERS.get(k) != v for k, v in installed.items()):
             raise ValueError("proof_trigger_mismatch")
         if installed != _TRIGGERS:
@@ -52,7 +82,7 @@ def _install(repository):
             db.execute("REPLACE INTO open_proof_epoch VALUES(1,hex(randomblob(16)))")
 
 
-def _revision(repository):
+def _revision(repository, keys):
     # One fresh snapshot per boundary, no SQLite lock held across callbacks.
     with closing(repository._connect()) as db:
         db.execute("PRAGMA busy_timeout=0")
@@ -62,21 +92,30 @@ def _revision(repository):
         row = db.execute("SELECT revision FROM open_proof_epoch WHERE id=1").fetchone()
         if row is None or type(row[0]) is not str or len(row[0]) != 32:
             raise ValueError("proof_revision_unavailable")
-        return row[0]
+        marks = ",".join("?" for _ in keys)
+        rows = db.execute(
+            f"SELECT partition_key,revision FROM open_proof_ranges WHERE partition_key IN ({marks}) "
+            "ORDER BY partition_key", keys,
+        ).fetchall()
+        if (tuple(r[0] for r in rows) != keys
+                or any(type(r[1]) is not str or len(r[1]) != 32 for r in rows)):
+            raise ValueError("proof_range_unavailable")
+        return row[0], tuple(r[1] for r in rows)
 
 
 class _RevisionFence(asyncio.Event):
     """Sample before each budgeted callback and once after the final await."""
 
-    def __init__(self, repository, expected):
+    def __init__(self, repository, keys, expected):
         super().__init__()
         self.repository = repository
         self.expected = expected
+        self.keys = keys
 
     def is_set(self):
         if not super().is_set():
             try:
-                if _revision(self.repository) != self.expected:
+                if _revision(self.repository, self.keys) != self.expected:
                     self.set()
             except (sqlite3.Error, ValueError):
                 self.set()
@@ -97,6 +136,7 @@ class SQLiteProofWatch:
         loop.requirement_graph.validate_contract(contract)
         self._loop, self._contract = loop, contract
         self._repository = loop.backend.repository
+        self._keys = tuple(sorted(visible_partitions(contract.query.scope)))
         self._refresh = OpenProofRefresh(contract)
         self._last = None
         self._running = False
@@ -104,7 +144,7 @@ class SQLiteProofWatch:
     @classmethod
     async def open(cls, loop, contract):
         watch = cls(loop, contract)
-        await asyncio.to_thread(_install, watch._repository)
+        await asyncio.to_thread(_install, watch._repository, watch._keys)
         return watch
 
     def invalidate(self):
@@ -128,9 +168,9 @@ class SQLiteProofWatch:
                     await asyncio.sleep(0.05)
                 if self._loop.backend.repository is not self._repository:
                     raise ValueError("proof_authority_changed")
-                revision = _revision(self._repository)
+                revision = _revision(self._repository, self._keys)
                 if revision != self._last:
-                    fence = _RevisionFence(self._repository, revision)
+                    fence = _RevisionFence(self._repository, self._keys, revision)
                     result = await self._refresh.refresh(self._loop, self._contract, _fence=fence)
                     # A cancelled or fenced attempt has not consumed this change.
                     # An ordinary partial (e.g. an empty range) has: do not spin.

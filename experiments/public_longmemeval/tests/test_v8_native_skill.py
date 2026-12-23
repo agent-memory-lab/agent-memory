@@ -220,3 +220,91 @@ def test_version_dispatch_uses_distinct_live_kernel_methods(tmp_path, monkeypatc
         assert calls == [("plain", "shipping"), ("plain", "dock"),
                          ("field-json-utf8/1", "shipping"), ("field-json-utf8/1", "dock")]
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("value", ["龍" * 135, "a\tb", "⚡" * 36, 'quote"\\'])
+def test_field_envelope_is_reversible(value):
+    from json import loads
+    from types import SimpleNamespace
+    import zlib
+    from experiments.public_longmemeval.v8_native_skill import _wire
+
+    item = SimpleNamespace(id="source", text="unit = " + value)
+    frame = _wire("catalog", "unit", [item], framed=True)
+    assert len(frame) <= 256
+    raw = frame if frame.startswith(b"[") else zlib.decompress(frame)
+    assert loads(raw) == ["catalog", "unit", [["source", item.text]]]
+
+
+def test_blind_followup_and_framing_ablation(tmp_path):
+    from dataclasses import replace
+    from experiments.public_longmemeval.v8_native_skill import FRAMED
+
+    async def run():
+        a = await trace(tmp_path, "bakery", "bread", "oven", "oven = Amber", train=True)
+        b = await trace(tmp_path, "theater", "show", "seat", "seat = Gold", train=True)
+        pins = frozenset((pin("bakery"), pin("theater")))
+        skill = distill((a.trial, b.trial), target_tool=FRAMED, authorized=pins)
+        rows = []
+        opaque = "".join(pin(str(i)) for i in range(7))
+        for task, query, field, value in (
+            ("geology", "mineral", "strata", "sandstone limestone " * 13),
+            ("warehouse", "supplies", "carton", "tray 40mm " * 25),
+            ("garden", "orchard", "variety", "Honeycrisp"),
+            ("lab", "analyzer", "analyzer", None),
+            ("workshop", "bench", "bench", "Pine"),
+            ("registry", "register", "badge", None),
+            ("museum", "display", "artifact", opaque),
+        ):
+            scope = MemoryScope("sandbox", user_id=task, session_id="one")
+            cohort = Cohort(task, task, FRAMED, datetime(2026, 2, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (task + ".db"), scope=scope) as memory:
+                await memory.remember(query + " briefing.")
+                if value is not None:
+                    await memory.remember(field + " = " + value.rstrip())
+                kwargs = dict(case_id=task, query=query, field=field)
+                arms = await replay_transfer(memory, cohort, skill=skill, authorized=pins,
+                                             enabled_sha256=skill.fingerprint, **kwargs)
+                arms["plain"] = await capture_native(
+                    memory, replace(cohort, tool_version=CONTRACT), **kwargs,
+                )
+                assert all(t.trial is None for t in arms.values())
+                assert all(t.peak_bytes <= 256 for k, t in arms.items() if k != "legacy")
+                rows.append(arms)
+        for name in ("legacy", "plain", "automatic", "candidate"):
+            runs = [r[name] for r in rows]
+            print(name, [r.recovered for r in runs], sum(r.searches for r in runs),
+                  sum(r.calls for r in runs), sum(r.wire_bytes for r in runs),
+                  max(r.peak_bytes for r in runs))
+        assert [r["plain"].recovered for r in rows] == [False, False, True, False, True, False, False]
+        expected = [True, True, True, False, True, False, False]
+        for name in ("automatic", "candidate"):
+            assert [r[name].recovered for r in rows] == expected
+        assert rows[3]["candidate"].searches == 1 and rows[3]["automatic"].searches == 2
+        assert rows[5]["candidate"].searches == 2  # no suppression by unseen answer
+        assert rows[0]["plain"].truncated and not rows[0]["candidate"].truncated
+        assert rows[-1]["legacy"].recovered and not rows[-1]["candidate"].recovered
+        assert sum(r["candidate"].searches for r in rows) == 12
+        assert sum(r["automatic"].searches for r in rows) == 13
+    asyncio.run(run())
+
+
+def test_truncated_field_refuses_training_and_long_field_regression(tmp_path):
+    from dataclasses import replace
+    from experiments.public_longmemeval.v8_native_skill import FRAMED
+
+    async def run():
+        scope = MemoryScope("sandbox", user_id="factory", session_id="one")
+        cohort = Cohort("factory", "factory", CONTRACT, datetime(2026, 2, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "factory.db", scope=scope) as memory:
+            await memory.remember("Inventory briefing.")
+            await memory.remember("serial = " + "x" * 220)
+            await memory.remember("strata = " + ("sandstone limestone " * 13).rstrip())
+            kwargs = dict(case_id="factory", query="inventory", field="serial")
+            old = await capture_native(memory, cohort, **kwargs)
+            new = await capture_native(memory, replace(cohort, tool_version=FRAMED), **kwargs)
+            assert not old.recovered and new.recovered and new.peak_bytes <= 256
+            with pytest.raises(ValueError, match="partial field"):
+                await capture_native(memory, cohort, "clip", query="inventory", field="strata",
+                                     training_revision=pin("factory"))
+    asyncio.run(run())
