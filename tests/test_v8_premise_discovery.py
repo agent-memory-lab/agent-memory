@@ -329,3 +329,23 @@ def test_independent_policy_is_never_an_answer_or_a_schedule_veto():
 def test_qualifications_that_could_change_a_schedule_still_block_selection(restriction):
     assert not _semantic_options("Vehicle inspection date?",
                                  "The mechanic scheduled a check for Friday.", restriction)
+
+
+@pytest.mark.parametrize("text", [
+    "The Cedar concert was set for Monday. The Birch concert moved to Friday.",
+    "The Cedar concert was set for Monday. The Cedar train moved to Friday.",
+    "The Cedar train was set for Monday. The Cedar concert moved to Friday.",
+    "The Cedar concert was set for Monday. The train timetable was posted. Correction: now Friday.",
+    "The Cedar concert was set for Monday. Correction: train moved Friday.",
+])
+def test_version_discovery_does_not_bind_an_unrelated_change(text):
+    assert discover("Original and revised Cedar concert dates?", text)[0] == "missing_premise"
+
+
+def test_version_discovery_keeps_matching_change_after_unrelated_change():
+    first = "The Cedar concert was set for Monday."
+    noise = "The Cedar train moved to Tuesday."
+    update = "The Cedar concert moved to Friday."
+    status, evidence = discover("Original and revised Cedar concert dates?", first + " " + noise + " " + update)
+    assert status == "covered"
+    assert first in " ".join(evidence) and update in " ".join(evidence)

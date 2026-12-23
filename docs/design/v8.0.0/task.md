@@ -171,3 +171,8 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 原生紧凑分片 Reader（待 CI）
 
 复用 #71 的 minimum_evidence、BoundReader、ModelRuntime 及原生派发前后 Guard，新增显式 GroupedGenerativeEvidenceReader。将已选择的同源连续排列片段共享一个紧凑组，保留原始序号、非连续性与独立模型引用；不同来源的相同正文不去重。沿用 CompactGenerativeEvidenceReader 的短答解析、序号检查、用量及拒答，不增设模型调用或选择算法。对同一原生存储入口验证同源两段、恰低于可行预算、授权前擦除、推理中擦除，另检查 Unicode、重复正文与控制标记。计量测试使用完整模板字节代理，真实 tokenizer、50题同池QA与成本待验。原生 packet 尚未带经过认证的角色及事件时态，不伪造此元数据；#81 稀疏授权窗口与角色日期实验适配器仍需组合验收。不改变默认或使用留出集，不合并未验收代码。回退删除该显式 Reader、对应测试及台账指纹。验收命令：python -m pytest -q tests/test_v8_evidence_answer.py -k grouped_reader；完整 core/postgres-live、Container 与效果验收另行核对。
+
+
+### V8-26 · 显式历史更正的主体与属性绑定（待 CI）
+
+发现原生 discover_premises 的版本检查将任意词项命中当旧值、任意 change 动词当新值；同一来源包含不同主体/属性时可能误将无关变更当作请求的版本链。仅在显式 original/revised 路径要求同一请求主体和非时间属性锚点，按来源原顺序判断；无主语的日期更正仅在同一事件紧邻已匹配句且后缀为日期/时间词时作为候选，不跨无关句或来源推断。仍为保守词法提议，不能证明开放自然语言中的真实更正/时态；复杂情形回退宿主显式 Premise。新增五项负例和一项含噪声正例；保留现有更正、独立引用、预算与 Guard。复现：python -m pytest -q tests/test_v8_premise_discovery.py。未执行真实模型、未使用标签或留出集，不启用默认策略；专项、完整双库、效果均待当前 SHA 验证。回退仅还原本批 discover_premises、测试及台账指纹。

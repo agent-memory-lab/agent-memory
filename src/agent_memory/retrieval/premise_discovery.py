@@ -110,14 +110,40 @@ def _nominees(bundle, events, terms):
     return candidates if 0 < len(candidates) <= 4 else ()
 
 
-def _ordered_change(events, anchors):
+def _ordered_change(events, anchors, names):
+    """Require the same requested subject/facet before a change.
+
+    This is a conservative lexical proposal, not semantic proof of an update.
+    A detached date-only correction may bind to an immediately preceding
+    matching sentence in the same event, never across an unrelated sentence
+    or a source boundary.
+    """
+    subjects = {_term_key(name) for name in names}
+    temporal = {_term_key(word) for word in ("date", "dates", "time", "times", "日期", "时间")}
+    facets = anchors - subjects - temporal
     prior = False
     for event in events:
+        preceding = False
         for sentence in _BOUNDARY.split(event.text):
+            if not sentence.strip():
+                continue
+            terms = set(map(_term_key, lexical_terms(sentence)))
+            linked = subjects <= terms and bool(terms & (facets or anchors))
             change = _CHANGE.search(sentence)
             if change:
-                return prior and bool(sentence[change.end():].strip(" .:。！"))
-            prior |= bool(anchors.intersection(map(_term_key, lexical_terms(sentence))))
+                tail = sentence[change.end():].strip(" .:。！")
+                tail_terms = lexical_terms(tail)
+                detached = (preceding and _DEPENDENT.match(sentence.strip())
+                            and not _names(sentence) and bool(tail_terms)
+                            and all(word in _DATE_TERMS or word.isdigit()
+                                    or word in ("now", "on", "at", "to", "is", "was", "am", "pm")
+                                    for word in tail_terms))
+                if linked or detached:
+                    return prior and bool(tail)
+                preceding = False
+                continue
+            prior |= linked
+            preceding = linked
     return False
 
 
@@ -209,8 +235,12 @@ def discover_premises(question: str, bundle: MemoryBundle, *, allow_semantic=Fal
     if (not required or names != set().union(*(e.subjects for e in direct))
             or remaining - set().union(*(e.groups for e in linked))):
         return Discovery("missing_premise")
-    if versions and not _ordered_change(required, anchors):
-        return Discovery("missing_premise")
+    if versions:
+        # Direct and linked buckets are not necessarily in source order.
+        position = {key: i for i, (key, _, _, _) in enumerate(events)}
+        ordered = sorted(required, key=lambda e: position[e.whole.source_id])
+        if not _ordered_change(ordered, anchors, names):
+            return Discovery("missing_premise")
     if len(required) > 16:
         return Discovery("search_limit")
     anchors.update(map(_term_key, names))
