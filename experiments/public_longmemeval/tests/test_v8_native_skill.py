@@ -308,3 +308,157 @@ def test_truncated_field_refuses_training_and_long_field_regression(tmp_path):
                 await capture_native(memory, cohort, "clip", query="inventory", field="strata",
                                      training_revision=pin("factory"))
     asyncio.run(run())
+
+
+def test_segment_integrity_and_budget():
+    from experiments.public_longmemeval.v8_native_skill import _receive, _segments
+
+    for length in (256, 257, 476):
+        wire = b"[" + b"a" * (length - 1)
+        pieces = _segments(wire)
+        assert _receive(pieces, 512) == wire
+        with pytest.raises(ValueError):
+            _receive(pieces, sum(map(len, pieces)) - 1)
+    first, second = pieces
+    for damaged in ((first,), (second,), (second, first), (first, second, second),
+                    (first, second[:-1]), (first, second[:-1] + b"b"), _segments(b"b" * 477)):
+        with pytest.raises(ValueError):
+            _receive(damaged, 512)
+
+
+def test_segmented_field_ablation(tmp_path):
+    from dataclasses import replace
+    from experiments.public_longmemeval.v8_native_skill import FRAMED, SEGMENTED
+
+    async def run():
+        a = await trace(tmp_path, "bank", "deposit", "branch", "branch = Amber", train=True)
+        b = await trace(tmp_path, "venue", "ticket", "balcony", "balcony = Blue", train=True)
+        pins = frozenset((pin("bank"), pin("venue")))
+        skill = distill((a.trial, b.trial), target_tool=SEGMENTED, authorized=pins)
+        rows = []
+        opaque = "".join(pin(str(i)) for i in range(7))
+        for task, query, field, value in (
+            ("museum", "display", "artifact", opaque),
+            ("factory", "process", "recipe", "".join(pin("new" + str(i)) for i in range(6))),
+            ("market", "product", "vendor", "Green"),
+            ("survey", "station", "station", None),
+            ("service", "vehicle", "vin", None),
+            ("customs", "cargo", "manifest", opaque + "".join(pin("extra" + str(i)) for i in range(7))),
+        ):
+            scope = MemoryScope("sandbox", user_id=task, session_id="one")
+            cohort = Cohort(task, task, SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (task + ".db"), scope=scope) as memory:
+                await memory.remember(query + " briefing.")
+                if value:
+                    await memory.remember(field + " = " + value)
+                kwargs = dict(case_id=task, query=query, field=field)
+                arms = await replay_transfer(memory, cohort, skill=skill, authorized=pins,
+                                             enabled_sha256=skill.fingerprint, **kwargs)
+                arms["framed"] = await capture_native(
+                    memory, replace(cohort, tool_version=FRAMED), one_shot=query == field, **kwargs,
+                )
+                for name, arm in arms.items():
+                    if name != "legacy":
+                        assert arm.peak_bytes <= 256 and arm.wire_bytes <= 512
+                        assert arm.trial is None
+                rows.append(arms)
+        for name in ("framed", "automatic", "dedup", "candidate"):
+            runs = [r[name] for r in rows]
+            print(name, [r.recovered for r in runs], sum(r.searches for r in runs),
+                  sum(r.calls for r in runs), sum(r.wire_bytes for r in runs),
+                  max(r.peak_bytes for r in runs), sum(r.segments for r in runs),
+                  max(r.wire_bytes for r in runs))
+        assert [r["framed"].recovered for r in rows] == [False, False, True, False, False, False]
+        assert [r["candidate"].recovered for r in rows] == [True, True, True, False, False, False]
+        assert all(r["candidate"] == r["dedup"] for r in rows)
+        assert all(r["candidate"].segments == 3 for r in rows[:2])
+        assert all(r["candidate"].peak_bytes == 256 for r in rows[:2])
+        assert sum(r["candidate"].searches for r in rows) == 11
+        assert sum(r["candidate"].segments for r in rows) == 13
+        assert sum(r["framed"].segments for r in rows) == 11
+        assert rows[3]["candidate"].searches == 1 and rows[3]["automatic"].searches == 2
+        assert sum(r["candidate"].wire_bytes for r in rows) > sum(r["framed"].wire_bytes for r in rows)
+    asyncio.run(run())
+
+
+def test_segment_missing_after_pack_cannot_be_learned(tmp_path, monkeypatch):
+    from experiments.public_longmemeval import v8_native_skill as module
+
+    receive = module._receive
+    sizes = []
+
+    def lose_last(parts, remaining):
+        sizes.append(len(parts))
+        return receive(parts[:1], remaining)
+
+    monkeypatch.setattr(module, "_receive", lose_last)
+
+    async def run():
+        scope = MemoryScope("sandbox", user_id="vault", session_id="one")
+        cohort = Cohort("vault", "vault", module.SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "vault.db", scope=scope) as memory:
+            await memory.remember("Locker briefing.")
+            await memory.remember("inventory = " + "".join(pin("id" + str(i)) for i in range(6)))
+            with pytest.raises(ValueError, match="incomplete native trace"):
+                await capture_native(memory, cohort, "vault", query="locker", field="inventory",
+                                     training_revision=pin("vault"))
+            assert sizes == [1, 2]
+    asyncio.run(run())
+
+
+def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
+    """Controlled transfer. Two equivalent field names, no duplicate searches."""
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED, replay_alias_routes
+
+    async def run():
+        trials = []
+        for family, field, alias, stored, action in (
+            ("rail", "identifier", "code", "code", True),
+            ("parking", "identifier", "code", "code", False),
+            ("hotel", "identifier", "code", "code", True),
+            ("bicycle", "identifier", "code", "code", False),
+            ("station", "location", "site", "location", True),
+            ("library", "location", "site", "location", False),
+            ("museum", "location", "site", "location", True),
+            ("cinema", "location", "site", "location", False),
+        ):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, NATIVE, datetime(2026, 1, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (family + ".db"), scope=scope) as m:
+                await m.remember(family + " briefing.")
+                await m.remember(stored + " = Example")
+                trace = await capture_native(m, cohort, family, query=family, field=field,
+                                             alias=alias, prefer_alias=action, training_revision=pin(family))
+                assert trace.trial.succeeded == ((alias if action else field) == stored)
+                trials.append(trace.trial)
+        pins = frozenset(t.revision_sha256 for t in trials)
+        skill = distill(tuple(trials), target_tool=SEGMENTED, authorized=pins)
+        results = []
+        # Include schema drift in both directions, and a genuinely missing key.
+        for family, field, alias, stored in (
+            ("parcel", "identifier", "code", "code"),
+            ("flight", "identifier", "code", "code"),
+            ("concert", "location", "site", "location"),
+            ("clinic", "location", "site", "location"),
+            ("migration", "identifier", "code", "identifier"),
+            ("relocation", "location", "site", "site"),
+            ("absent", "location", "site", None),
+        ):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (family + ".db"), scope=scope) as m:
+                await m.remember(family + " briefing.")
+                if stored:
+                    await m.remember(stored + " = Emerald")
+                opts = dict(query=family, field=field, alias=alias, skill=skill,
+                            enabled_sha256=skill.fingerprint)
+                arms = await replay_alias_routes(m, cohort, family, authorized=pins, **opts)
+                assert all(t.searches == 2 and t.wire_bytes <= 512 and t.peak_bytes <= 256 for t in arms)
+                results.append(tuple(int(t.recovered) for t in arms))
+                if family == "parcel":
+                    revoked = await replay_alias_routes(m, cohort, family,
+                                                        authorized=pins - {pin("rail")}, **opts)
+                    assert revoked[2] == revoked[0]
+        print("canonical, alias, learned", results)
+        assert results == [(0, 1, 1)]*2 + [(1, 0, 1)]*2 + [(1, 0, 0), (0, 1, 0), (0, 0, 0)]
+    asyncio.run(run())

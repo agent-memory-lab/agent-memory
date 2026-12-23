@@ -319,3 +319,75 @@ def test_append_fallback_or_unavailable_range_never_skips_refresh(tmp_path, chan
             if change == "replacement":
                 assert updated.status == "partial" and updated.answer is None
     asyncio.run(run())
+
+
+def test_native_foreign_mutations_do_not_restart_reader(tmp_path):
+    async def run():
+        scope = MemoryScope("proof-mutations", session_id="one")
+        path = tmp_path / "native.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            repository = loop.backend.repository
+            watch = await SQLiteProofWatch.open(loop, contract)
+            validate_proven_result(await watch.next_change())
+            async with AgentMemory.local(path, scope=replace(scope, session_id="other")) as foreign:
+                outside = await foreign.remember("Cobalt rehearsal 2026-04-14")
+            for statement in ("UPDATE events SET content='Cobalt rehearsal 2026-03-13'",
+                              "DELETE FROM events"):
+                with repository._connection() as db:
+                    assert db.execute(statement + " WHERE id=?", (outside.event_id,)).rowcount == 1
+                assert await watch.next_change() is None
+            assert len(seen) == 1
+    asyncio.run(run())
+
+
+def test_moving_event_refreshes_old_and_new_scopes(tmp_path):
+    async def run():
+        source = MemoryScope("proof-move", session_id="from")
+        target = replace(source, session_id="to")
+        path = tmp_path / "native.db"
+        async with (AgentMemory.local(path, scope=source) as left,
+                    AgentMemory.local(path, scope=target) as right):
+            event = await left.remember("Cobalt rehearsal 2026-02-15")
+            a, ca, _ = _fixture(left, source)
+            b, cb, _ = _fixture(right, target)
+            first = await SQLiteProofWatch.open(a, ca)
+            second = await SQLiteProofWatch.open(b, cb)
+            validate_proven_result(await first.next_change())
+            assert (await second.next_change()).status == "partial"
+            with a.backend.repository._connection() as db:
+                db.execute("UPDATE events SET session_id=?,partition_key=? WHERE id=?",
+                           (target.session_id, target.partition_key(), event.event_id))
+            assert (await first.next_change()).status == "partial"
+            validate_proven_result(await second.next_change())
+            assert await first.next_change() is None and await second.next_change() is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["update", "delete"])
+def test_admission_reference_preserves_global_invalidation(tmp_path, change):
+    async def run():
+        scope = MemoryScope("proof-reference", session_id="one")
+        path = tmp_path / "native.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            async with AgentMemory.local(path, scope=replace(scope, session_id="two")) as other:
+                row = await other.remember("Outside event")
+            repository = loop.backend.repository
+            with repository._connection() as db:
+                db.execute(
+                    "INSERT INTO admission_records "
+                    "(record_id,partition_key,event_id,slot_key,scope_json,payload_json,version,recorded_at) "
+                    "VALUES('ref',?,'root','slot','{}',json_object('source_event_id',?),1,'2026-01-01')",
+                    (scope.partition_key(), row.event_id),
+                )
+            watch = await SQLiteProofWatch.open(loop, contract)
+            validate_proven_result(await watch.next_change())
+            with repository._connection() as db:
+                statement = "DELETE FROM events" if change == "delete" else "UPDATE events SET actor='other'"
+                db.execute(statement + " WHERE id=?", (row.event_id,))
+            validate_proven_result(await watch.next_change())
+            assert len(seen) == 2
+    asyncio.run(run())

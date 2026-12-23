@@ -7,6 +7,7 @@ No gold answers, record bodies or generated answers enter the skill. The
 runtime always runs its normal policy; the learned action is shadow-only.
 """
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from json import dumps
 import zlib
 
@@ -28,6 +29,32 @@ from .v8_skill_replay import Observation, Trial
 NATIVE = "sqlite/retrieve"
 CONTRACT = "sqlite/retrieve_for_contract/fact-v2/json-utf8-256"
 FRAMED = "sqlite/retrieve_for_contract/fact-v2/json-deflate-256"
+SEGMENTED = "sqlite/retrieve_for_contract/fact-v2/segments-256-total-512"
+
+
+def _segments(wire):
+    """Keep legacy single envelopes. Split longer ones, accounting for headers."""
+    if len(wire) <= 256:
+        return (wire,)
+    # Two numbered parts, one full content digest. The packer may measure
+    # oversized candidates but the receiver can never accept them.
+    return (b"\x00\x02" + sha256(wire).digest() + wire[:222], b"\x01\x02" + wire[222:])
+
+
+def _receive(parts, remaining):
+    if (type(parts) is not tuple or len(parts) not in (1, 2)
+            or any(type(p) is not bytes or not 1 <= len(p) <= 256 for p in parts)
+            or sum(map(len, parts)) > min(512, remaining)):
+        raise ValueError("invalid segment budget")
+    if len(parts) == 1:
+        if parts[0][:1] not in (b"[", b"x"):
+            raise ValueError("missing segment")
+        return parts[0]
+    first, second = parts
+    wire = first[34:] + second[2:]
+    if len(wire) <= 256 or _segments(wire) != parts:
+        raise ValueError("missing, mixed or reordered segments")
+    return wire
 
 
 def _wire(query, field, items, *, framed):
@@ -52,31 +79,43 @@ class NativeTrace:
     wire_bytes: int
     peak_bytes: int
     truncated: bool
+    segments: int
 
 
 class _CaptureBackend(SQLiteResearchBackend):
     """Keep evidence only in this run so a negative trial can be rechecked."""
 
-    async def search(self, *args, **kwargs):
-        batch = await super().search(*args, **kwargs)
+    async def search(self, contract, requirement, route, allowance):
+        if self.segmented:
+            # The two calls share the original two 256-byte allowances.
+            # Reserve space for an empty response and the SQLite query floor.
+            cap = 512 - self.wire_bytes
+            if not self.bundles or contract.query.text == contract.requirements[0].search_text:
+                cap = min(cap, 512 - max(64, len(self.serialize(()))))
+            contract = replace(contract, query=replace(contract.query, token_budget=cap))
+        batch = await super().search(contract, requirement, route, allowance)
         bundle = batch.bundle
         items = (*bundle.relevant_memories, *bundle.episodes, *bundle.procedures)
         self.truncated |= any(not complete_source_metadata_matches(i) for i in items)
         if bundle.current_state:
             raise ValueError("whole field records required")
         wire = self.serialize(items)
-        measured = len(wire)
+        parts = _segments(wire) if self.segmented else (wire,)
+        if self.segmented:
+            wire = _receive(parts, 512 - self.wire_bytes)
+        self.segments += len(parts)
+        measured = sum(map(len, parts))
         if self.framed:
             decoded = wire if wire.startswith(b"[") else zlib.decompress(wire)
             if decoded != self.raw(items):
                 raise ValueError("field wire round trip failed")
         if self.reader_budget is not None and (
             bundle.retrieval_metadata.get("packing_final_delivery_recounted") is not True
-            or bundle.token_estimate != measured or measured > 256
+            or bundle.token_estimate != measured or measured > contract.query.token_budget
         ):
             raise ValueError("contract reader payload mismatch")
         self.wire_bytes += measured
-        self.peak_bytes = max(self.peak_bytes, measured)
+        self.peak_bytes = max(self.peak_bytes, *map(len, parts))
         self.bundles.append(bundle)
         self.incomplete |= bool(batch.partial_reason)
         return batch
@@ -92,7 +131,7 @@ def _field_values(records, field):
 
 
 async def capture_native(memory, cohort, case_id, *, query, field, training_revision=None,
-                         one_shot=False):
+                         one_shot=False, alias=None, prefer_alias=False):
     """Freeze the stop-after-one baseline before observing follow-up outcomes.
 
     A missing training pin selects evaluation only. Interrupted runs are not
@@ -100,57 +139,87 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     """
     if type(cohort) is not Cohort or memory.scope.user_id != cohort.user_id:
         raise ValueError("cohort does not own the memory scope")
-    if cohort.tool_version not in (NATIVE, CONTRACT, FRAMED):
+    if cohort.tool_version not in (NATIVE, CONTRACT, FRAMED, SEGMENTED):
         raise ValueError("unknown SQLite tool implementation")
     if type(one_shot) is not bool or (one_shot and training_revision is not None):
         raise ValueError("single-search reference is evaluation only")
     _text(field, "field")
     if field.strip() != field or "=" in field or "\n" in field:
         raise ValueError("single canonical field required")
+    if type(prefer_alias) is not bool or (prefer_alias and alias is None):
+        raise ValueError("alias route requires a declared equivalent field")
+    if alias is not None:
+        _text(alias, "host-approved alias")
+        if (alias.strip() != alias or alias in (field, query) or query == field
+                or "=" in alias or "\n" in alias):
+            raise ValueError("distinct single-key followup routes required")
     if training_revision is not None:
         _hash(training_revision, "approved training revision")
+    segmented = cohort.tool_version == SEGMENTED
     contract = QueryContract(
-        MemoryQuery(memory.scope, query, limit=4, token_budget=256, include_current_state=False),
-        (EvidenceRequirement("field", field),),
+        MemoryQuery(memory.scope, query, limit=4, token_budget=512 if segmented else 256,
+                    include_current_state=False),
+        (EvidenceRequirement("field", alias if prefer_alias else field),),
         limits=ResearchLimits(max_rounds=1 if one_shot else 2, max_evidence_items=8,
                               max_model_calls=0),
     )
     first = None
     scope = memory.scope
 
+    def visible_values(records):
+        values = _field_values(records, field)
+        if alias is not None:
+            for value, keys in _field_values(records, alias).items():
+                values.setdefault(value, []).extend(keys)
+        return values
+
     async def read(c, records, allowance):
         nonlocal first
-        values = {} if backend.truncated else _field_values(records, field)
+        values = {} if backend.truncated else visible_values(records)
         if first is None:
             # Exclude random request IDs and future evidence from the visible prefix.
             prefix = _digest((scope, query, field, tuple(r.key for r in records)))
             state = _digest(("field-gap/1", scope.tenant_id, scope.namespace, scope.workspace_id,
                              scope.agent_id, min(len(values), 2)))
             choices = ("stop", "followup") if not values else ("stop",)
-            first = Observation(cohort, case_id, prefix, state, choices, "stop")
+            if alias is not None:
+                # Both actions see identical first-search information.
+                prefix = _digest((prefix, alias))
+                state = _digest(("alias-route/1", state, field, alias))
+                choices = ("canonical", "alias") if not values else ("stop",)
+            first = Observation(cohort, case_id, prefix, state, choices,
+                                "canonical" if "canonical" in choices else "stop")
         if len(values) == 1:
             keys = next(iter(values.values()))
             return ReaderAssessment("field located", (EvidenceUse("field", tuple(keys)),))
         return ReaderAssessment(gaps=(EvidenceGap("field"),))
 
-    framed = cohort.tool_version == FRAMED
+    framed = cohort.tool_version in (FRAMED, SEGMENTED)
+
+    schema = field if alias is None else (field, alias)
 
     def serialize(items):
-        return _wire(query, field, items, framed=framed)
+        return _wire(query, schema, items, framed=framed)
 
     def measure(state, items):
         if state:
             raise ValueError("unexpected state in field input")
-        return len(serialize(items))
+        wire = serialize(items)
+        return sum(map(len, _segments(wire))) if segmented else len(wire)
 
     # Different kernel calls, not a relabelled cohort. The contract path uses
     # question packing plus a post-authorization recount, per search. Bytes
     # describe this experiment's field envelope, not model tokenizer usage.
     codec = "field-json-deflate/1" if framed else "field-json-utf8/1"
+    if segmented:
+        codec = "field-json-segments/1"
+        if measure((), ()) > 256:
+            raise ValueError("field envelope overhead exceeds reserved budget")
     budget = None if cohort.tool_version == NATIVE else LosslessBudget(measure, codec)
     backend = _CaptureBackend.from_memory(memory, reader_budget=budget)
     backend.framed, backend.serialize = framed, serialize
-    backend.raw = lambda items: _wire(query, field, items, framed=False)
+    backend.segmented, backend.segments = segmented, 0
+    backend.raw = lambda items: _wire(query, schema, items, framed=False)
     backend.wire_bytes, backend.peak_bytes = 0, 0
     backend.bundles, backend.incomplete, backend.truncated = [], False, False
     result = await EvidenceResearchLoop(backend, read, reader_model_calls=0).answer(contract)
@@ -160,11 +229,12 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         result.status != "answered" and not stopped
     ):
         raise ValueError("incomplete native trace: " + result.reason)
-    recovered = result.status == "answered" and len(_field_values(result.evidence, field)) == 1
+    recovered = result.status == "answered" and len(visible_values(result.evidence)) == 1
     if backend.truncated and training_revision is not None:
         raise ValueError("partial field cannot train a policy")
     trial = None
-    if training_revision is not None and searches == 2 and "followup" in first.allowed_actions:
+    action = "followup" if alias is None else ("alias" if prefer_alias else "canonical")
+    if training_revision is not None and searches == 2 and action in first.allowed_actions:
         if not recovered:
             # Unsuccessful research skips the runtime delivery guard. Before
             # learning a veto, perform one separate offline SQLite audit.
@@ -172,10 +242,10 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
             checked = await backend.finalize(contract, bundles, (), None)
             if checked is None or evidence_records(checked.bundles) != evidence_records(bundles):
                 raise ValueError("stale negative trial")
-        trial = Trial(replace(first, baseline="followup"), training_revision, recovered,
-                      _digest(("sqlite-field-followup/1", cohort.tool_version)))
+        trial = Trial(replace(first, baseline=action), training_revision, recovered,
+                      _digest(("sqlite-field-followup/2", cohort.tool_version, action)))
     return NativeTrace(first, trial, searches, recovered, result.calls, backend.wire_bytes,
-                       backend.peak_bytes, backend.truncated)
+                       backend.peak_bytes, backend.truncated, backend.segments)
 
 
 async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
@@ -184,25 +254,55 @@ async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
 
     Bind the action before running either two-search policy. Costs are
     independent per arm, including each arm's own first search. The caller
-    must also budget the sum of all four arms for the experiment itself.
+    must also budget the sum of every arm for the experiment itself.
+    Segmented replay includes an additional deterministic deduplication arm.
     """
     from .v8_skill_replay import Skill
 
-    if (type(cohort) is not Cohort or cohort.tool_version not in (CONTRACT, FRAMED)
+    if (type(cohort) is not Cohort or cohort.tool_version not in (CONTRACT, FRAMED, SEGMENTED)
             or type(skill) is not Skill or skill.target_tool != cohort.tool_version or not skill.exposures
             or any(c.tool_version != NATIVE for c in skill.exposures)):
         raise ValueError("expected native-to-contract transfer")
     kwargs = dict(case_id=case_id, query=query, field=field)
     single = await capture_native(memory, cohort, one_shot=True, **kwargs)
     action = skill.choose(single.observation, enabled_sha256=enabled_sha256, authorized=authorized)
-    # On this frozen, deterministic backend the second search substitutes
-    # field for query, retaining the same limit, scope and wire budget.
+    # On this frozen backend the second search substitutes field for query.
+    # For an exact repeat it cannot gain a larger wire budget.
     # Reject only exact repeat requests; no lexical absence inference.
-    if cohort.tool_version == FRAMED and query == field:
+    if cohort.tool_version in (FRAMED, SEGMENTED) and query == field:
         action = "stop"
     candidate = await capture_native(memory, cohort, one_shot=action == "stop", **kwargs)
     automatic = await capture_native(memory, cohort, **kwargs)
     if not single.observation == candidate.observation == automatic.observation:
         raise ValueError("contract replay prefix changed")
     legacy = await capture_native(memory, replace(cohort, tool_version=NATIVE), **kwargs)
-    return dict(legacy=legacy, single=single, automatic=automatic, candidate=candidate)
+    arms = dict(legacy=legacy, single=single, automatic=automatic, candidate=candidate)
+    if cohort.tool_version == SEGMENTED:
+        # No learned weights or training information in this comparison arm.
+        arms["dedup"] = await capture_native(memory, cohort, one_shot=query == field, **kwargs)
+        if arms["dedup"].observation != single.observation:
+            raise ValueError("dedup replay prefix changed")
+    return arms
+
+
+async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
+                              skill, enabled_sha256, authorized):
+    """Offline paired replay on a frozen snapshot, with trusted synonymous keys.
+
+    The first search of the canonical arm supplies the decision prefix. Neither
+    the outcome nor costs are passed to choose. Every arm pays for its own
+    searches. A changed prefix invalidates this comparison.
+    """
+    from .v8_skill_replay import Skill
+    if (type(skill) is not Skill or skill.target_tool != SEGMENTED
+            or cohort.tool_version != SEGMENTED or not skill.exposures
+            or any(c.tool_version != NATIVE for c in skill.exposures)):
+        raise ValueError("native to segmented comparison required")
+    options = dict(query=query, field=field, alias=alias)
+    canonical = await capture_native(memory, cohort, case_id, **options)
+    action = skill.choose(canonical.observation, enabled_sha256=enabled_sha256, authorized=authorized)
+    learned = await capture_native(memory, cohort, case_id, prefer_alias=action == "alias", **options)
+    alternate = await capture_native(memory, cohort, case_id, prefer_alias=True, **options)
+    if not canonical.observation == learned.observation == alternate.observation:
+        raise ValueError("alias experiment prefix drift")
+    return canonical, alternate, learned

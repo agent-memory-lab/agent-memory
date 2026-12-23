@@ -1,7 +1,7 @@
 """Opt-in, file-backed source change detection for native open questions.
 
-Native event appends use the same partition keys as scoped lexical retrieval.
-All other mutations remain database-wide, including moves and shared dependencies.
+Independent native events use the same partition keys as scoped lexical
+retrieval. Moves, shared dependencies and non-event changes stay database-wide.
 Deliberately exclude retrieval telemetry, decision journals and
 model accounting: those writes must not schedule another read. Changes outside
 the watched tables (including time, external policy and restores) require host
@@ -32,10 +32,10 @@ for _table in _TABLES:
         )
 
 
-# Only optimize a normal append. Updates, deletes, malformed keys, and
-# INSERT OR REPLACE of an existing identity can affect an old scope as well.
+# Keep the exact full-database definitions for upgrades inside the write
+# transaction. Unknown trigger definitions must never be silently rewritten.
+_LEGACY_EVENTS = {k: v for k, v in _TRIGGERS.items() if k.startswith("open_proof_watch_events_")}
 _APPEND = "open_proof_watch_events_INSERT"
-_LEGACY_APPEND = _TRIGGERS[_APPEND]
 _TRIGGERS[_APPEND] = (
     f"CREATE TRIGGER {_APPEND} AFTER INSERT ON events BEGIN "
     "UPDATE open_proof_ranges SET revision=hex(randomblob(16)) "
@@ -49,6 +49,31 @@ _TRIGGERS[_COLLISION] = (
     "OR EXISTS(SELECT 1 FROM events WHERE id=NEW.id OR rowid=NEW.rowid) BEGIN "
     "UPDATE open_proof_epoch SET revision=hex(randomblob(16)) WHERE id=1; END"
 )
+
+
+# An event backing another projection may have consumers outside its own
+# partition. Moves and changes to unique keys can also silently displace a
+# different source via UPDATE OR REPLACE, so fence those globally.
+_GLOBAL_OLD = (
+    "typeof(OLD.partition_key)!='text' OR length(OLD.partition_key)!=64 "
+    "OR OLD.partition_key GLOB '*[^a-f0-9]*' "
+    "OR EXISTS(SELECT 1 FROM claim_sources WHERE event_id=OLD.id) "
+    "OR EXISTS(SELECT 1 FROM admission_records WHERE event_id=OLD.id)"
+    " OR EXISTS(SELECT 1 FROM admission_source_refs WHERE source_id=OLD.id)"
+)
+_MOVED = " OR ".join(f"OLD.{col} IS NOT NEW.{col}" for col in (
+    "id", "rowid", "idempotency_key", "partition_key", "tenant_id", "namespace",
+    "user_id", "agent_id", "workspace_id", "session_id",
+))
+for _op, _fallback in (("DELETE", _GLOBAL_OLD), ("UPDATE", f"{_GLOBAL_OLD} OR {_MOVED}")):
+    _name = f"open_proof_watch_events_{_op}"
+    _TRIGGERS[_name] = (
+        f"CREATE TRIGGER {_name} AFTER {_op} ON events BEGIN "
+        "UPDATE open_proof_ranges SET revision=hex(randomblob(16)) "
+        "WHERE partition_key=OLD.partition_key; "
+        "UPDATE open_proof_epoch SET revision=hex(randomblob(16)) "
+        f"WHERE id=1 AND ({_fallback}); END"
+    )
 
 
 def _installed(db):
@@ -69,9 +94,10 @@ def _install(repository, keys):
             ((key,) for key in keys),
         )
         installed = _installed(db)
-        if installed.get(_APPEND) == _LEGACY_APPEND:
-            db.execute(f"DROP TRIGGER {_APPEND}")
-            del installed[_APPEND]
+        for name, legacy in _LEGACY_EVENTS.items():
+            if installed.get(name) == legacy:
+                db.execute(f"DROP TRIGGER {name}")
+                del installed[name]
         if any(_TRIGGERS.get(k) != v for k, v in installed.items()):
             raise ValueError("proof_trigger_mismatch")
         if installed != _TRIGGERS:
