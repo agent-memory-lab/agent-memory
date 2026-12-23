@@ -433,7 +433,7 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                 trials.append(trace.trial)
         pins = frozenset(t.revision_sha256 for t in trials)
         skill = distill(tuple(trials), target_tool=SEGMENTED, authorized=pins)
-        results = []
+        results, costs = [], []
         # Include schema drift in both directions, and a genuinely missing key.
         for family, field, alias, stored in (
             ("parcel", "identifier", "code", "code"),
@@ -452,13 +452,45 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                     await m.remember(stored + " = Emerald")
                 opts = dict(query=family, field=field, alias=alias, skill=skill,
                             enabled_sha256=skill.fingerprint)
-                arms = await replay_alias_routes(m, cohort, family, authorized=pins, **opts)
+                arms = await replay_alias_routes(m, cohort, family, authorized=pins, include_joint=True, **opts)
                 assert all(t.searches == 2 and t.wire_bytes <= 512 and t.peak_bytes <= 256 for t in arms)
                 results.append(tuple(int(t.recovered) for t in arms))
+                costs.append([(t.searches, t.calls, t.wire_bytes) for t in arms])
                 if family == "parcel":
                     revoked = await replay_alias_routes(m, cohort, family,
                                                         authorized=pins - {pin("rail")}, **opts)
                     assert revoked[2] == revoked[0]
-        print("canonical, alias, learned", results)
-        assert results == [(0, 1, 1)]*2 + [(1, 0, 1)]*2 + [(1, 0, 0), (0, 1, 0), (0, 0, 0)]
+        print("canonical, alias, learned, joint", results)
+        print("searches/calls/bytes", [tuple(map(sum, zip(*arm))) for arm in zip(*costs)])
+        assert [x[:3] for x in results] == [(0, 1, 1)]*2 + [(1, 0, 1)]*2 + [(1, 0, 0), (0, 1, 0), (0, 0, 0)]
+        assert [x[-1] for x in results] == [1, 1, 1, 1, 1, 1, 0]
+    asyncio.run(run())
+
+
+def test_joint_conflict(tmp_path):
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        for case, a, b in (("clash", "Amber", "Green"), ("same", "Amber", "Amber"),
+                           ("early", "Dispatch", "Red")):
+            scope = MemoryScope("fixture", user_id=case, session_id="one")
+            cohort = Cohort(case, case, SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (case + ".db"), scope=scope) as m:
+                await m.remember("Dispatch briefing.")
+                await m.remember("identifier = " + a)
+                await m.remember("code = " + b)
+                options = dict(query="dispatch", field="identifier", alias="code", joint_lookup=True)
+                trace = await capture_native(m, cohort, case, **options)
+                if case == "early":
+                    prior = await capture_native(m, cohort, case, **{**options, "joint_lookup": False})
+                    assert prior.recovered and prior.searches == 1
+                assert trace.recovered == (a == b)
+                assert trace.searches == 2 and trace.peak_bytes <= 256 and trace.wire_bytes <= 512
+                with pytest.raises(ValueError, match="evaluation only"):
+                    await capture_native(m, cohort, case, training_revision=pin(case), **options)
+                with pytest.raises(ValueError, match="evaluation only"):
+                    await capture_native(m, cohort, case, prefer_alias=True, **options)
+                with pytest.raises(ValueError, match="evaluation only"):
+                    await capture_native(m, cohort, case, query="dispatch", field="identifier",
+                                         joint_lookup=True)
     asyncio.run(run())

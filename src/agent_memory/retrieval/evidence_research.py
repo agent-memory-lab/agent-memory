@@ -227,7 +227,7 @@ class _Session:
 
 def _reserve_waves(
     contract, backend, *, planner=False, temporal_resolver=False, reader_model_calls=1,
-    verify_day_join=False,
+    verify_day_join=False, journal=False,
 ):
     """Only open, current, native-only evidence acquisition is eligible.
 
@@ -246,7 +246,11 @@ def _reserve_waves(
         and query.valid_at is None and query.known_at is None
         and not query.include_current_state
         and limits.max_rounds > 1
-        and limits.max_calls >= 7 + 2 * int(planner) + temporal_calls + int(verify_day_join)
+        # Each wave journals acquisition, then delivery journals the candidate.
+        # Do not shrink the initial search if a second read cannot be delivered.
+        and limits.max_calls >= (
+            7 + 3 * int(journal) + 2 * int(planner) + temporal_calls + int(verify_day_join)
+        )
         and limits.max_model_calls >= 2 * reader_model_calls + int(planner)
         and query.token_budget >= 128 and query.limit >= 2
         and limits.max_evidence_items >= 2
@@ -455,6 +459,7 @@ class EvidenceResearchLoop:
                 contract, self.backend, planner=self.planner is not None,
                 temporal_resolver=self.temporal_resolver is not None,
                 reader_model_calls=reader_model_calls, verify_day_join=verifier is not None,
+                journal=session.sink is not None,
             )
             if self.reserve_research_budget:
                 session.events.append(ResearchEvent(

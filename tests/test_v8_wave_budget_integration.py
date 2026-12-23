@@ -169,3 +169,44 @@ def test_followup_keeps_room_to_read_and_revalidate(tmp_path, journal, outcome):
                     assert result.reason == "call_budget_exhausted"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("max_calls", [7, 8, 9])
+def test_journal_too_tight_for_two_waves_keeps_full_initial_query(tmp_path, max_calls):
+    """The first read can answer if both rows reach it. A second read cannot fit."""
+    async def run():
+        scope = MemoryScope("v8-journal-floor", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            await memory.remember("Cobalt owner is Mei.")
+            await memory.remember("Cobalt office is Oslo.")
+            limits = ResearchLimits(max_calls=max_calls, max_model_calls=0, max_evidence_items=2)
+            contract = QueryContract(
+                MemoryQuery(scope, "Cobalt", limit=2, token_budget=256, include_current_state=False),
+                (EvidenceRequirement("owner", "Cobalt owner"),
+                 EvidenceRequirement("office", "Cobalt office")), limits=limits,
+            )
+            backend = SQLiteResearchBackend.from_memory(memory)
+            entries, inputs = [], []
+
+            async def journal(event):
+                entries.append(event.action)
+
+            async def reader(c, records, allowance):
+                inputs.append(len(records))
+                uses = []
+                for rid, needle in (("owner", "Mei"), ("office", "Oslo")):
+                    keys = tuple(r.key for r in records if needle in r.text)
+                    if keys:
+                        uses.append(EvidenceUse(rid, keys))
+                return ReaderAssessment("Mei in Oslo" if len(uses) == 2 else "", tuple(uses))
+
+            result = await EvidenceResearchLoop(
+                backend, reader, reserve_research_budget=True, reader_model_calls=0,
+                decision_sink=journal,
+            ).answer(contract)
+            assert result.status == "answered", (result.reason, inputs)
+            assert result.answer == "Mei in Oslo" and inputs == [2]
+            assert result.calls == 6 and len(entries) == 2
+            assert result.model_calls == 0 and result.model_call_reservations == 0
+
+    asyncio.run(run())

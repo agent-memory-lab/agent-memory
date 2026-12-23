@@ -131,11 +131,15 @@ def _field_values(records, field):
 
 
 async def capture_native(memory, cohort, case_id, *, query, field, training_revision=None,
-                         one_shot=False, alias=None, prefer_alias=False):
+                         one_shot=False, alias=None, prefer_alias=False, joint_lookup=False):
     """Freeze the stop-after-one baseline before observing follow-up outcomes.
 
     A missing training pin selects evaluation only. Interrupted runs are not
     evidence of action failure. A fully executed but fruitless search is.
+    With host-approved synonyms and uncertain naming, joint_lookup replaces
+    the learned route with one joint lexical follow-up. A single visible
+    spelling in round one cannot establish that the other is consistent.
+    A bounded retrieval cannot certify global absence of conflicting rows.
     """
     if type(cohort) is not Cohort or memory.scope.user_id != cohort.user_id:
         raise ValueError("cohort does not own the memory scope")
@@ -148,6 +152,10 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         raise ValueError("single canonical field required")
     if type(prefer_alias) is not bool or (prefer_alias and alias is None):
         raise ValueError("alias route requires a declared equivalent field")
+    if type(joint_lookup) is not bool or (joint_lookup and (
+        alias is None or prefer_alias or training_revision is not None or one_shot
+    )):
+        raise ValueError("joint lookup requires two approved names and evaluation only")
     if alias is not None:
         _text(alias, "host-approved alias")
         if (alias.strip() != alias or alias in (field, query) or query == field
@@ -156,10 +164,16 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     if training_revision is not None:
         _hash(training_revision, "approved training revision")
     segmented = cohort.tool_version == SEGMENTED
+    lookup = alias if prefer_alias else field
+    if joint_lookup:
+        # A single lexical query. No additional retrieval or per-key budget.
+        lookup = f"{field} {alias}"
+        if lookup == query:
+            raise ValueError("joint lookup repeats initial query")
     contract = QueryContract(
         MemoryQuery(memory.scope, query, limit=4, token_budget=512 if segmented else 256,
                     include_current_state=False),
-        (EvidenceRequirement("field", alias if prefer_alias else field),),
+        (EvidenceRequirement("field", lookup),),
         limits=ResearchLimits(max_rounds=1 if one_shot else 2, max_evidence_items=8,
                               max_model_calls=0),
     )
@@ -189,6 +203,10 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
                 choices = ("canonical", "alias") if not values else ("stop",)
             first = Observation(cohort, case_id, prefix, state, choices,
                                 "canonical" if "canonical" in choices else "stop")
+        # A first-round match alone must not conceal a visible counterclaim.
+        # No progress on recheck remains an abstention, never a stale answer.
+        if joint_lookup and len(backend.bundles) == 1:
+            return ReaderAssessment(gaps=(EvidenceGap("field"),))
         if len(values) == 1:
             keys = next(iter(values.values()))
             return ReaderAssessment("field located", (EvidenceUse("field", tuple(keys)),))
@@ -286,15 +304,17 @@ async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
 
 
 async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
-                              skill, enabled_sha256, authorized):
+                              skill, enabled_sha256, authorized, include_joint=False):
     """Offline paired replay on a frozen snapshot, with trusted synonymous keys.
 
     The first search of the canonical arm supplies the decision prefix. Neither
     the outcome nor costs are passed to choose. Every arm pays for its own
-    searches. A changed prefix invalidates this comparison.
+    searches. A changed prefix invalidates this comparison. Opt in to the
+    fourth, deterministic route before observing any outcomes. This route
+    depends only on host-approved equivalent keys, never training records.
     """
     from .v8_skill_replay import Skill
-    if (type(skill) is not Skill or skill.target_tool != SEGMENTED
+    if (type(include_joint) is not bool or type(skill) is not Skill or skill.target_tool != SEGMENTED
             or cohort.tool_version != SEGMENTED or not skill.exposures
             or any(c.tool_version != NATIVE for c in skill.exposures)):
         raise ValueError("native to segmented comparison required")
@@ -305,4 +325,9 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     alternate = await capture_native(memory, cohort, case_id, prefer_alias=True, **options)
     if not canonical.observation == learned.observation == alternate.observation:
         raise ValueError("alias experiment prefix drift")
+    if include_joint:
+        joint = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
+        if joint.observation != canonical.observation:
+            raise ValueError("joint experiment prefix drift")
+        return canonical, alternate, learned, joint
     return canonical, alternate, learned
