@@ -44,8 +44,8 @@ class SQLiteCensusReceiptInbox:
         self._scope = scope
         self._recipient = recipient
         self._live_read = live_read
-        # Version one had no independent checkpoint. Do not auto-upgrade it.
-        self._store_binding = digest(("census-receiver-store/2", authority_id,
+        # Earlier stores have no per-request witness. Never rebuild it from a restore.
+        self._store_binding = digest(("census-receiver-store/3", authority_id,
                                       scope.partition_key(), recipient, generation))
 
     def provision_new(self):
@@ -69,6 +69,8 @@ class SQLiteCensusReceiptInbox:
                     db.execute(f"INSERT INTO {schema}.census_receiver_store VALUES(1,?,0,?)",
                                (self._store_binding, nonce))
                 db.execute("CREATE TABLE main.census_receiver_receipts ("
+                           "request_key TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+                db.execute("CREATE TABLE witness.census_receiver_pins ("
                            "request_key TEXT PRIMARY KEY, binding TEXT NOT NULL)")
                 db.commit()
             except BaseException:
@@ -127,24 +129,31 @@ class SQLiteCensusReceiptInbox:
             raise PermissionError("census_receipt_unavailable")
         return value
 
+    @staticmethod
+    def _checked_receipt(db, key):
+        # A table-only restore can leave both store headers current. Check
+        # the independent request pin even for a purported first acceptance.
+        row = db.execute("SELECT binding FROM main.census_receiver_receipts "
+                         "WHERE request_key=?", (key,)).fetchone()
+        pin = db.execute("SELECT binding FROM witness.census_receiver_pins "
+                         "WHERE request_key=?", (key,)).fetchone()
+        if row != pin:
+            raise PermissionError("census_receipt_unavailable")
+        return row
+
     def _record(self, key, proof):
         # A fresh connection per operation also supports independent processes.
         with self._connect_existing("rw") as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 self._verify_store(db)
-                row = db.execute(
-                    "SELECT binding FROM main.census_receiver_receipts WHERE request_key=?",
-                    (key,),
-                ).fetchone()
+                row = self._checked_receipt(db, key)
                 if row is not None and row[0] != proof:
                     raise PermissionError("census_receipt_unavailable")
                 status = "already_accepted"
                 if row is None:
-                    inserted = db.execute("INSERT INTO main.census_receiver_receipts VALUES(?,?)",
-                                          (key, proof))
-                    if inserted.rowcount != 1:
-                        raise PermissionError("census_receipt_unavailable")
+                    db.execute("INSERT INTO main.census_receiver_receipts VALUES(?,?)", (key, proof))
+                    db.execute("INSERT INTO witness.census_receiver_pins VALUES(?,?)", (key, proof))
                     nonce = token_hex(32)
                     for schema in ("main", "witness"):
                         updated = db.execute(f"UPDATE {schema}.census_receiver_store "
@@ -153,6 +162,8 @@ class SQLiteCensusReceiptInbox:
                         if updated.rowcount != 1:
                             raise PermissionError("census_receipt_unavailable")
                     self._verify_store(db)
+                    if self._checked_receipt(db, key) != (proof,):
+                        raise PermissionError("census_receipt_unavailable")
                     status = "accepted"
                 db.commit()
                 return status
@@ -165,8 +176,7 @@ class SQLiteCensusReceiptInbox:
         with self._connect_existing("ro") as db:
             db.execute("BEGIN")
             self._verify_store(db)
-            row = db.execute("SELECT binding FROM main.census_receiver_receipts "
-                             "WHERE request_key=?", (key,)).fetchone()
+            row = self._checked_receipt(db, key)
         if row is None:
             raise PermissionError("census_receipt_unavailable")
         return row[0]

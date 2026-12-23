@@ -307,3 +307,49 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         for method in (self.inbox.accept, self.inbox.read):
             with self.assertRaises(PermissionError):
                 await method(*self.args)
+
+    async def test_partial_receiver_restore_cannot_remint_business_receipt(self):
+        await self.inbox.accept(*self.args)
+        # Restore just the older receipt table, leaving the generation intact.
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            db.execute("DELETE FROM census_receiver_receipts")
+            db.commit()
+        reopened = self._inbox()
+        with self.assertRaises(PermissionError):
+            await reopened.accept(*self.args)
+        self.assertEqual(self._rows(), [])
+
+    async def test_changed_request_key_cannot_escape_checkpoint(self):
+        await self.inbox.accept(*self.args)
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            db.execute("UPDATE census_receiver_receipts SET request_key=?", ("a"*64,))
+            db.commit()
+        with self.assertRaises(PermissionError):
+            await self._inbox().accept(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_missing_host_pin_blocks_read_and_retry(self):
+        await self.inbox.accept(*self.args)
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("DELETE FROM census_receiver_pins")
+            db.commit()
+        reopened = self._inbox()
+        for method in (reopened.read, reopened.accept):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_silently_skipped_pin_rolls_back_both_headers_and_receipt(self):
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("CREATE TRIGGER skip BEFORE INSERT ON census_receiver_pins "
+                       "BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(PermissionError):
+            await self.inbox.accept(*self.args)
+        self.assertEqual(self._rows(), [])
+        for name in ("host-checkpoint.db", "receiver.db"):
+            with closing(sqlite3.connect(self.home / name)) as db:
+                self.assertEqual(db.execute("SELECT sequence FROM census_receiver_store").fetchall(),
+                                 [(0,)])
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("DROP TRIGGER skip")
+        self.assertEqual(await self.inbox.accept(*self.args), "accepted")
