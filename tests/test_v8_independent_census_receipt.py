@@ -75,6 +75,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
 
     def _inbox(self, live_read=None, generation="receiver-generation-1"):
         return SQLiteCensusReceiptInbox(self.home / "receiver.db",
+            checkpoint_path=self.home / "host-checkpoint.db",
             authority_id="trusted-sender", scope=self.scope,
             recipient=ROUTE.recipient, generation=generation,
             live_read=live_read or self.sender.read)
@@ -221,3 +222,88 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 await method(*fresh)
         self.assertEqual(self._rows(), original)
+
+    def _backup(self, source, target):
+        with closing(sqlite3.connect(self.home / source)) as src, closing(
+                sqlite3.connect(self.home / target)) as dst:
+            src.backup(dst)
+
+    async def test_receiver_rollback_blocks_fresh_accept_and_read_until_recovered(self):
+        self._backup("receiver.db", "empty.db")
+        await self.inbox.accept(*self.args)
+        self._backup("receiver.db", "current.db")
+        self._backup("empty.db", "receiver.db")
+        reopened = self._inbox()
+        for method in (reopened.accept, reopened.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertEqual(self._rows(), [])
+        self._backup("current.db", "receiver.db")
+        self.assertEqual(await reopened.accept(*self.args), "already_accepted")
+        self.assertEqual((await reopened.read(*self.args)).count, 1)
+
+    async def test_stale_or_missing_checkpoint_never_recreated(self):
+        self._backup("host-checkpoint.db", "old-pin.db")
+        await self.inbox.accept(*self.args)
+        self._backup("old-pin.db", "host-checkpoint.db")
+        for missing in (False, True):
+            if missing:
+                (self.home / "host-checkpoint.db").unlink()
+            for method in (self.inbox.accept, self.inbox.read):
+                with self.assertRaises(PermissionError):
+                    await method(*self.args)
+        self.assertFalse((self.home / "host-checkpoint.db").exists())
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_checkpoint_write_failure_rolls_back_receipt(self):
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("CREATE TRIGGER fail BEFORE UPDATE ON census_receiver_store "
+                       "BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable'); END")
+        with self.assertRaises(PermissionError):
+            await self.inbox.accept(*self.args)
+        self.assertEqual(self._rows(), [])
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("DROP TRIGGER fail")
+        self.assertEqual(await self.inbox.accept(*self.args), "accepted")
+
+    async def test_wal_not_silently_enabled_for_multi_file_commit(self):
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        with self.assertRaises(PermissionError):
+            await self.inbox.accept(*self.args)
+        self.assertEqual(self._rows(), [])
+
+    async def test_receiver_restore_during_live_lookup_blocks_ack_and_read(self):
+        self._backup("receiver.db", "empty.db")
+        await self.inbox.accept(*self.args)
+        self._backup("receiver.db", "current.db")
+        calls = 0
+
+        async def restore_during_live(*args):
+            nonlocal calls
+            calls += 1
+            summary = await self.sender.read(*args)
+            if calls >= 2:
+                self._backup("empty.db", "receiver.db")
+            return summary
+
+        inbox = self._inbox(restore_during_live)
+        with self.assertRaises(PermissionError):
+            await inbox.accept(*self.args)
+        self._backup("current.db", "receiver.db")
+        with self.assertRaises(PermissionError):
+            await inbox.read(*self.args)
+
+    async def test_independent_generation_reuse_cannot_swap_equal_height_checkpoint(self):
+        await self.inbox.accept(*self.args)
+        other = SQLiteCensusReceiptInbox(
+            self.home / "other.db", checkpoint_path=self.home / "other-pin.db",
+            authority_id="trusted-sender", scope=self.scope,
+            recipient=ROUTE.recipient, generation="receiver-generation-1",
+            live_read=self.sender.read)
+        other.provision_new()
+        await other.accept(*self.args)
+        self._backup("other-pin.db", "host-checkpoint.db")
+        for method in (self.inbox.accept, self.inbox.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
