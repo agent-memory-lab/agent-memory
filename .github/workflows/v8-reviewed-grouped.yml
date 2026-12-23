@@ -33,3 +33,13 @@ jobs:
           test "$(git -C native-work rev-parse HEAD)" = 7a6b8ab3f5f10fe7e57daa5429510163670dd817
           python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments
           python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe
+      - name: Verify the same complete raw Reader input with pinned Qwen tokenizer
+        env:
+          PYTHONPATH: native-work/src:src
+          V8_QWEN_TOKENIZER: ${{ runner.temp }}/v8-qwen-tokenizer.json
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: tokenizers==0.21.4
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 15000000 https://huggingface.co/Qwen/Qwen3.5-9B/resolve/3770784d47152821ff8b46455b3abc794854235b/tokenizer.json -o "$V8_QWEN_TOKENIZER"
+          echo "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  $V8_QWEN_TOKENIZER" | sha256sum -c -
+          python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe

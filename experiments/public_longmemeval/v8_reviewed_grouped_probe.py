@@ -1,5 +1,8 @@
 """Pinned native grouped-Reader integration; real SQLite, no model inference."""
 import json
+import os
+from hashlib import sha256
+from pathlib import Path
 from unittest import main
 
 from agent_memory.model_execution import ModelRuntime
@@ -17,7 +20,7 @@ class GroupedReviewed(fixtures.Amendments):
         await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
         before = "Atlas meeting room West."
         after = "Atlas meeting room changed to East, except holidays."
-        text = before + " Archived notes." * 70 + " " + after
+        text = before + " Archived notes." * 120 + " " + after
         key = (await self.m.remember(text)).event_id
         whole = SourceEvidence.from_quote(key, text)
         refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
@@ -25,9 +28,22 @@ class GroupedReviewed(fixtures.Amendments):
         baseline = Review(self.scope, whole, (Claim(self.room),))
         sent = []
 
-        def measure(prompt):
-            # Complete rendered bytes, a proxy for integration only.
-            return (len(prompt.encode()) + 3) // 4
+        tokenizer_path = os.environ.get("V8_QWEN_TOKENIZER")
+        if tokenizer_path:
+            from tokenizers import Tokenizer
+            raw = Path(tokenizer_path).read_bytes()
+            self.assertEqual(sha256(raw).hexdigest(),
+                             "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42")
+            tokenizer = Tokenizer.from_str(raw.decode("utf-8"))
+
+            def measure(prompt):
+                # Raw completion contract: count the entire dispatched string.
+                # Chat wrappers or GGUF-specific tokenization need separate parity checks.
+                return len(tokenizer.encode(prompt, add_special_tokens=True).ids)
+        else:
+            def measure(prompt):
+                # Complete rendered bytes, a proxy for integration only.
+                return (len(prompt.encode()) + 3) // 4
 
         async def authorize(*_):
             if when == "grant":
@@ -41,8 +57,9 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertNotIn("Archived notes", prompt)
             if when == "transport":
                 await self.m.forget(memory_ids=(key,), erase=True)
-            return ResearchModelReply("2: East, except holidays.",
-                                      input_tokens=measure(prompt), output_tokens=4)
+            reply = "2: East, except holidays."
+            return ResearchModelReply(reply, input_tokens=measure(prompt),
+                                      output_tokens=measure(reply) if tokenizer_path else 4)
 
         adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda x: len(x.split()))
         binding = ModelBinding(task="reader", endpoint="local", adapter_id="grouped",
@@ -64,8 +81,9 @@ class GroupedReviewed(fixtures.Amendments):
 
         result = await answer_reviewed(
             self.m, self.question, reviews=(review,),
-            budget=preview.input_tokens - 1 if when == "budget" else 256, **kwargs)
-        if when == "normal":
+            budget=(preview.input_tokens - 1 if when == "budget" else
+                    preview.input_tokens if when == "exact" else 256), **kwargs)
+        if when in ("normal", "exact"):
             self.assertEqual(result.status, "proposed")
             self.assertEqual(result.answer, "East, except holidays.")
             self.assertEqual(result.citations, refs)
@@ -76,11 +94,17 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertEqual(result.status,
                              "over_budget" if when == "budget" else "delivery_changed")
             self.assertFalse(result.answer or result.citations or result.reader_citations)
-        self.assertEqual(result.model_calls, int(when in ("normal", "transport")))
+        self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport")))
+        if tokenizer_path:
+            print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
+                  "calls", result.model_calls, "status", result.status, flush=True)
         self.assertEqual(len(sent), result.model_calls)
 
     async def test_native_grouped_normal(self):
         await self.run_grouped("normal")
+
+    async def test_native_grouped_exact_boundary(self):
+        await self.run_grouped("exact")
 
     async def test_native_grouped_budget(self):
         await self.run_grouped("budget")
