@@ -1,0 +1,52 @@
+import unittest
+from types import SimpleNamespace
+from experiments.public_longmemeval.v8_temporal_hint_qa import evidence, prompts
+
+class TemporalHintTests(unittest.TestCase):
+    def setUp(self):
+        self.text = "user: I finished yesterday. I start tomorrow."
+        self.source = {"s":SimpleNamespace(text=self.text,occurred_at="2026-12-23T09:00:00+08:00")}
+        self.q = {"question":"When?", "question_date":"2026-12-24"}
+        self.spans = [["s",0,len(self.text)]]
+
+    def test_exact_source_retained_and_conditional_metadata(self):
+        original,_ = evidence(self.spans,self.source)
+        hinted,n = evidence(self.spans,self.source,True)
+        self.assertEqual(hinted[0][:3],original[0])
+        self.assertEqual(n,2)
+        self.assertEqual(hinted[0][3]["if_session_day_is_reference"],
+                         [["yesterday","2026-12-22"],["tomorrow","2026-12-24"]])
+
+    def test_fragment_does_not_add_hidden_hints(self):
+        end=self.text.index(" I start")
+        hinted,n=evidence([["s",0,end]],self.source,True)
+        self.assertEqual(n,1)
+        self.assertEqual(hinted[0][3]["if_session_day_is_reference"][0][0],"yesterday")
+
+    def test_partial_phrase_not_extracted(self):
+        end=self.text.index("yesterday")+3
+        hinted,n=evidence([["s",0,end]],self.source,True)
+        self.assertEqual(n,0)
+        self.assertEqual(len(hinted[0]),3)
+
+    def test_budget_fallback_never_crops(self):
+        base,new,mode,n=prompts(self.q,self.spans,self.source,
+                                lambda q,d,e:repr(e),
+                                lambda s:257 if "if_session_day" in s else 200)
+        self.assertEqual(mode,"hint_over_budget")
+        self.assertIsNone(new)
+        self.assertIn(self.text,base)
+        self.assertEqual(n,2)
+
+    def test_no_hint_no_second_model_call(self):
+        end=self.text.index("yesterday")
+        _,new,mode,n=prompts(self.q,[["s",0,end]],self.source,
+                             lambda q,d,e:repr(e),lambda s:100)
+        self.assertEqual((new,mode,n),(None,"no_visible_hint",0))
+
+    def test_duplicate_source_rejected(self):
+        with self.assertRaises(ValueError):
+            evidence(self.spans*2,self.source,True)
+
+if __name__=="__main__":
+    unittest.main()
