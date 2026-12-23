@@ -32,6 +32,8 @@ class SQLiteCensusReceiptInbox:
     Restoring the receiver and checkpoint together cannot roll back the anchor
     under this custody assumption. A coordinated rollback of all three stores
     is undetectable; no remote effects or distributed snapshot are covered.
+    First use audits all receipt tables. The host must quiesce serving and
+    discard existing instances (or explicitly audit again) after recovery.
     Never provision as a repair or while restoring.
     """
 
@@ -49,6 +51,7 @@ class SQLiteCensusReceiptInbox:
         self._scope = scope
         self._recipient = recipient
         self._live_read = live_read
+        self._startup_verified = False
         # Earlier stores lack a host anchor. Never rebuild it from a restore.
         self._store_binding = digest(("census-receiver-store/4", authority_id,
                                       scope.partition_key(), recipient, generation))
@@ -119,6 +122,50 @@ class SQLiteCensusReceiptInbox:
                 or type(row[1]) is not int or not 0 <= row[1] < 2**63 - 1
                 or type(row[2]) is not str or not re.fullmatch(r"[0-9a-f]{64}", row[2])):
             raise PermissionError("census_receipt_unavailable")
+        return row[1]
+
+    @staticmethod
+    def _audit_snapshot(db, sequence):
+        # A restore of all receipt tables can preserve matching headers.
+        # Counts must agree with the append-only commit sequence, and every
+        # key and binding must match the independently retained copies.
+        tables = ("main.census_receiver_receipts", "witness.census_receiver_pins",
+                  "anchor.census_receiver_pins")
+        if any(db.execute(f"SELECT count(*) FROM {table}").fetchone() != (sequence,)
+               for table in tables):
+            raise PermissionError("census_receipt_unavailable")
+        if db.execute(
+            "SELECT 1 FROM main.census_receiver_receipts r "
+            "LEFT JOIN witness.census_receiver_pins w ON w.request_key=r.request_key "
+            "LEFT JOIN anchor.census_receiver_pins a ON a.request_key=r.request_key "
+            "WHERE w.binding IS NOT r.binding OR a.binding IS NOT r.binding "
+            "OR typeof(r.request_key)!='text' OR length(r.request_key)!=64 "
+            "OR r.request_key GLOB '*[^a-f0-9]*' "
+            "OR typeof(r.binding)!='text' OR length(r.binding)!=64 "
+            "OR r.binding GLOB '*[^a-f0-9]*' LIMIT 1"
+        ).fetchone() is not None:
+            raise PermissionError("census_receipt_unavailable")
+
+    def _verify_startup(self, db):
+        sequence = self._verify_store(db)
+        if not self._startup_verified:
+            self._audit_snapshot(db, sequence)
+
+    def audit_recovery(self):
+        """Audit a quiescent restore before serving, without repairing any store.
+
+        This is a linear integrity check, not an external monotonic authority.
+        Coordinated equal-size replacement or full rollback of all copies
+        remains outside the custody guarantee. Do not run restore concurrently
+        with service. A failed audit leaves this instance requiring re-audit.
+        """
+        self._startup_verified = False
+        with self._connect_existing("ro") as db:
+            db.execute("BEGIN")
+            sequence = self._verify_store(db)
+            self._audit_snapshot(db, sequence)
+        self._startup_verified = True
+        return sequence
 
     def _key(self, contract, route):
         if (type(route) is not CensusRoute or route.recipient != self._recipient
@@ -156,7 +203,7 @@ class SQLiteCensusReceiptInbox:
         with self._connect_existing("rw") as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                self._verify_store(db)
+                self._verify_startup(db)
                 row = self._checked_receipt(db, key)
                 if row is not None and row[0] != proof:
                     raise PermissionError("census_receipt_unavailable")
@@ -178,6 +225,7 @@ class SQLiteCensusReceiptInbox:
                         raise PermissionError("census_receipt_unavailable")
                     status = "accepted"
                 db.commit()
+                self._startup_verified = True
                 return status
             except BaseException:
                 db.rollback()
@@ -187,8 +235,9 @@ class SQLiteCensusReceiptInbox:
         # A read must not create or recreate a missing receiver database.
         with self._connect_existing("ro") as db:
             db.execute("BEGIN")
-            self._verify_store(db)
+            self._verify_startup(db)
             row = self._checked_receipt(db, key)
+        self._startup_verified = True
         if row is None:
             raise PermissionError("census_receipt_unavailable")
         return row[0]

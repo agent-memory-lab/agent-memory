@@ -542,3 +542,45 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 await operation(*self.args)
         self.assertFalse(anchor.exists())
         self.assertEqual(len(self._rows()), 1)
+
+    async def test_three_table_partial_restore_rejects_reopened_accept(self):
+        await self.inbox.accept(*self.args)
+        for path, table in (("receiver.db", "census_receiver_receipts"),
+                            ("host-checkpoint.db", "census_receiver_pins"),
+                            ("host/anchor.db", "census_receiver_pins")):
+            with closing(sqlite3.connect(self.home / path)) as db:
+                db.execute(f"DELETE FROM {table}")
+                db.commit()
+        reopened = self._inbox()
+        for method in (reopened.accept, reopened.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertEqual(self._rows(), [])
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await self.inbox.accept(*self.args)
+
+    async def test_recovery_audit_checks_unrelated_key_not_just_requested_receipt(self):
+        await self.inbox.accept(*self.args)
+        self.assertEqual(self.inbox.audit_recovery(), 1)
+        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+            db.execute("UPDATE census_receiver_pins SET request_key=?", ("f"*64,))
+            db.commit()
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await self._inbox().accept(*self.args)
+
+    async def test_recovery_audit_rechecks_after_restoring_consistent_tables(self):
+        self.assertEqual(self.inbox.audit_recovery(), 0)
+        await self.inbox.accept(*self.args)
+        self._backup("receiver.db", "current.db")
+        with closing(sqlite3.connect(self.home / "receiver.db")) as db:
+            db.execute("DELETE FROM census_receiver_receipts")
+            db.commit()
+        with self.assertRaises(PermissionError):
+            self.inbox.audit_recovery()
+        self._backup("current.db", "receiver.db")
+        self.assertEqual(self.inbox.audit_recovery(), 1)
+        self.assertEqual(await self.inbox.accept(*self.args), "already_accepted")
