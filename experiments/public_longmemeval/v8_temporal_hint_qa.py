@@ -24,10 +24,13 @@ ARMS = ("original", "conditional")
 
 def project(prepared, data):
     full = hist.project(prepared, data)
-    ids = {("case-" + stable(r["question_id"])[:24]) for r in
-           json.loads(data.read_text()) if r["question_type"] == "temporal-reasoning"
-           and "_abs" not in r["question_id"]}
-    selected = {k:v for k,v in full["gold"].items() if k in ids}
+    selected = {}
+    for raw in json.loads(data.read_text()):
+        key = "case-" + stable(raw["question_id"])[:24]
+        if key not in full["gold"]:
+            continue
+        if raw["question_type"] == "temporal-reasoning" and "_abs" not in raw["question_id"]:
+            selected[key] = full["gold"][key]
     if len(selected) != N or any(not v for v in selected.values()):
         raise ValueError("fixed temporal cohort drift")
     return dict(schema=SCHEMA, pins=full["pins"], gold=selected)
@@ -99,6 +102,27 @@ def validate(rows, usage):
         raise ValueError("actual meter drift")
 
 
+def plan_pair(q, source, ids, render, count):
+    """Plan identical original intervals for both arms, including overflow fallback."""
+    spans = oracle_spans(source,ids)
+    try:
+        full = frag.packet(q,spans,source)
+    except ValueError as exc:
+        if str(exc) != "reserved control token in prompt":
+            raise
+        full = None
+    if full is None or count(full)>INPUT:
+        spans,full,_ = fragment.select(q["question"],ids,source,lambda s:frag.packet(q,s,source),count)
+    if full is None:
+        base,new,mode,hints = None,None,"no_packet",0
+        spans = []
+    else:
+        base,new,mode,hints = prompts(q,spans,source,render,count)
+        if base != full or {s[0] for s in spans} != set(ids):
+            raise ValueError("source-complete original packet drift")
+    return spans,base,new,mode,hints
+
+
 def generate(prepared, model, gold_path, gold_sha):
     qa,_,turns = reader_dependencies()
     gold = load_sealed(gold_path,gold_sha)
@@ -112,22 +136,7 @@ def generate(prepared, model, gold_path, gold_sha):
         if key not in gold["gold"]:
             continue
         source,ids = turns(rec),gold["gold"][key]
-        spans = oracle_spans(source,ids)
-        try:
-            full = frag.packet(q,spans,source)
-        except ValueError as exc:
-            if str(exc) != "reserved control token in prompt":
-                raise
-            full = None
-        if full is None or count(full)>INPUT:
-            spans,full,_ = fragment.select(q,ids,source,lambda s:frag.packet(q,s,source),count)
-        if full is None:
-            base,new,mode,hints = None,None,"no_packet",0
-            spans = []
-        else:
-            base,new,mode,hints = prompts(q,spans,source,qa.render,count)
-            if base != full or {s[0] for s in spans} != set(ids):
-                raise ValueError("source-complete original packet drift")
+        spans,base,new,mode,hints = plan_pair(q,source,ids,qa.render,count)
         original = read_one(base,spans,count,predict,blocked="no_packet")
         conditional = read_one(new,spans,count,predict,blocked="no_packet") if new else dict(original)
         rows.append(dict(case_id=key,spans=spans,hints=hints,intervention=mode,

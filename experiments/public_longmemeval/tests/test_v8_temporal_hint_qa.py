@@ -1,6 +1,11 @@
 import unittest
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from types import SimpleNamespace
-from experiments.public_longmemeval.v8_temporal_hint_qa import evidence, prompts
+from experiments.public_longmemeval import v8_temporal_hint_qa as temporal
+from experiments.public_longmemeval.v8_temporal_hint_qa import evidence, prompts, plan_pair, project
 
 class TemporalHintTests(unittest.TestCase):
     def setUp(self):
@@ -47,6 +52,34 @@ class TemporalHintTests(unittest.TestCase):
     def test_duplicate_source_rejected(self):
         with self.assertRaises(ValueError):
             evidence(self.spans*2,self.source,True)
+
+    def test_overflow_uses_real_fragment_selector_with_question_text(self):
+        # Exercise the actual selection path that failed in the cloud run.
+        raw = "user: I finished yesterday. " + "unrelated " * 100 + "."
+        source = {"s":SimpleNamespace(text=raw,occurred_at=self.source["s"].occurred_at)}
+        render = lambda q,d,e:repr(e)
+        qa = SimpleNamespace(render=render)
+        with patch.object(temporal.frag, "reader_dependencies", return_value=(qa,None,None)):
+            spans,base,new,mode,n = plan_pair(
+                {"question":"When did I finish yesterday?", "question_date":"2026-12-24"},
+                source,["s"],render,len)
+        self.assertEqual(len(spans),1)
+        self.assertLess(spans[0][2],len(raw))
+        self.assertLessEqual(len(base),256)
+        self.assertEqual(mode,"paired")
+        self.assertEqual(n,1)
+        self.assertIn("yesterday",base)
+        self.assertIn("2026-12-22",new)
+
+    def test_projection_skips_non_development_metadata(self):
+        # A non-dev row lacks category deliberately: it must never be inspected.
+        key = "case-" + temporal.stable("dev")[:24]
+        with TemporaryDirectory() as d:
+            data = Path(d)/"data.json"
+            data.write_text(json.dumps([{"question_id":"holdout"},
+                {"question_id":"dev","question_type":"temporal-reasoning"}]))
+            with patch.object(temporal.hist,"project",return_value={"pins":{},"gold":{key:["s"]}}), patch.object(temporal,"N",1):
+                self.assertEqual(project(None,data)["gold"],{key:["s"]})
 
 if __name__=="__main__":
     unittest.main()
