@@ -1,0 +1,128 @@
+"""Experimental reviewed-span transport, not discovery or a production reader.
+
+The host supplies a fresh scoped snapshot and reviewed all-of obligations.
+The counter measures the complete Reader input, including its template.
+A covered packet establishes interval coverage only, never semantic truth.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import re
+
+_CONTROL = re.compile(r"<\|[^<>]+\|>|</?think>", re.I)
+
+
+@dataclass(frozen=True)
+class Source:
+    revision: str
+    date: str
+    role: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Fragment:
+    source: str
+    revision: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Citation:
+    fragment: Fragment
+    date: str
+    role: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class Packet:
+    status: str
+    prompt: str | None = None
+    tokens: int | None = None
+    citations: tuple[Citation, ...] = ()
+
+
+def _checked(ref, live):
+    if type(ref) is not Fragment:
+        raise ValueError("invalid fragment")
+    src = live.get(ref.source)
+    if (type(src) is not Source or not src.revision or src.revision != ref.revision
+            or type(src.text) is not str or type(src.date) is not str or not src.date
+            or src.role not in ("user", "assistant", "system", "tool")
+            or type(ref.start) is not int or type(ref.end) is not int
+            or not 0 <= ref.start < ref.end <= len(src.text)):
+        raise ValueError("invalid or stale fragment")
+    return src, src.text[ref.start:ref.end]
+
+
+def build_packet(question, date, selected, required, live, count, *, cap=256):
+    """Use distinct integer fragment handles even for identical repeated text.
+
+    Cross-source order is the supplied selection order; within each source
+    order by original coordinates. Date and role are carried once per source.
+    No search is performed; use the existing exact selector to find alternatives.
+    """
+    if type(cap) is not int or not 1 <= cap <= 256:
+        raise ValueError("invalid cap")
+    if not isinstance(question, str) or not question or not isinstance(date, str) or not date:
+        raise ValueError("invalid question/date")
+    selected, required = tuple(selected), tuple(required)
+    if len(selected) > 16 or len(required) > 16:
+        raise ValueError("unbounded fragments")
+    if not required:
+        return Packet("unreviewed")
+    for ref in (*selected, *required):
+        _checked(ref, live)
+    if any(not any(s.source == r.source and s.revision == r.revision
+                   and s.start <= r.start and r.end <= s.end for s in selected)
+           for r in required):
+        return Packet("missing_premise")
+    groups = {}
+    for ref in selected:
+        groups.setdefault(ref.source, []).append(ref)
+    evidence, citations = [], []
+    for refs in groups.values():
+        refs.sort(key=lambda r: (r.start, r.end))
+        if any(a.end > b.start for a, b in zip(refs, refs[1:])):
+            raise ValueError("overlapping or duplicate fragments")
+        fragments = []
+        for ref in refs:
+            src, text = _checked(ref, live)
+            if _CONTROL.search(text):
+                return Packet("unsafe_input")
+            citations.append(Citation(ref, src.date, src.role, sha256(text.encode()).hexdigest()))
+            fragments.append([len(citations), text])
+        evidence.append([src.date, src.role, fragments])
+    prompt = json.dumps({"q": question, "date": date, "e": evidence}, ensure_ascii=False,
+                        separators=(",", ":"))
+    if _CONTROL.search(prompt):
+        return Packet("unsafe_input")
+    tokens = count(prompt)
+    if type(tokens) is not int or tokens <= 0:
+        raise ValueError("invalid full-input count")
+    if tokens > cap:
+        return Packet("over_budget", tokens=tokens)
+    return Packet("covered", prompt, tokens, tuple(citations))
+
+
+def resolve_citations(packet, handles, live):
+    """Resolve only the cited fragments, against a refreshed host snapshot.
+
+    This is not a guard against a newly inserted counterclaim: the caller must
+    revalidate the candidate snapshot and authorization around Reader I/O.
+    """
+    if packet.status != "covered":
+        raise ValueError("packet not covered")
+    for c in packet.citations:
+        src, text = _checked(c.fragment, live)
+        if (src.date, src.role, sha256(text.encode()).hexdigest()) != (c.date, c.role, c.digest):
+            raise ValueError("changed source metadata or text")
+    seen, out = set(), []
+    for handle in handles:
+        if type(handle) is not int or not 1 <= handle <= len(packet.citations) or handle in seen:
+            raise ValueError("invalid citation handle")
+        seen.add(handle)
+        out.append(packet.citations[handle - 1].fragment)
+    return tuple(out)

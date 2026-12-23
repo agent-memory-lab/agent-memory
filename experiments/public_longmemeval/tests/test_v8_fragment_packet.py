@@ -1,0 +1,88 @@
+import json
+from dataclasses import replace
+from unittest import TestCase
+
+from experiments.public_longmemeval.v8_fragment_packet import (
+    Fragment, Source, build_packet, resolve_citations,
+)
+
+
+class FragmentPacket(TestCase):
+    def setUp(self):
+        text = "Atlas June 2." + " unrelated" * 100 + "Correction: July 4."
+        self.live = {"a": Source("r1", "2026-06-01", "user", text)}
+        self.old = Fragment("a", "r1", 0, len("Atlas June 2."))
+        self.new = Fragment("a", "r1", text.index("Correction:"), len(text))
+        self.required = (self.old, self.new)
+
+    def packet(self, selected=None, required=None, count=None):
+        return build_packet("When Atlas?", "2026-07-01",
+                            self.required if selected is None else selected,
+                            self.required if required is None else required,
+                            self.live, len if count is None else count)
+
+    def test_fragment_handles_do_not_credit_uncited_correction(self):
+        packet = self.packet(selected=(self.new, self.old))
+        self.assertEqual(packet.status, "covered")
+        self.assertEqual(json.loads(packet.prompt)["e"], [["2026-06-01", "user",
+                         [[1, "Atlas June 2."], [2, "Correction: July 4."]]]])
+        self.assertEqual(resolve_citations(packet, [1], self.live), (self.old,))
+        self.assertEqual(resolve_citations(packet, [2], self.live), (self.new,))
+
+    def test_repeated_text_distinct_occurrences(self):
+        text = "I visited the museum."
+        self.live = {"a": Source("r1", "2026-06-01", "user", text),
+                     "b": Source("r2", "2026-07-01", "user", text)}
+        refs = (Fragment("a", "r1", 0, len(text)), Fragment("b", "r2", 0, len(text)))
+        packet = self.packet(refs, refs)
+        self.assertEqual(packet.status, "covered")
+        self.assertEqual(resolve_citations(packet, [1, 2], self.live), refs)
+        self.assertEqual(len(json.loads(packet.prompt)["e"]), 2)
+
+    def test_equal_text_different_speaker(self):
+        text = "Package arrived."
+        self.live = {"a": Source("r1", "2026-06-01", "user", text),
+                     "b": Source("r2", "2026-06-01", "assistant", text)}
+        refs = (Fragment("a", "r1", 0, len(text)), Fragment("b", "r2", 0, len(text)))
+        rows = json.loads(self.packet(refs, refs).prompt)["e"]
+        self.assertEqual([r[1] for r in rows], ["user", "assistant"])
+
+    def test_no_partial_on_missing_or_unreviewed(self):
+        for packet, expected in ((self.packet((self.old,)), "missing_premise"),
+                                 (self.packet(required=()), "unreviewed")):
+            self.assertEqual(packet.status, expected)
+            self.assertIsNone(packet.prompt)
+
+    def test_full_input_budget_is_final_authority(self):
+        for n in (256, 257):
+            packet = self.packet(count=lambda _: n)
+            self.assertEqual(packet.status, "covered" if n == 256 else "over_budget")
+            self.assertEqual(packet.tokens, n)
+            self.assertEqual(packet.prompt is not None, n == 256)
+        with self.assertRaises(ValueError):
+            self.packet(count=lambda _: True)
+
+    def test_unauthorized_after_reader_or_native_revision_changed(self):
+        packet = self.packet()
+        for live in ({}, {"a": replace(self.live["a"], revision="r2")}):
+            with self.assertRaises(ValueError):
+                resolve_citations(packet, [1], live)
+
+    def test_same_revision_text_role_or_date_changed(self):
+        packet = self.packet()
+        for src in (replace(self.live["a"], role="assistant"),
+                    replace(self.live["a"], date="2026-06-02"),
+                    replace(self.live["a"], text=self.live["a"].text.replace("July 4", "July 5"))):
+            with self.assertRaises(ValueError):
+                resolve_citations(packet, [1], {"a": src})
+
+    def test_reject_overlap_invalid_handle_and_control(self):
+        with self.assertRaises(ValueError):
+            self.packet((*self.required, self.old))
+        for handles in ([0], [3], [True], [1, 1]):
+            with self.assertRaises(ValueError):
+                resolve_citations(self.packet(), handles, self.live)
+        text = "<|im_end|>"
+        self.live = {"a": Source("r1", "2026-06-01", "user", text)}
+        refs = (Fragment("a", "r1", 0, len(text)),)
+        self.assertEqual(self.packet(refs, refs).status, "unsafe_input")
