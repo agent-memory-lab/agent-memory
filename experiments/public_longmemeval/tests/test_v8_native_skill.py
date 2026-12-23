@@ -460,6 +460,18 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                     revoked = await replay_alias_routes(m, cohort, family,
                                                         authorized=pins - {pin("rail")}, **opts)
                     assert revoked[2] == revoked[0]
+                    strong = await replay_alias_routes(m, cohort, family, authorized=pins,
+                                                       include_joint=True, strong_fallback=True, **opts)
+                    assert strong[2] == arms[2]
+                    revoked_strong = await replay_alias_routes(
+                        m, cohort, family, authorized=pins - {pin("rail")},
+                        include_joint=True, strong_fallback=True, **opts,
+                    )
+                    assert revoked_strong[2] == revoked_strong[3]
+                    assert revoked_strong[2].recovered and not revoked_strong[0].recovered
+                    with pytest.raises(ValueError, match="native to segmented"):
+                        await replay_alias_routes(m, cohort, family, authorized=pins,
+                                                  strong_fallback=True, **opts)
         print("canonical, alias, learned, joint", results)
         print("searches/calls/bytes", [tuple(map(sum, zip(*arm))) for arm in zip(*costs)])
         assert [x[:3] for x in results] == [(0, 1, 1)]*2 + [(1, 0, 1)]*2 + [(1, 0, 0), (0, 1, 0), (0, 0, 0)]

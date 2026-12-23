@@ -317,7 +317,8 @@ async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
 
 
 async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
-                              skill, enabled_sha256, authorized, include_joint=False):
+                              skill, enabled_sha256, authorized, include_joint=False,
+                              strong_fallback=False):
     """Offline paired replay on a frozen snapshot, with trusted synonymous keys.
 
     The first search of the canonical arm supplies the decision prefix. Neither
@@ -325,16 +326,30 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     searches. A changed prefix invalidates this comparison. Opt in to the
     fourth, deterministic route before observing any outcomes. This route
     depends only on host-approved equivalent keys, never training records.
+    With strong_fallback explicitly enabled, missing, revoked or inapplicable
+    learned routes execute that same joint policy independently. A first-hit
+    stop is not a learned route and cannot bypass the joint conflict check.
+    This is still an offline experiment, not a production policy.
     """
     from .v8_skill_replay import Skill
-    if (type(include_joint) is not bool or type(skill) is not Skill or skill.target_tool != SEGMENTED
+    if (type(include_joint) is not bool or type(strong_fallback) is not bool
+            or (strong_fallback and not include_joint)
+            or type(skill) is not Skill or skill.target_tool != SEGMENTED
             or cohort.tool_version != SEGMENTED or not skill.exposures
             or any(c.tool_version != NATIVE for c in skill.exposures)):
         raise ValueError("native to segmented comparison required")
     options = dict(query=query, field=field, alias=alias)
     canonical = await capture_native(memory, cohort, case_id, **options)
-    action = skill.choose(canonical.observation, enabled_sha256=enabled_sha256, authorized=authorized)
-    learned = await capture_native(memory, cohort, case_id, prefer_alias=action == "alias", **options)
+    if strong_fallback:
+        action = skill.propose(canonical.observation, enabled_sha256=enabled_sha256,
+                               authorized=authorized)
+        # No outcome from the control arm is used to choose the action.
+        learned = await capture_native(memory, cohort, case_id, prefer_alias=action == "alias",
+                                       joint_lookup=action not in ("canonical", "alias"), **options)
+    else:
+        action = skill.choose(canonical.observation, enabled_sha256=enabled_sha256,
+                              authorized=authorized)
+        learned = await capture_native(memory, cohort, case_id, prefer_alias=action == "alias", **options)
     alternate = await capture_native(memory, cohort, case_id, prefer_alias=True, **options)
     if not canonical.observation == learned.observation == alternate.observation:
         raise ValueError("alias experiment prefix drift")

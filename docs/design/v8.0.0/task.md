@@ -155,3 +155,8 @@
 ### 2026-12-24 · V8-03 · 多义务语义不可用的逐项回退（待 CI）
 
 在 #80 已通过单事实双库回归的显式回退上，按请求保留真实 semantic_backend_unavailable 且无新证据或覆盖回执的缺口；仅当前开放、全 fact、原生 Guard、无外部 planner/graph/identity/日期验证，且每项合同授权 native 时启用。每次只安排一个仍未满足、未尝试的缺口，先验轮次、调用、模型及传输下界；有其他缺口取得进展时先重新评估，再决定是否回退，避免一条证据已覆盖多义务仍重复查询。保持原始合同、最终 Guard 和总量约束，默认关闭。新增真实 SQLite 六个参数化测试：两项独立、同一证据覆盖两项、同波部分成功、未授权、轮次不足、终验前擦除。复现 python -m pytest -q tests/test_v8_wave_budget_integration.py -k 'actual_unavailable_route or multiple_unavailable_fact_gaps'。当前提交测试尚未运行，真实双库、调用/成本/P95及生产启用另验；未训练、未使用标签或留出集，不启动付费模型。回退本批循环、回归及台账指纹。
+
+
+### 2026-12-24 · V8-10 / V8-20 · 强确定性撤销回退（待 CI）
+
+保留旧 choose 兼容接口与 offline-skill/2 指纹；增加 propose 区分经过指纹、授权、时间、暴露和状态核验的真实学习动作与无适用规则（None）。受控 SQLite 等义字段迁移回放新增显式 strong_fallback，必须同时批准 include_joint；无适用规则、撤销、未知状态或首轮 stop 时独立执行原有强确定性联合查询，不读取对照组结果决定动作，不增加单臂调用或传输上限。旧回放默认行为保持不变。新增 proposal 反例及原七族回放的授权、撤销、未批准联合对照断言。复现 python -m pytest -q experiments/public_longmemeval/tests/test_v8_skill_replay.py experiments/public_longmemeval/tests/test_v8_native_skill.py 。当前 SHA 实际测试、独立迁移净收益、真实成本和 P95 均待验证；无生产默认改动、训练标签、留出访问或付费推理。回退本批实验代码、测试及台账指纹即可。

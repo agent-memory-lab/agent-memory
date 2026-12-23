@@ -222,3 +222,18 @@ def test_unknown_state_cannot_activate_even_an_imported_rule():
     # learned rule, even if its fingerprint was explicitly pinned.
     malformed = replace(SKILL, rules=(((None, tuple(sorted(ACTIONS))), "proceed"),))
     assert malformed.choose(unknown, enabled_sha256=malformed.fingerprint, authorized=PINS) == "pause"
+
+
+def test_proposal_distinguishes_authorized_baseline_match_from_fallback():
+    same = replace(W, baseline="proceed")
+    assert SKILL.propose(same, enabled_sha256=SKILL.fingerprint, authorized=PINS) == "proceed"
+    for row, enabled, pins in (
+        (same, None, PINS),
+        (same, SKILL.fingerprint, PINS - {T2.revision_sha256}),
+        (replace(same, memory_sha256=None), SKILL.fingerprint, PINS),
+        (replace(same, memory_sha256=digest("new-state")), SKILL.fingerprint, PINS),
+        (replace(same, cohort=replace(HOLDOUT, task_family=T1.observation.cohort.task_family)),
+         SKILL.fingerprint, PINS),
+    ):
+        assert SKILL.propose(row, enabled_sha256=enabled, authorized=pins) is None
+        assert SKILL.choose(row, enabled_sha256=enabled, authorized=pins) == row.baseline

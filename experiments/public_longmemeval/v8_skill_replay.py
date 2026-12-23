@@ -74,7 +74,16 @@ class Skill:
         return _digest(("offline-skill/2", self))
 
     def choose(self, observation, *, enabled_sha256, authorized):
-        """A host must explicitly pin this policy and revalidate all dependencies."""
+        """Use the host baseline when no independently authorized rule applies."""
+        action = self.propose(observation, enabled_sha256=enabled_sha256, authorized=authorized)
+        return observation.baseline if action is None else action
+
+    def propose(self, observation, *, enabled_sha256, authorized):
+        """Return a learned action or None, never silently relabel a fallback as learning.
+
+        The caller must enforce its own approved deterministic fallback and
+        execution budget. This method does not authorize or execute tools.
+        """
         if type(observation) is not Observation or type(authorized) is not frozenset:
             raise ValueError("typed observation and immutable revision inventory required")
         target = observation.cohort
@@ -86,13 +95,13 @@ class Skill:
                 or any(c.user_id == target.user_id or c.task_family == target.task_family
                        or c.tool_version == target.tool_version or c.at >= target.at
                        for c in self.exposures)):
-            return observation.baseline
+            return None
         # Unknown or partial observations must never activate a learned rule.
         if observation.memory_sha256 is None:
-            return observation.baseline
+            return None
         context = observation.memory_sha256, tuple(sorted(observation.allowed_actions))
         action = dict(self.rules).get(context)
-        return action if action in observation.allowed_actions else observation.baseline
+        return action if action in observation.allowed_actions else None
 
 
 def distill(trials, *, target_tool, authorized):
