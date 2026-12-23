@@ -73,14 +73,38 @@ def _gain(w, selected, covered):
     return 3 * new + 1.7 * contrast + support * (1 - overlap)
 
 
-def choose(question, options, measure, cap=256):
+def _requirements(spans):
+    """Trusted, half-open source intervals; never infer obligations from labels."""
+    result = []
+    for span in spans:
+        if not isinstance(span, (list, tuple)) or len(span) != 3:
+            raise ValueError("invalid required span")
+        key, start, end = span
+        if type(start) is not int or type(end) is not int or not 0 <= start < end:
+            raise ValueError("invalid required span")
+        result.append((key, start, end))
+    return tuple(dict.fromkeys(result))
+
+
+def _coverage(span, required):
+    key, start, end = span
+    return frozenset(i for i, (k, a, b) in enumerate(required)
+                     if k == key and start <= a and b <= end)
+
+
+def choose(question, options, measure, cap=256, *, required_spans=()):
     """Return original spans in retrieval order. No answer, labels or token estimates.
 
     Keep both high-utility and cheap prefixes, so a failed expansion can be
     retried with shorter windows from the same sources. Pruning is heuristic.
+    An explicit required interval must be contained in a selected window;
+    source-key presence alone does not count. An empty strict result is not
+    proof of infeasibility: the bounded search may miss a feasible packet.
     """
     if type(cap) is not int or not 1 <= cap <= 256:
         raise ValueError("invalid input cap")
+    required = _requirements(required_spans)
+    target = frozenset(range(len(required)))
     query = _terms(question)
     ranks, windows, seen = {}, [], set()
     for item in options:
@@ -89,6 +113,13 @@ def choose(question, options, measure, cap=256):
         if w.span not in seen and w.words:
             seen.add(w.span)
             windows.append(w)
+
+    coverage = [_coverage(w.span, required) for w in windows]
+    if not target <= frozenset().union(*coverage):
+        return []
+
+    def satisfied(ids):
+        return frozenset().union(*(coverage[i] for i in ids))
 
     def spans(ids):
         return [list(windows[i].span) for i in ids]
@@ -102,12 +133,20 @@ def choose(question, options, measure, cap=256):
             selected = [windows[i] for i in ids]
             covered = frozenset().union(*(w.hits for w in selected))
             choices = []
+            met = satisfied(ids)
             for i, w in enumerate(windows):
                 gain = _gain(w, selected, covered)
+                # Mandatory intervals may be lexically identical or unrelated
+                # to the question wording. Retain the legacy one-window per
+                # key transport restriction until the grouped reader is used.
+                needed = coverage[i] - met
+                if needed and not any(w.span[0] == old.span[0] for old in selected):
+                    gain = max(gain, 0.01)
                 if gain:
                     choices.append((i, gain))
-            ranked = sorted(choices, key=lambda p: -p[1])
-            compact = sorted(choices, key=lambda p: -p[1] / (40 + windows[p[0]].size))
+            ranked = sorted(choices, key=lambda p: (-len(coverage[p[0]] - met), -p[1]))
+            compact = sorted(choices, key=lambda p: (-len(coverage[p[0]] - met),
+                                                     -p[1] / (40 + windows[p[0]].size)))
             offered = set()
             for pair in zip(ranked, compact):
                 for i, gain in pair:
@@ -117,7 +156,7 @@ def choose(question, options, measure, cap=256):
                     key = tuple(sorted((*ids, i)))
                     # Interleave beam parents and compact alternatives. Size
                     # only schedules probes, never authorizes a packet.
-                    priority = (len(offered), -score - gain, key)
+                    priority = (-len(met | coverage[i]), len(offered), -score - gain, key)
                     if key not in candidates or priority < candidates[key][0]:
                         candidates[key] = (priority, score + gain)
         feasible = []
@@ -132,15 +171,15 @@ def choose(question, options, measure, cap=256):
         # A zero-hit parent could sneak unrelated facts in before the first
         # direct match. Start from a measured match if one fits, then allow
         # indirect support only through shared nonnumeric content.
-        if depth == 0:
+        if depth == 0 and not required:
             direct = [p for p in feasible if windows[p[0][0]].hits]
             feasible = direct or feasible
         for ids, score, cost in feasible:
-            if (score, -cost) > best[:2]:
+            if target <= satisfied(ids) and (score, -cost) > best[:2]:
                 best = (score, -cost, ids)
         if not feasible:
             break
-        quality = sorted(feasible, key=lambda p: (-p[1], p[2]))
-        density = sorted(feasible, key=lambda p: -p[1] / (1 + p[2]))
+        quality = sorted(feasible, key=lambda p: (-len(satisfied(p[0])), -p[1], p[2]))
+        density = sorted(feasible, key=lambda p: (-len(satisfied(p[0])), -p[1] / (1 + p[2])))
         beam = list(dict.fromkeys(p for pair in zip(quality, density) for p in pair))[:4]
     return spans(best[2])

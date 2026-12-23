@@ -36,3 +36,24 @@ class Delivery(TestCase):
     def test_frozen(self):
         with self.assertRaises(ValueError):
             delivery.install("changed")
+
+    def test_strict_delivery_requires_original_interval_not_just_key(self):
+        pool = {"a": SimpleNamespace(text="Dock opens Monday"),
+                "b": SimpleNamespace(text="Dock opens Monday")}
+        required = tuple((k, 0, len(v.text)) for k, v in pool.items())
+        render = lambda q, date, spans, source: q + date + "".join(
+            source[k].text[a:b] for k, a, b in spans)
+        trace = {}
+        spans, packet, status = delivery.rescue(
+            "Dock opens?", "2026", ["a", "b"], pool, len, render, trace,
+            required_spans=required)
+        self.assertEqual(status, "ready")
+        self.assertEqual(spans, [list(x) for x in required])
+        self.assertEqual(trace["required_span_covered"], 2)
+        self.assertEqual(trace["tokens"], len(packet))
+        # Verify the delivery boundary independently of the selector.
+        with patch.object(delivery, "choose", return_value=[list(required[0])]):
+            spans, packet, status = delivery.rescue(
+                "Dock opens?", "2026", ["a", "b"], pool, len, render, {},
+                required_spans=required)
+        self.assertEqual((spans, packet, status), ([], None, "over_budget"))

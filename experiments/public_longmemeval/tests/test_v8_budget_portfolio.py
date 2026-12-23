@@ -95,3 +95,31 @@ class Portfolio(unittest.TestCase):
         opts = [row("a", "Oslo to London"), row("b", "London to Oslo")]
         self.assertEqual(len(choose("Oslo travel", opts, lambda s: 20 * len(s))), 2)
         self.assertTrue(choose("which city?", opts, lambda s: 20 * len(s)))
+
+    def test_explicit_required_intervals_preserve_distinct_identical_events(self):
+        opts = [row("first", "Dock opens Monday"), row("second", "Dock opens Monday")]
+        required = (opts[0][:3], opts[1][:3])
+        cost = lambda spans: 40 + 60 * len(spans)
+        self.assertEqual(len(choose("Dock opens?", opts, cost)), 1)
+        self.assertEqual(choose("Dock opens?", opts, cost, required_spans=required),
+                         [list(x) for x in required])
+        self.assertEqual(choose("Dock opens?", opts, cost, cap=159, required_spans=required), [])
+        self.assertEqual(choose("Dock opens?", opts, cost, cap=160, required_spans=required),
+                         [list(x) for x in required])
+
+    def test_required_interval_is_not_source_key_presence(self):
+        opts = [row("event", "Dock opens Monday"),
+                row("event", "Correction: Friday", 100)]
+        required = (opts[1][:3],)
+        self.assertEqual(choose("Dock opens?", opts, lambda _: 50, required_spans=required),
+                         [list(opts[1][:3])])
+        # The existing one-window transport cannot satisfy these two ranges.
+        self.assertEqual(choose("Dock opens?", opts, lambda _: 50,
+                                required_spans=tuple(x[:3] for x in opts)), [])
+        self.assertEqual(choose("Dock opens?", opts, lambda _: 50,
+                                required_spans=(("event", 90, 110),)), [])
+
+    def test_required_span_validation(self):
+        with self.assertRaises(ValueError):
+            choose("Dock?", [row("a", "Dock")], lambda _: 20,
+                   required_spans=(("a", True, 4),))

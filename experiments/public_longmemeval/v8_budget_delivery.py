@@ -1,11 +1,14 @@
 """Exploratory Reader fallback for empty, over-budget packets only."""
 from hashlib import sha256
 
-from .v8_budget_portfolio import choose
+from .v8_budget_portfolio import choose, _coverage, _requirements
 from .v8_budget_windows import windows
 
 
-def rescue(question, date, ids, source, count, packet_text, trace):
+def rescue(question, date, ids, source, count, packet_text, trace, *, required_spans=()):
+    required = _requirements(required_spans)
+    if required:
+        trace.update(required_span_count=len(required), required_span_covered=0)
     def measure(spans):
         return count(packet_text(question, date, spans, source))
 
@@ -31,12 +34,17 @@ def rescue(question, date, ids, source, count, packet_text, trace):
         for left, right in windows(question, text):
             options.append((key, left, right, text[left:right]))
     trace["options"] = len(options)
-    spans = choose(question, options, measure, cap=256)
+    spans = choose(question, options, measure, cap=256, required_spans=required)
     if not spans:
         return blocked()
     allowed = {item[:3] for item in options}
     if any(tuple(span) not in allowed for span in spans):
         raise ValueError("unknown source window")
+    if required:
+        covered = frozenset().union(*(_coverage(span, required) for span in spans))
+        trace["required_span_covered"] = len(covered)
+        if len(covered) != len(required):
+            return blocked()
     selected = {key for key, _, _ in spans}
     # This diagnostic replaces broad mandatory groups with a query-ranked subset.
     # Expose every omitted update for review. Never assert semantic sufficiency.
