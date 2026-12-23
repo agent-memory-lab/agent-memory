@@ -211,8 +211,17 @@ def test_journal_too_tight_for_two_waves_keeps_full_initial_query(tmp_path, max_
 
     asyncio.run(run())
 
-@pytest.mark.parametrize("route", ["native", "semantic"])
-def test_open_research_actual_unavailable_route_does_not_invent_evidence(tmp_path, route):
+@pytest.mark.parametrize(("route", "fallback", "allowed", "rounds", "max_calls", "recovered"), [
+    ("native", False, ("native", "semantic"), 3, 24, True),
+    ("semantic", False, ("native", "semantic"), 3, 24, False),
+    ("semantic", True, ("native", "semantic"), 3, 24, True),
+    ("semantic", True, ("semantic",), 3, 24, False),
+    ("semantic", True, ("native", "semantic"), 2, 24, False),
+    ("semantic", True, ("native", "semantic"), 3, 7, False),
+])
+def test_open_research_actual_unavailable_route_does_not_invent_evidence(
+    tmp_path, route, fallback, allowed, rounds, max_calls, recovered,
+):
     """Use the native backend's real partial_reason, not a fabricated batch."""
     async def run():
         scope = MemoryScope("v8-partial-route", session_id="one")
@@ -223,8 +232,8 @@ def test_open_research_actual_unavailable_route_does_not_invent_evidence(tmp_pat
                 MemoryQuery(scope, "deployment", limit=4, token_budget=256,
                             include_current_state=False),
                 (EvidenceRequirement("owner", "violet specialist",
-                                     allowed_routes=("native", "semantic")),),
-                limits=ResearchLimits(max_rounds=3, max_model_calls=0,
+                                     allowed_routes=allowed),),
+                limits=ResearchLimits(max_rounds=rounds, max_calls=max_calls, max_model_calls=0,
                                       max_evidence_items=4),
             )
             backend = SQLiteResearchBackend.from_memory(memory)
@@ -244,18 +253,25 @@ def test_open_research_actual_unavailable_route_does_not_invent_evidence(tmp_pat
                 return ReaderAssessment(gaps=(EvidenceGap("owner", route),))
 
             backend.search = observe
-            result = await EvidenceResearchLoop(backend, read, reader_model_calls=0,
-                                                reserve_research_budget=True).answer(contract)
-            assert routes == ["native", route]
+            result = await EvidenceResearchLoop(
+                backend, read, reader_model_calls=0, reserve_research_budget=True,
+                allow_unavailable_route_fallback=fallback,
+            ).answer(contract)
+            switched = route == "semantic" and recovered
+            assert routes == ["native", route] + (["native"] if switched else [])
             assert result.model_calls == 0
             assert result.calls <= contract.limits.max_calls
+            assert result.reserved_tokens <= contract.limits.max_reserved_tokens
+            assert any(e.stage == "route_fallback" for e in result.events) == switched
             if route == "native":
                 assert reasons == [None, None]
-                assert result.status == "answered" and result.answer == "Mei"
             else:
-                assert reasons == [None, "semantic_backend_unavailable"]
+                assert reasons == [None, "semantic_backend_unavailable"] + ([None] if switched else [])
                 assert any(e.stage == "retrieve_semantic"
                            and e.outcome == "semantic_backend_unavailable" for e in result.events)
+            if recovered:
+                assert result.status == "answered" and result.answer == "Mei"
+            else:
                 assert result.status == "partial" and result.reason == "no_new_evidence"
                 assert result.answer is None and not result.evidence
                 assert result.missing_requirements == ("owner",)

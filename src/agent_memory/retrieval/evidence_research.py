@@ -331,6 +331,7 @@ class EvidenceResearchLoop:
         view=None,
         decision_sink=None,
         reserve_research_budget=False,
+        allow_unavailable_route_fallback=False,
         reader_model_calls=1,
         requirement_graph=None,
         proof_context_sha256=None,
@@ -366,6 +367,8 @@ class EvidenceResearchLoop:
         self.requirement_graph = requirement_graph
         if type(reserve_research_budget) is not bool:
             raise ValueError("invalid_reserve_research_budget")
+        if type(allow_unavailable_route_fallback) is not bool:
+            raise ValueError("invalid_unavailable_route_fallback")
         if type(reader_model_calls) is not int or reader_model_calls not in (0, 1):
             raise ValueError("invalid_reader_model_calls")
         if (reader_model_calls == 0
@@ -373,6 +376,7 @@ class EvidenceResearchLoop:
             raise ValueError("deterministic_reader_requires_input_guard")
         self._reader_model_calls = reader_model_calls
         self.reserve_research_budget = reserve_research_budget
+        self.allow_unavailable_route_fallback = allow_unavailable_route_fallback
         self.backend, self.reader, self.planner = backend, reader, planner
         self.temporal_resolver, self.view, self.decision_sink = (
             temporal_resolver,
@@ -479,6 +483,7 @@ class EvidenceResearchLoop:
                 recovery_pending = False
                 before = {r.key for r in records}
                 before_receipts = {r.signature for r in receipts}
+                unavailable_fallback = None
                 if budgeted and round_index:
                     # A single search can satisfy multiple leaves. Do not spend
                     # the reader's input guard, reader and final guard on a
@@ -575,6 +580,19 @@ class EvidenceResearchLoop:
                         )
                     if restricted and (batch.partial_reason or not batch.receipts):
                         raise _Stop("restricted_census_unavailable")
+                    # An explicitly unavailable backend is not evidence that
+                    # the requested fact is absent. Only the simple, host-
+                    # authorized open-fact path may try a different route.
+                    if (self.allow_unavailable_route_fallback and not restricted
+                            and not historical and graph is None and self.planner is None
+                            and verifier is None and self.identity_reader is None
+                            and getattr(self.backend, "guard_reader_input", False) is True
+                            and len(requirements) == 1 and gap is not None
+                            and requirement.kind == "fact" and route == "semantic"
+                            and batch.partial_reason == "semantic_backend_unavailable"
+                            and "native" in requirement.allowed_routes
+                            and (requirement.id, "native") not in attempted):
+                        unavailable_fallback = EvidenceGap(requirement.id, "native")
                     fresh = evidence_records((*bundles, batch.bundle))
                     if (
                         len(fresh) > contract.limits.max_evidence_items
@@ -601,6 +619,24 @@ class EvidenceResearchLoop:
                     and before == {r.key for r in records}
                     and before_receipts == {r.signature for r in receipts}
                 ):
+                    if unavailable_fallback is not None and _can_recover_wave(
+                        session, records, round_index, reader_model_calls=reader_model_calls
+                    ):
+                        # Reserve a lower bound for the actual targeted search
+                        # and current Reader input. Session.call still enforces
+                        # every subsequent transport, model and deadline cap.
+                        requirement = requirements[unavailable_fallback.requirement_id]
+                        floor = (_input_cost((contract.fingerprint, requirement.search_text))
+                                 + contract.query.token_budget
+                                 + _input_cost(_reader_inputs(contract, records),
+                                               getattr(self.reader, "input_overhead_bytes", 0))
+                                 + contract.limits.reader_output_tokens)
+                        if session.tokens + floor <= contract.limits.max_reserved_tokens:
+                            pending = (unavailable_fallback,)
+                            session.events.append(ResearchEvent(
+                                "route_fallback", "semantic_unavailable_to_native"
+                            ))
+                            continue
                     if budgeted and not recovery_used and _can_recover_wave(
                         session, records, round_index, reader_model_calls=reader_model_calls
                     ):

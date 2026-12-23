@@ -146,3 +146,8 @@
 ### 2026-12-23 · 03/04 · 原生部分检索及训练隔离回归（待 CI）
 
 新增真实 SQLite semantic_backend_unavailable 与 native 定向补查正对照；核对无进展停止、未交付不暴露原证据、调用上限。当前按波预算只接纳 native-only，未把语义失败自动转路写入已验能力。新增真实 SQLite 查询结果上的 transport partial_reason 注入测试，首轮/补查轮分别对训练/评估拒绝生成 NativeTrace；不同于仅对截断完整性谓词的旧注入。6 项新增参数化用例待 CI，不计入已通过。无生产默认改动、答案标签、留出集或学习启用。
+
+
+### 2026-12-24 · 03 · 语义后端不可用时的有限授权路由回退（待 CI）
+
+在原生 EvidenceResearchLoop 增加显式 allow_unavailable_route_fallback（默认 false），仅对当前单事实、受 Guard 保护的开放研究启用：已审核缺口的 semantic 返回明确 semantic_backend_unavailable 且无新增证据/回执时，若合同允许尚未尝试的 native 路由、剩余轮次/调用/模型/传输下界允许，则下一轮按同一 requirement.search_text 定向补查。保留原始合同、唯一证据总量、所有 Session.call 限额及 Reader 前后 Guard，不改 restricted census、历史、图/身份/日期验证或外部 planner 路径；普通无进展不自动切路。将原真实 SQLite 2 项对照扩为 6 项，新增启用正对照、无 native 授权、轮次不足、调用不足，核对调用与 reservation。验收 python -m pytest -q tests/test_v8_wave_budget_integration.py -k actual_unavailable_route；完整双库、真实成本/时延与四阶段集成待当前 SHA 验证。未启用默认、未训练、未使用标签/留出集。回退本批循环、回归及台账指纹。
