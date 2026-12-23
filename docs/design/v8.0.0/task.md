@@ -151,3 +151,8 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### V8-26 · 分片 Reader 绑定受审角色与观察日期（2026-12-24，待验收）
 
 复用 #71 原生 Grouped Reader 与 #81 的每来源角色/日期思路。新增 `SourceBoundGroupedReader` 实验适配器：宿主显式提供整源 revision、角色及可选观察日期，不从正文推断角色，不把观察日期当成业务生效日期；沿用原生分片序号、原文区间、完整模板计量和派发前后授权刷新。未绑定或修订不匹配拒绝渲染；日期可省略，默认路径不变。新增四项真实 SQLite/渲染专项，固定 #71 428cac4f，复用真实 Qwen tokenizer 轻量工作流，不触发长四路推理。复现 `python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe`（PYTHONPATH 指向固定 #71）。本提交尚未执行，GGUF、开放语义义务、独立 QA、成本与时延仍待验证。回退为停用该实验适配器；宿主负责元数据授权及变动后重新绑定。
+
+
+### 2026-12-24 · V8-26 · 原生分片 Reader 完整 Chat 封装（待 CI）
+
+在现有 SourceBoundGroupedReader 上新增显式 QwenChatSourceBoundGroupedReader：完整渲染包括 system/user/assistant 角色控制标记和冻结四路 Qwen 采用的无思考起始布局；父类继续检查原文控制标记、修订、坐标和角色。原生 ModelRuntime 同一 render 用于规划计量与实际派发，宿主必须使用相同部署分词器、special=True/add_bos=False 及预分词 ID，不重复应用模板。旧 raw Reader 不变。新增真实 SQLite 测试覆盖完整模板精确边界、差一拒绝、派发中撤权，固定 tokenizer.json 检查控制符为单 token。复现仍为 python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe，需固定 #71 src 及原 workflow Qwen tokenizer。待当前 SHA 实测；不等价于实际 GGUF 分词器、真实生成或固定 50 题质量收益，不启动付费推理或留出集，不改变默认策略。回退实验适配器、测试及台账指纹即可。

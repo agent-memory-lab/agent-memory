@@ -13,11 +13,15 @@ from agent_memory.retrieval.evidence_research_reader import (
 )
 from .tests import test_v8_reviewed_amendments as fixtures
 from .v8_reviewed_amendments import Claim, Review, answer_reviewed, prepare_reviewed
-from .v8_source_bound_reader import SourceBoundGroupedReader, SourceMeta
+from .v8_source_bound_reader import (
+    QwenChatSourceBoundGroupedReader, SourceBoundGroupedReader, SourceMeta,
+)
 
 
 class GroupedReviewed(fixtures.Amendments):
-    async def run_grouped(self, when, *, bind_metadata=False):
+    async def run_grouped(self, when, *, bind_metadata=False, chat=False):
+        if chat and not bind_metadata:
+            raise ValueError("chat probe requires source metadata")
         await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
         before = "Atlas meeting room West."
         after = "Atlas meeting room changed to East, except holidays."
@@ -43,9 +47,14 @@ class GroupedReviewed(fixtures.Amendments):
             tokenizer = Tokenizer.from_str(raw.decode("utf-8"))
 
             def measure(prompt):
-                # Raw completion contract: count the entire dispatched string.
-                # Chat wrappers or GGUF-specific tokenization need separate parity checks.
-                return len(tokenizer.encode(prompt, add_special_tokens=True).ids)
+                # Explicit chat envelope contains its own control tokens.
+                # No extra BOS or template is allowed in this mode.
+                return len(tokenizer.encode(prompt, add_special_tokens=not chat).ids)
+
+            if chat:
+                for marker in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
+                    self.assertIsNotNone(tokenizer.token_to_id(marker))
+                    self.assertEqual(len(tokenizer.encode(marker, add_special_tokens=False).ids), 1)
         else:
             def measure(prompt):
                 # Complete rendered bytes, a proxy for integration only.
@@ -61,8 +70,21 @@ class GroupedReviewed(fixtures.Amendments):
             group = [[1, before], [2, after]]
             if bind_metadata:
                 group = ["user", observed_date, group]
-            self.assertEqual(json.loads(prompt.split("INPUT_JSON=", 1)[1]),
-                             {"q": self.question, "e": [group]})
+            if chat:
+                system, user_and_suffix = prompt.split("<|im_start|>user\n", 1)
+                user, suffix = user_and_suffix.split("<|im_end|>\n", 1)
+                self.assertEqual(system, "<|im_start|>system\n"
+                                 + SourceBoundGroupedReader.prompt.removesuffix("\nINPUT_JSON=")
+                                 + "<|im_end|>\n")
+                self.assertEqual(suffix, "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+                self.assertEqual(prompt.count("<|im_start|>"), 3)
+                self.assertEqual(prompt.count("<|im_end|>"), 2)
+                if tokenizer_path:
+                    print("GROUPED_CHAT_TOKENIZER", "complete", measure(prompt),
+                          "raw", measure(SourceBoundGroupedReader.prompt + user), flush=True)
+            else:
+                user = prompt.split("INPUT_JSON=", 1)[1]
+            self.assertEqual(json.loads(user), {"q": self.question, "e": [group]})
             self.assertNotIn("Archived notes", prompt)
             if when == "transport":
                 await self.m.forget(memory_ids=(key,), erase=True)
@@ -71,8 +93,9 @@ class GroupedReviewed(fixtures.Amendments):
                                       output_tokens=measure(reply) if tokenizer_path else 4)
 
         if bind_metadata:
-            adapter = SourceBoundGroupedReader(transport, count_output=lambda x: len(x.split()),
-                                               metadata=(SourceMeta(whole, "user", observed_date),))
+            adapter_type = QwenChatSourceBoundGroupedReader if chat else SourceBoundGroupedReader
+            adapter = adapter_type(transport, count_output=lambda x: len(x.split()),
+                                   metadata=(SourceMeta(whole, "user", observed_date),))
         else:
             adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda x: len(x.split()))
         binding = ModelBinding(task="reader", endpoint="local", adapter_id="grouped",
@@ -110,7 +133,7 @@ class GroupedReviewed(fixtures.Amendments):
         self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport")))
         if tokenizer_path:
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
-                  "calls", result.model_calls, "status", result.status, flush=True)
+                  "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
         self.assertEqual(len(sent), result.model_calls)
 
     async def test_native_grouped_normal(self):
@@ -137,6 +160,15 @@ class GroupedReviewed(fixtures.Amendments):
 
     async def test_native_grouped_role_revoked_during_dispatch(self):
         await self.run_grouped("transport", bind_metadata=True)
+
+    async def test_native_grouped_chat_exact_boundary(self):
+        await self.run_grouped("exact", bind_metadata=True, chat=True)
+
+    async def test_native_grouped_chat_budget(self):
+        await self.run_grouped("budget", bind_metadata=True, chat=True)
+
+    async def test_native_grouped_chat_revoked_during_dispatch(self):
+        await self.run_grouped("transport", bind_metadata=True, chat=True)
 
     def test_source_metadata_identity_and_ordinals(self):
         from dataclasses import replace

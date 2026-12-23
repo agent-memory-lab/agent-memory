@@ -78,3 +78,25 @@ class SourceBoundGroupedReader(GroupedGenerativeEvidenceReader):
             groups.append([meta.role, meta.observed_date, group])
         wire["e"] = groups
         return self.prompt + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
+
+
+
+class QwenChatSourceBoundGroupedReader(SourceBoundGroupedReader):
+    """Explicit completion envelope matching the frozen Qwen chat control layout.
+
+    This is an opt-in experimental adapter. The deployment must tokenize the
+    exact returned string with special tokens enabled and without adding BOS,
+    and dispatch those same token IDs, not apply another chat template.
+    Raw tokenizer.json counts do not certify GGUF parity or generated quality.
+    """
+
+    def render(self, packet):
+        raw = super().render(packet)
+        system, marker, wire = raw.partition("\nINPUT_JSON=")
+        if not marker or not wire:
+            raise ValueError("missing grouped Reader payload")
+        # The parent validates untrusted JSON against reserved control markers.
+        # Only this trusted adapter inserts chat delimiters.
+        return ("<|im_start|>system\n" + system + "<|im_end|>\n"
+                + "<|im_start|>user\n" + wire + "<|im_end|>\n"
+                + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
