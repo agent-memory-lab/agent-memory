@@ -537,3 +537,40 @@ def test_initial_partial_native_prefix_has_no_transfer_state(tmp_path, monkeypat
             assert partial.observation.prefix_sha256 != normal.observation.prefix_sha256
             assert partial.observation.baseline == "followup"
     asyncio.run(run())
+
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("partial_wave", [1, 2])
+def test_native_batch_partial_reason_never_becomes_a_learning_trial(
+    tmp_path, monkeypatch, training, partial_wave
+):
+    """Inject a transport partial flag after a real SQLite search, not a fake trace."""
+    from dataclasses import replace
+    from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+
+    async def run():
+        scope = MemoryScope("sandbox", user_id="partial-batch", session_id="one")
+        cohort = Cohort("partial-batch", "partial-batch", NATIVE if training else CONTRACT,
+                        datetime(2026, 2, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "partial-batch.db", scope=scope) as memory:
+            await memory.remember("Dispatch briefing.")
+            await memory.remember("dock = East")
+            args = dict(case_id="partial-batch", query="dispatch", field="dock",
+                        training_revision=pin("partial-batch") if training else None)
+            control = await capture_native(memory, cohort, **args)
+            assert control.searches == 2 and control.recovered
+            assert (control.trial is not None) == training
+            search = SQLiteResearchBackend.search
+            calls = []
+
+            async def observed(self, contract, requirement, route, allowance):
+                result = await search(self, contract, requirement, route, allowance)
+                calls.append(route)
+                if len(calls) == partial_wave:
+                    return replace(result, partial_reason="injected_transport_partial")
+                return result
+
+            monkeypatch.setattr(SQLiteResearchBackend, "search", observed)
+            with pytest.raises(ValueError, match="incomplete native trace"):
+                await capture_native(memory, cohort, **args)
+            assert len(calls) == 2
+    asyncio.run(run())

@@ -210,3 +210,53 @@ def test_journal_too_tight_for_two_waves_keeps_full_initial_query(tmp_path, max_
             assert result.model_calls == 0 and result.model_call_reservations == 0
 
     asyncio.run(run())
+
+@pytest.mark.parametrize("route", ["native", "semantic"])
+def test_open_research_actual_unavailable_route_does_not_invent_evidence(tmp_path, route):
+    """Use the native backend's real partial_reason, not a fabricated batch."""
+    async def run():
+        scope = MemoryScope("v8-partial-route", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            await memory.remember("Deployment briefing references violet.")
+            await memory.remember("Violet specialist is Mei.")
+            contract = QueryContract(
+                MemoryQuery(scope, "deployment", limit=4, token_budget=256,
+                            include_current_state=False),
+                (EvidenceRequirement("owner", "violet specialist",
+                                     allowed_routes=("native", "semantic")),),
+                limits=ResearchLimits(max_rounds=3, max_model_calls=0,
+                                      max_evidence_items=4),
+            )
+            backend = SQLiteResearchBackend.from_memory(memory)
+            search = backend.search
+            routes, reasons = [], []
+
+            async def observe(c, requirement, selected, allowance):
+                result = await search(c, requirement, selected, allowance)
+                routes.append(selected)
+                reasons.append(result.partial_reason)
+                return result
+
+            async def read(c, records, allowance):
+                keys = tuple(r.key for r in records if "Mei" in r.text)
+                if keys:
+                    return ReaderAssessment("Mei", (EvidenceUse("owner", keys),))
+                return ReaderAssessment(gaps=(EvidenceGap("owner", route),))
+
+            backend.search = observe
+            result = await EvidenceResearchLoop(backend, read, reader_model_calls=0,
+                                                reserve_research_budget=True).answer(contract)
+            assert routes == ["native", route]
+            assert result.model_calls == 0
+            assert result.calls <= contract.limits.max_calls
+            if route == "native":
+                assert reasons == [None, None]
+                assert result.status == "answered" and result.answer == "Mei"
+            else:
+                assert reasons == [None, "semantic_backend_unavailable"]
+                assert any(e.stage == "retrieve_semantic"
+                           and e.outcome == "semantic_backend_unavailable" for e in result.events)
+                assert result.status == "partial" and result.reason == "no_new_evidence"
+                assert result.answer is None and not result.evidence
+                assert result.missing_requirements == ("owner",)
+    asyncio.run(run())
