@@ -999,7 +999,9 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
 
         admin = self._postgres_receipt_authority()
         role = "receipt_runtime_test_" + uuid4().hex
-        password = token_urlsafe(32)
+        # Both values are generated at runtime, never embedded credentials.
+        nonce = token_urlsafe(32)
+        wrong_nonce = token_urlsafe(32)
         user = sql.Identifier(role)
         schema = sql.Identifier(admin._schema)
         head_table = admin._head_table
@@ -1008,7 +1010,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             db.execute(sql.SQL(
                 "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB "
                 "NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
-            ).format(user, sql.Literal(password)))
+            ).format(user, sql.Literal(nonce)))
             db.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, user))
             db.execute(sql.SQL("GRANT SELECT ON {} TO {}").format(head_table, user))
             db.execute(sql.SQL("GRANT UPDATE(sequence, nonce) ON {} TO {}").format(head_table, user))
@@ -1022,7 +1024,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 db.execute(sql.SQL("DROP ROLE {}").format(user))
 
         self.addCleanup(cleanup_role)
-        runtime_dsn = make_conninfo(admin._dsn, user=role, password=password)
+        runtime_dsn = make_conninfo(admin._dsn, user=role, password=nonce)
         runtime = PostgresReceiptAuthority(runtime_dsn, schema=admin._schema)
         with psycopg.connect(runtime_dsn) as db:
             self.assertEqual(db.execute("SELECT current_user").fetchone(), (role,))
@@ -1067,7 +1069,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                         # Even a misconfigured role must not commit a change.
                         raise AssertionError("unexpected runtime authority privilege")
 
-        wrong_dsn = make_conninfo(runtime_dsn, password=token_urlsafe(32))
+        wrong_dsn = make_conninfo(runtime_dsn, password=wrong_nonce)
         wrong = receiver(PostgresReceiptAuthority(wrong_dsn, schema=admin._schema))
         for operation in (wrong.accept, wrong.read):
             with self.assertRaises(PermissionError):

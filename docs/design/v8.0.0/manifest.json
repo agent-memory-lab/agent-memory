@@ -161,7 +161,7 @@
     "tests/test_v8_hybrid_routing.py": "688fd44f8a34ac4640cec13ab2857fce242b6b16",
     "tests/test_v8_identity_epoch.py": "fddd3680876b1ad4fb9b8dc9fe3bc446f5eb7499",
     "tests/test_v8_identity_join_integration.py": "724f0be3ebea8466845e19dda43c9d4a666dc121",
-    "tests/test_v8_independent_census_receipt.py": "a5cbed9e1d7851712bda19d559c81ddba01ae0b9",
+    "tests/test_v8_independent_census_receipt.py": "8d8e82943afc0c278bef6227dbceae9b9009d495",
     "tests/test_v8_joint_packing.py": "4f15f10704cd04fd666b186533c998091dfb21bd",
     "tests/test_v8_joint_selection.py": "929fa4a67bb2c327481c3c61c35d0962f6257f18",
     "tests/test_v8_model_execution.py": "688ad9ed9ba8c16baac1b423f44cd9fc54c4b023",
