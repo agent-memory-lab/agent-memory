@@ -21,6 +21,51 @@ class Source:
 
 
 @dataclass(frozen=True)
+class WindowedSource:
+    """Host-authorized sparse source snapshot, using original character offsets.
+
+    Never reconstruct the full source or fill gaps. Contiguous windows may be
+    merged only when overlapping text agrees. The host owns the delivery guard.
+    """
+    revision: str
+    date: str
+    role: str
+    source_chars: int
+    windows: tuple[tuple[int, str], ...]
+
+    def __post_init__(self):
+        if (type(self.source_chars) is not int or self.source_chars <= 0
+                or type(self.windows) is not tuple or not 1 <= len(self.windows) <= 256):
+            raise ValueError("invalid source windows")
+        for window in self.windows:
+            if type(window) is not tuple or len(window) != 2:
+                raise ValueError("invalid source window")
+            start, text = window
+            if (type(start) is not int or type(text) is not str or not text
+                    or not 0 <= start < start + len(text) <= self.source_chars):
+                raise ValueError("invalid source window")
+        runs = []
+        for start, text in sorted(self.windows):
+            if not runs or start > runs[-1][0] + len(runs[-1][1]):
+                runs.append((start, text))
+                continue
+            left, prior = runs[-1]
+            overlap = prior[start - left:start - left + len(text)]
+            if not text.startswith(overlap):
+                raise ValueError("conflicting source windows")
+            runs[-1] = left, prior + text[len(overlap):]
+        object.__setattr__(self, "windows", tuple(runs))
+
+
+def _source_size(src):
+    if type(src) is Source and type(src.text) is str:
+        return len(src.text)
+    if type(src) is WindowedSource:
+        return src.source_chars
+    raise ValueError("invalid source snapshot")
+
+
+@dataclass(frozen=True)
 class Fragment:
     source: str
     revision: str
@@ -34,6 +79,7 @@ class Citation:
     date: str
     role: str
     digest: str
+    source_chars: int
 
 
 @dataclass(frozen=True)
@@ -48,13 +94,18 @@ def _checked(ref, live):
     if type(ref) is not Fragment:
         raise ValueError("invalid fragment")
     src = live.get(ref.source)
-    if (type(src) is not Source or not src.revision or src.revision != ref.revision
-            or type(src.text) is not str or type(src.date) is not str or not src.date
+    if (type(src) not in (Source, WindowedSource) or not src.revision
+            or src.revision != ref.revision or type(src.date) is not str or not src.date
             or src.role not in ("user", "assistant", "system", "tool")
             or type(ref.start) is not int or type(ref.end) is not int
-            or not 0 <= ref.start < ref.end <= len(src.text)):
+            or not 0 <= ref.start < ref.end <= _source_size(src)):
         raise ValueError("invalid or stale fragment")
-    return src, src.text[ref.start:ref.end]
+    if type(src) is Source:
+        return src, src.text[ref.start:ref.end]
+    for start, text in src.windows:
+        if start <= ref.start and ref.end <= start + len(text):
+            return src, text[ref.start - start:ref.end - start]
+    raise ValueError("fragment outside authorized windows")
 
 
 def build_packet(question, date, selected, required, live, count, *, cap=256):
@@ -92,7 +143,8 @@ def build_packet(question, date, selected, required, live, count, *, cap=256):
             src, text = _checked(ref, live)
             if _CONTROL.search(text):
                 return Packet("unsafe_input")
-            citations.append(Citation(ref, src.date, src.role, sha256(text.encode()).hexdigest()))
+            citations.append(Citation(ref, src.date, src.role, sha256(text.encode()).hexdigest(),
+                                      _source_size(src)))
             fragments.append([len(citations), text])
         evidence.append([src.date, src.role, fragments])
     prompt = json.dumps({"q": question, "date": date, "e": evidence}, ensure_ascii=False,
@@ -117,7 +169,8 @@ def resolve_citations(packet, handles, live):
         raise ValueError("packet not covered")
     for c in packet.citations:
         src, text = _checked(c.fragment, live)
-        if (src.date, src.role, sha256(text.encode()).hexdigest()) != (c.date, c.role, c.digest):
+        if (src.date, src.role, sha256(text.encode()).hexdigest(), _source_size(src)) != (
+                c.date, c.role, c.digest, c.source_chars):
             raise ValueError("changed source metadata or text")
     seen, out = set(), []
     for handle in handles:

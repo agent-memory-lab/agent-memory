@@ -1,7 +1,7 @@
 """Experimental bridge to #71 minimum_evidence; no Reader or discovery call."""
 import json
 
-from .v8_fragment_packet import Fragment, Packet, build_packet
+from .v8_fragment_packet import Fragment, Packet, _checked, _source_size, build_packet
 
 
 def select_compact(selector, bundle, question, date, premises, live, count, *,
@@ -24,8 +24,8 @@ def select_compact(selector, bundle, question, date, premises, live, count, *,
         refs = []
         for row in data["evidence"]:
             ref = Fragment(row["id"], row["revision"], row["start"], row["end"])
-            src = live.get(ref.source)
-            if src is None or src.text[ref.start:ref.end] != row["text"]:
+            _, text = _checked(ref, live)
+            if text != row["text"]:
                 raise ValueError("selector source mismatch")
             refs.append(ref)
         return build_packet(question, date, refs, refs, live, count, cap=cap)
@@ -52,7 +52,7 @@ def select_compact(selector, bundle, question, date, premises, live, count, *,
             for c in choice.citations}
     if (len(refs) != len(choice.citations) or
             refs != {c.fragment for c in packet.citations} or
-            any(c.source_chars != len(live[c.source_id].text) for c in choice.citations)):
+            any(c.source_chars != _source_size(live[c.source_id]) for c in choice.citations)):
         raise ValueError("selector/render citation drift")
     if fits_output is not None and fits_output(packet.prompt) is not True:
         return Packet("output_budget")
