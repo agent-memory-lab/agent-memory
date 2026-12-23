@@ -140,3 +140,7 @@
 ### 2026-12-23 · 01I · 真实 PostgreSQL 会话中断（待 CI）
 
 复用独立测试 schema 与原生 sender/receiver，新增服务端 pg_terminate_backend 实际断开接收权威事务连接，覆盖 SQL 已执行但未提交时的回滚、拒绝确认、恢复后首次受理和幂等，以及已受理请求在实时权威点读中断时的拒绝和恢复后撤权。仅终止本测试自己的连接，不停止共享服务或修改权限；不模拟 psycopg 异常。待 postgres-live 运行，不计为通过；不等价于真实网络分区、已提交 ACK 丢失或独立生产故障切换。默认不变，未验收不得启用。
+
+### 2026-12-24 · V8-18/01I · 独立认证运行角色与恢复权限边界（待 CI）
+
+复用真实 PostgreSQL authority adapter 和本批原生接收路径；在明确的测试库隔离 schema 内创建唯一临时 LOGIN 角色及运行时随机密码，安装者完成 genesis，接收者仅授予 schema USAGE、head SELECT 与 sequence/nonce 列 UPDATE、append-only log SELECT/INSERT。验证真实运行连接的 current_user、正常接收/幂等、七项未授权 SQL（log DELETE/TRUNCATE/UPDATE、head binding UPDATE/INSERT、DROP、schema CREATE），意外授权的测试事务亦回滚；错误密码的接收/读取均拒绝。只回退三个本地文件，运行角色执行 audit/replay，复核实时撤权。临时角色和 schema 清理，不提交密码、不改生产权限、不启用默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_authenticated_runtime_role_and_restore；尚未执行，须真实 PG CI，非独立生产主机、TLS 身份、网络分区或故障切换验收。回退本批测试和台账指纹即可。

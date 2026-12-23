@@ -986,3 +986,102 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         await self.sender.set_route(ROUTE, allowed=False)
         with self.assertRaises((PermissionError, ValueError)):
             await fresh.read(*self.args)
+
+    async def test_postgres_authority_authenticated_runtime_role_and_restore(self):
+        # The isolated CI test database is the only place this fixture creates
+        # a random login role. No real deployment credentials or grants change.
+        from secrets import token_urlsafe
+        from uuid import uuid4
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+        from agent_memory_postgres.receipt_authority import PostgresReceiptAuthority
+
+        admin = self._postgres_receipt_authority()
+        role = "receipt_runtime_test_" + uuid4().hex
+        password = token_urlsafe(32)
+        user = sql.Identifier(role)
+        schema = sql.Identifier(admin._schema)
+        head_table = admin._head_table
+        log_table = admin._log_table
+        with psycopg.connect(admin._dsn) as db:
+            db.execute(sql.SQL(
+                "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB "
+                "NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+            ).format(user, sql.Literal(password)))
+            db.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, user))
+            db.execute(sql.SQL("GRANT SELECT ON {} TO {}").format(head_table, user))
+            db.execute(sql.SQL("GRANT UPDATE(sequence, nonce) ON {} TO {}").format(head_table, user))
+            db.execute(sql.SQL("GRANT SELECT, INSERT ON {} TO {}").format(log_table, user))
+
+        def cleanup_role():
+            with psycopg.connect(admin._dsn) as db:
+                # The role is randomly named, created above, and exists only
+                # for this fixture. Remove its grants in this test database.
+                db.execute(sql.SQL("DROP OWNED BY {}").format(user))
+                db.execute(sql.SQL("DROP ROLE {}").format(user))
+
+        self.addCleanup(cleanup_role)
+        runtime_dsn = make_conninfo(admin._dsn, user=role, password=password)
+        runtime = PostgresReceiptAuthority(runtime_dsn, schema=admin._schema)
+        with psycopg.connect(runtime_dsn) as db:
+            self.assertEqual(db.execute("SELECT current_user").fetchone(), (role,))
+            self.assertEqual(db.execute(
+                "SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication "
+                "FROM pg_roles WHERE rolname=current_user").fetchone(),
+                (False, False, False, False))
+
+        def receiver(authority):
+            return ExternallyAnchoredCensusReceiptInbox(
+                self.home / "pg-role-receiver.db",
+                checkpoint_path=self.home / "pg-role-checkpoint.db",
+                anchor_path=self.home / "host" / "pg-role-anchor.db",
+                authority_id="trusted-sender", scope=self.scope, recipient=ROUTE.recipient,
+                generation="pg-role-generation-1", live_read=self.sender.read,
+                recovery_authority_id="independent-pg-host", recovery_authority=authority)
+
+        # Only the installer provisions the genesis. Every following normal
+        # request and recovery reads the actual database as the runtime role.
+        installer = receiver(admin)
+        installer.provision_new()
+        inbox = receiver(runtime)
+        self.assertEqual(inbox.audit_recovery(), 0)
+        for i, path in enumerate(inbox._paths):
+            self._backup(path, f"pg-role-before-{i}")
+        self.assertEqual(await inbox.accept(*self.args), "accepted")
+        self.assertEqual(await inbox.accept(*self.args), "already_accepted")
+
+        for statement in (
+            sql.SQL("DELETE FROM {}").format(log_table),
+            sql.SQL("TRUNCATE TABLE {}").format(log_table),
+            sql.SQL("UPDATE {} SET proof=proof").format(log_table),
+            sql.SQL("UPDATE {} SET binding=binding").format(head_table),
+            sql.SQL("INSERT INTO {} SELECT * FROM {}").format(head_table, head_table),
+            sql.SQL("DROP TABLE {}").format(log_table),
+            sql.SQL("CREATE TABLE {}.forbidden_table(id integer)").format(schema),
+        ):
+            with psycopg.connect(runtime_dsn) as db:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    with db.transaction():
+                        db.execute(statement)
+                        # Even a misconfigured role must not commit a change.
+                        raise AssertionError("unexpected runtime authority privilege")
+
+        wrong_dsn = make_conninfo(runtime_dsn, password=token_urlsafe(32))
+        wrong = receiver(PostgresReceiptAuthority(wrong_dsn, schema=admin._schema))
+        for operation in (wrong.accept, wrong.read):
+            with self.assertRaises(PermissionError):
+                await operation(*self.args)
+
+        # Restore the receiver's three local files without touching PG.
+        for i, path in enumerate(inbox._paths):
+            self._backup(f"pg-role-before-{i}", path)
+        fresh = receiver(runtime)
+        with self.assertRaises(PermissionError):
+            await fresh.accept(*self.args)
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        self.assertEqual((await fresh.read(*self.args)).count, 1)
+        await self.sender.set_route(ROUTE, allowed=False)
+        with self.assertRaises((PermissionError, ValueError)):
+            await fresh.read(*self.args)
