@@ -276,3 +276,79 @@ def test_open_research_actual_unavailable_route_does_not_invent_evidence(
                 assert result.answer is None and not result.evidence
                 assert result.missing_requirements == ("owner",)
     asyncio.run(run())
+
+@pytest.mark.parametrize("mode", ["split", "shared", "mixed", "forbidden", "round_cap", "erased"])
+def test_open_research_multiple_unavailable_fact_gaps(tmp_path, mode):
+    """Actual native partial_reason; reassess after each authorized fallback."""
+    async def run():
+        scope = MemoryScope("v8-multi-fact-route", session_id="one")
+        async with AgentMemory.local(tmp_path / "multi.db", scope=scope) as memory:
+            await memory.remember("Deployment briefing references violet.")
+            owner = await memory.remember(
+                "Violet specialist is Mei in Oslo." if mode == "shared"
+                else "Violet specialist is Mei."
+            )
+            if mode != "shared":
+                await memory.remember("Office city is Oslo.")
+            city_routes = ("semantic",) if mode == "forbidden" else ("native", "semantic")
+            contract = QueryContract(
+                MemoryQuery(scope, "deployment", limit=4, token_budget=256,
+                            include_current_state=False),
+                (EvidenceRequirement("owner", "violet specialist",
+                                     allowed_routes=("native", "semantic")),
+                 EvidenceRequirement("city", "office city", allowed_routes=city_routes)),
+                limits=ResearchLimits(max_rounds=3 if mode == "round_cap" else 4,
+                                      max_calls=24, max_model_calls=0, max_evidence_items=4),
+            )
+            backend = SQLiteResearchBackend.from_memory(memory)
+            search = backend.search
+            routes = []
+
+            async def observe(c, requirement, route, allowance):
+                result = await search(c, requirement, route, allowance)
+                routes.append((requirement.id if requirement else None, route))
+                if route == "semantic":
+                    assert result.partial_reason == "semantic_backend_unavailable"
+                return result
+
+            async def read(c, records, allowance):
+                uses, gaps = [], []
+                for rid, term in (("owner", "Mei"), ("city", "Oslo")):
+                    keys = tuple(r.key for r in records if term in r.text)
+                    if keys:
+                        uses.append(EvidenceUse(rid, keys))
+                    else:
+                        gaps.append(EvidenceGap(
+                            rid, "native" if mode == "mixed" and rid == "city" else "semantic"
+                        ))
+                if not gaps and mode == "erased":
+                    await memory.forget(memory_ids=(owner.event_id,), erase=True)
+                return ReaderAssessment("Mei, Oslo" if not gaps else "", tuple(uses), tuple(gaps))
+
+            backend.search = observe
+            result = await EvidenceResearchLoop(
+                backend, read, reader_model_calls=0, reserve_research_budget=True,
+                allow_unavailable_route_fallback=True,
+            ).answer(contract)
+            expected = [(None, "native"), ("owner", "semantic"),
+                        ("city", "native" if mode == "mixed" else "semantic"),
+                        ("owner", "native")]
+            if mode in ("split", "erased"):
+                expected.append(("city", "native"))
+            assert routes == expected
+            assert len(routes) == len(set(routes))
+            assert result.calls <= contract.limits.max_calls
+            assert result.reserved_tokens <= contract.limits.max_reserved_tokens
+            assert result.model_call_reservations == 0
+            assert sum(e.stage == "route_fallback" for e in result.events) == (
+                2 if mode in ("split", "erased") else 1
+            )
+            if mode in ("split", "shared", "mixed"):
+                assert result.status == "answered" and result.answer == "Mei, Oslo"
+            else:
+                assert result.status == "partial" and result.answer is None and not result.evidence
+                if mode == "erased":
+                    assert result.reason == "evidence_changed_before_delivery"
+                else:
+                    assert result.missing_requirements == ("city",)
+    asyncio.run(run())

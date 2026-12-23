@@ -478,12 +478,37 @@ class EvidenceResearchLoop:
             attempted = set()
             recovery_used = False
             recovery_pending = False
+            unavailable = set()
+
+            def unavailable_native_gap(round_index):
+                # Only a still-missing, explicitly unavailable semantic route
+                # is eligible. Schedule one at a time: its evidence may also
+                # satisfy other obligations, so reassess before spending more.
+                if not unavailable or not _can_recover_wave(
+                    session, records, round_index, reader_model_calls=reader_model_calls
+                ):
+                    return None
+                for rid in missing:
+                    if rid not in unavailable or (rid, "native") in attempted:
+                        continue
+                    requirement = requirements[rid]
+                    floor = (_input_cost((contract.fingerprint, requirement.search_text))
+                             + contract.query.token_budget
+                             + _input_cost(_reader_inputs(contract, records),
+                                           getattr(self.reader, "input_overhead_bytes", 0))
+                             + contract.limits.reader_output_tokens)
+                    if session.tokens + floor <= contract.limits.max_reserved_tokens:
+                        session.events.append(ResearchEvent(
+                            "route_fallback", "semantic_unavailable_to_native"
+                        ))
+                        return EvidenceGap(rid, "native")
+                return None
+
             for round_index in range(contract.limits.max_rounds):
                 recovering = recovery_pending
                 recovery_pending = False
                 before = {r.key for r in records}
                 before_receipts = {r.signature for r in receipts}
-                unavailable_fallback = None
                 if budgeted and round_index:
                     # A single search can satisfy multiple leaves. Do not spend
                     # the reader's input guard, reader and final guard on a
@@ -580,20 +605,23 @@ class EvidenceResearchLoop:
                         )
                     if restricted and (batch.partial_reason or not batch.receipts):
                         raise _Stop("restricted_census_unavailable")
-                    # An explicitly unavailable backend is not evidence that
-                    # the requested fact is absent. Only the simple, host-
-                    # authorized open-fact path may try a different route.
+                    fresh = evidence_records((*bundles, batch.bundle))
+                    # An unavailable backend is not evidence of absence.
+                    # Record only an actual, non-progressing failure for a
+                    # host-authorized open fact. Another gap may have made
+                    # progress in this wave; retain the failure until reassessment.
                     if (self.allow_unavailable_route_fallback and not restricted
                             and not historical and graph is None and self.planner is None
                             and verifier is None and self.identity_reader is None
                             and getattr(self.backend, "guard_reader_input", False) is True
-                            and len(requirements) == 1 and gap is not None
-                            and requirement.kind == "fact" and route == "semantic"
+                            and all(r.kind == "fact" for r in requirements.values())
+                            and gap is not None and route == "semantic"
                             and batch.partial_reason == "semantic_backend_unavailable"
+                            and not batch.receipts
+                            and {r.key for r in fresh} == {r.key for r in records}
                             and "native" in requirement.allowed_routes
                             and (requirement.id, "native") not in attempted):
-                        unavailable_fallback = EvidenceGap(requirement.id, "native")
-                    fresh = evidence_records((*bundles, batch.bundle))
+                        unavailable.add(requirement.id)
                     if (
                         len(fresh) > contract.limits.max_evidence_items
                         or sum(token_estimate(r.text) for r in fresh) > contract.query.token_budget
@@ -619,24 +647,10 @@ class EvidenceResearchLoop:
                     and before == {r.key for r in records}
                     and before_receipts == {r.signature for r in receipts}
                 ):
-                    if unavailable_fallback is not None and _can_recover_wave(
-                        session, records, round_index, reader_model_calls=reader_model_calls
-                    ):
-                        # Reserve a lower bound for the actual targeted search
-                        # and current Reader input. Session.call still enforces
-                        # every subsequent transport, model and deadline cap.
-                        requirement = requirements[unavailable_fallback.requirement_id]
-                        floor = (_input_cost((contract.fingerprint, requirement.search_text))
-                                 + contract.query.token_budget
-                                 + _input_cost(_reader_inputs(contract, records),
-                                               getattr(self.reader, "input_overhead_bytes", 0))
-                                 + contract.limits.reader_output_tokens)
-                        if session.tokens + floor <= contract.limits.max_reserved_tokens:
-                            pending = (unavailable_fallback,)
-                            session.events.append(ResearchEvent(
-                                "route_fallback", "semantic_unavailable_to_native"
-                            ))
-                            continue
+                    fallback = unavailable_native_gap(round_index)
+                    if fallback is not None:
+                        pending = (fallback,)
+                        continue
                     if budgeted and not recovery_used and _can_recover_wave(
                         session, records, round_index, reader_model_calls=reader_model_calls
                     ):
@@ -838,7 +852,10 @@ class EvidenceResearchLoop:
                 self._gaps(gaps, requirements, missing)
                 pending = tuple(g for g in gaps if (g.requirement_id, g.route) not in attempted)
                 if not pending:
-                    raise _Stop("no_untried_search")
+                    fallback = unavailable_native_gap(round_index)
+                    if fallback is None:
+                        raise _Stop("no_untried_search")
+                    pending = (fallback,)
             raise _Stop("round_budget_exhausted")
         except _Stop as stop:
             session.events.append(ResearchEvent("stop", str(stop)))

@@ -151,3 +151,7 @@
 ### 2026-12-24 · 03 · 语义后端不可用时的有限授权路由回退（待 CI）
 
 在原生 EvidenceResearchLoop 增加显式 allow_unavailable_route_fallback（默认 false），仅对当前单事实、受 Guard 保护的开放研究启用：已审核缺口的 semantic 返回明确 semantic_backend_unavailable 且无新增证据/回执时，若合同允许尚未尝试的 native 路由、剩余轮次/调用/模型/传输下界允许，则下一轮按同一 requirement.search_text 定向补查。保留原始合同、唯一证据总量、所有 Session.call 限额及 Reader 前后 Guard，不改 restricted census、历史、图/身份/日期验证或外部 planner 路径；普通无进展不自动切路。将原真实 SQLite 2 项对照扩为 6 项，新增启用正对照、无 native 授权、轮次不足、调用不足，核对调用与 reservation。验收 python -m pytest -q tests/test_v8_wave_budget_integration.py -k actual_unavailable_route；完整双库、真实成本/时延与四阶段集成待当前 SHA 验证。未启用默认、未训练、未使用标签/留出集。回退本批循环、回归及台账指纹。
+
+### 2026-12-24 · V8-03 · 多义务语义不可用的逐项回退（待 CI）
+
+在 #80 已通过单事实双库回归的显式回退上，按请求保留真实 semantic_backend_unavailable 且无新证据或覆盖回执的缺口；仅当前开放、全 fact、原生 Guard、无外部 planner/graph/identity/日期验证，且每项合同授权 native 时启用。每次只安排一个仍未满足、未尝试的缺口，先验轮次、调用、模型及传输下界；有其他缺口取得进展时先重新评估，再决定是否回退，避免一条证据已覆盖多义务仍重复查询。保持原始合同、最终 Guard 和总量约束，默认关闭。新增真实 SQLite 六个参数化测试：两项独立、同一证据覆盖两项、同波部分成功、未授权、轮次不足、终验前擦除。复现 python -m pytest -q tests/test_v8_wave_budget_integration.py -k 'actual_unavailable_route or multiple_unavailable_fact_gaps'。当前提交测试尚未运行，真实双库、调用/成本/P95及生产启用另验；未训练、未使用标签或留出集，不启动付费模型。回退本批循环、回归及台账指纹。
