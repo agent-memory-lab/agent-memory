@@ -78,8 +78,25 @@ class TemporalHintTests(unittest.TestCase):
             data = Path(d)/"data.json"
             data.write_text(json.dumps([{"question_id":"holdout"},
                 {"question_id":"dev","question_type":"temporal-reasoning"}]))
-            with patch.object(temporal.hist,"project",return_value={"pins":{},"gold":{key:["s"]}}), patch.object(temporal,"N",1):
+            qa = SimpleNamespace(inputs=lambda _: ({}, []))
+            with patch.object(temporal.hist,"project",return_value={"pins":{},"gold":{key:["s"]}}), patch.object(temporal,"N",1), patch.object(temporal,"reader_dependencies",return_value=(qa,None,None)), patch.object(temporal,"source_preflight",return_value=[]):
                 self.assertEqual(project(None,data)["gold"],{key:["s"]})
+
+    def test_causal_missing_source_is_not_silently_removed(self):
+        self.assertEqual(temporal.source_membership(["a","b"],{"a":1},{"a":1,"b":2}),["b"])
+        with self.assertRaisesRegex(ValueError,"label identity"):
+            temporal.source_membership(["a","bad"],{"a":1},{"a":1,"b":2})
+        with self.assertRaisesRegex(ValueError,"label identity"):
+            temporal.source_membership(["a","a"],{"a":1},{"a":1})
+
+    def test_blocked_case_cannot_dispatch(self):
+        receipt = dict(calls=0,input=0,output=0,answer="",cited=[],status="source_not_visible",ms=0)
+        row = dict(case_id="dev",intervention="source_not_visible",spans=[],hints=0,original=receipt,conditional=dict(receipt))
+        with patch.object(temporal,"N",1):
+            temporal.validate([row],{})
+            row["original"] = dict(receipt,calls=1,input=1)
+            with self.assertRaisesRegex(ValueError,"blocked case dispatched"):
+                temporal.validate([row],{"calls":1,"input":1})
 
 if __name__=="__main__":
     unittest.main()

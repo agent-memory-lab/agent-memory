@@ -16,6 +16,7 @@ from . import v8_oracle_budget_sensitivity as hist
 from . import v8_oracle_source_complete_fragment as fragment
 from . import v8_shadow_fragment_fallback as frag
 from .v8_relative_anchor_audit import relative_hypotheses
+from .v8_candidate_depth import _read_selected
 
 SCHEMA = "v8-temporal-hint-qa/1"
 INPUT, OUTPUT, N = 256, 48, 11
@@ -33,7 +34,43 @@ def project(prepared, data):
             selected[key] = full["gold"][key]
     if len(selected) != N or any(not v for v in selected.values()):
         raise ValueError("fixed temporal cohort drift")
+    qa,_,turns = reader_dependencies()
+    pins,cases = qa.inputs(prepared)
+    if pins != full["pins"]:
+        raise ValueError("projection input drift")
+    plans = source_preflight(prepared,cases,selected,turns)
+    print("TEMPORAL_SOURCE_PREFLIGHT", json.dumps(dict(Counter(
+        "source_not_visible" if missing else "source_complete"
+        for _,_,_,missing in plans)),sort_keys=True),flush=True)
     return dict(schema=SCHEMA, pins=full["pins"], gold=selected)
+
+
+def source_membership(ids, source, full_source):
+    """Distinguish causal unavailability from malformed source identity."""
+    if not ids or len(ids) != len(set(ids)) or not set(ids) <= set(full_source):
+        raise ValueError("invalid diagnostic label identity")
+    if not set(source) <= set(full_source):
+        raise ValueError("visible source identity drift")
+    return sorted(set(ids) - set(source))
+
+
+def source_preflight(prepared, cases, gold, turns):
+    # Full records only validate identity against the causal visibility filter.
+    # Never dispatch full records or unavailable sources to Reader.
+    selected = set(gold)
+    full_records = _read_selected(prepared / "corpus.jsonl", selected)
+    plans = []
+    for q,rec in cases:
+        key = q["case_id"]
+        if key not in selected:
+            continue
+        source = turns(rec)
+        ids = gold[key]
+        missing = source_membership(ids,source,turns(full_records.pop(key)))
+        plans.append((q,source,ids,missing))
+    if full_records or len(plans) != N or {q["case_id"] for q,_,_,_ in plans} != selected:
+        raise ValueError("source preflight cohort drift")
+    return plans
 
 
 def evidence(spans, source, conditional=False):
@@ -82,7 +119,7 @@ def validate(rows, usage):
         raise ValueError("temporal cohort drift")
     total = Counter()
     for r in rows:
-        if r["intervention"] not in ("paired","no_visible_hint","hint_over_budget","no_packet"):
+        if r["intervention"] not in ("paired","no_visible_hint","hint_over_budget","no_packet","source_not_visible"):
             raise ValueError("invalid intervention")
         for arm in ARMS:
             a = r[arm]
@@ -91,6 +128,9 @@ def validate(rows, usage):
                     or (not a["calls"] and (a["output"] or a["answer"] or a["cited"]))
                     or any(s not in r["spans"] for s in a["cited"])):
                 raise ValueError("invalid Reader receipt")
+        if r["intervention"] in ("source_not_visible","no_packet"):
+            if r["spans"] or r["hints"] or any(r[arm]["calls"] for arm in ARMS):
+                raise ValueError("blocked case dispatched")
         if r["intervention"] == "paired":
             if not r["original"]["calls"] or not r["conditional"]["calls"] or not r["hints"]:
                 raise ValueError("invalid paired intervention")
@@ -129,16 +169,17 @@ def generate(prepared, model, gold_path, gold_sha):
     pins,cases = qa.inputs(prepared)
     if gold["schema"] != SCHEMA or gold["pins"] != pins or len(gold["gold"]) != N:
         raise ValueError("projection drift")
+    plans = source_preflight(prepared,cases,gold["gold"],turns)
     count,predict,usage = qa.load_reader(model)
     rows = []
-    for q,rec in cases:
+    for q,source,ids,missing in plans:
         key = q["case_id"]
-        if key not in gold["gold"]:
-            continue
-        source,ids = turns(rec),gold["gold"][key]
-        spans,base,new,mode,hints = plan_pair(q,source,ids,qa.render,count)
-        original = read_one(base,spans,count,predict,blocked="no_packet")
-        conditional = read_one(new,spans,count,predict,blocked="no_packet") if new else dict(original)
+        if missing:
+            spans,base,new,mode,hints = [],None,None,"source_not_visible",0
+        else:
+            spans,base,new,mode,hints = plan_pair(q,source,ids,qa.render,count)
+        original = read_one(base,spans,count,predict,blocked=mode)
+        conditional = read_one(new,spans,count,predict,blocked=mode) if new else dict(original)
         rows.append(dict(case_id=key,spans=spans,hints=hints,intervention=mode,
                          original=original,conditional=conditional))
         print("TEMPORAL_HINT_CASE",len(rows),flush=True)

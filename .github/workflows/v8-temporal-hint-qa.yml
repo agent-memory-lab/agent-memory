@@ -1,4 +1,4 @@
-name: V8 paired conditional temporal hint QA (overflow fix)
+name: V8 paired conditional temporal hint QA (causal source preflight)
 on:
   push:
     branches: [codex/v8-exact-turn-feasibility-20261222]
@@ -96,6 +96,16 @@ jobs:
           python -m experiments.public_longmemeval.download_full
           python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/v8qa-private/prepared"
           rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8qa-private/prepared/gold.evaluator-only.jsonl"
+      - name: Development-only labelled source projection (no Reader calls)
+        working-directory: reader-work
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_temporal_hint_qa project --prepared "$dir/prepared" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$dir/gold.json"
+          sha256sum "$dir/gold.json" | cut -d' ' -f1 > "$dir/gold.sha"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
       - name: Acquire pinned Reader and local runtime
         run: |
           set -euo pipefail
@@ -109,16 +119,6 @@ jobs:
           echo "$rev" > "$dir/revision"
           curl -fsSL --retry 1 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
           echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
-      - name: Development-only labelled source projection (no Reader calls)
-        working-directory: reader-work
-        run: |
-          set -euo pipefail
-          umask 077
-          dir="$RUNNER_TEMP/v8qa-private"
-          python -m experiments.public_longmemeval.download_full
-          python -m experiments.public_longmemeval.v8_temporal_hint_qa project --prepared "$dir/prepared" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$dir/gold.json"
-          sha256sum "$dir/gold.json" | cut -d' ' -f1 > "$dir/gold.sha"
-          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
       - name: Same original evidence with and without conditional calendar annotations
         working-directory: reader-work
         run: |
