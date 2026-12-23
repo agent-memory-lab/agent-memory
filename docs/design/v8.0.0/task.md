@@ -167,3 +167,7 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 2026-12-21 同步 `9c3fcb35`：保留 #73 的 BEAM 分档目标与 #62 的块授权条目。历史专用工作流 50063812891 已完成 50 道开发题原生 SQLite 回放（44 道非拒答、79 个标注轮次）：默认 Top-8 候选 60/79，组包与终验 57/79；显式候选 Top-8 为 60/79，Top-64 为 76/79，完整 41/44。均非严格 256 Token 的问答正确率。新 SHA 的 CI、容器及专用回归待验；不启用默认策略，不访问留出答案或进行付费模型调用。
 
 2026-12-21：#71 同步 dev/v8 `4d2903f4`，保留 #77 无词项查询隔离的两个 temporal_candidates 调用及 #75 候选深度诊断全部文件。新组合的完整 CI、容器、双库和实际 Reader 质量仍待验；不启用默认策略、不使用留出集。
+
+### V8-26 · 原生紧凑分片 Reader（待 CI）
+
+复用 #71 的 minimum_evidence、BoundReader、ModelRuntime 及原生派发前后 Guard，新增显式 GroupedGenerativeEvidenceReader。将已选择的同源连续排列片段共享一个紧凑组，保留原始序号、非连续性与独立模型引用；不同来源的相同正文不去重。沿用 CompactGenerativeEvidenceReader 的短答解析、序号检查、用量及拒答，不增设模型调用或选择算法。对同一原生存储入口验证同源两段、恰低于可行预算、授权前擦除、推理中擦除，另检查 Unicode、重复正文与控制标记。计量测试使用完整模板字节代理，真实 tokenizer、50题同池QA与成本待验。原生 packet 尚未带经过认证的角色及事件时态，不伪造此元数据；#81 稀疏授权窗口与角色日期实验适配器仍需组合验收。不改变默认或使用留出集，不合并未验收代码。回退删除该显式 Reader、对应测试及台账指纹。验收命令：python -m pytest -q tests/test_v8_evidence_answer.py -k grouped_reader；完整 core/postgres-live、Container 与效果验收另行核对。

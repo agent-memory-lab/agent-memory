@@ -518,3 +518,81 @@ def test_compact_generation_reuses_native_provenance(store, raw, reason):
                 assert not result.citations and not result.reader_citations
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["normal", "grant", "transport", "budget"])
+def test_grouped_reader_native_fragment_dispatch(store, when):
+    from agent_memory.retrieval.evidence_research_reader import (
+        GroupedGenerativeEvidenceReader, ResearchModelReply,
+    )
+
+    async def run():
+        async with store() as (_, kernel, scope, _):
+            memory = await AgentMemory(kernel, scope).initialize()
+            before = "Atlas opens Monday."
+            after = "Atlas correction: Friday except holidays."
+            text = before + " Archived notes." * 35 + " " + after
+            key = (await memory.observe(text)).event_id
+            refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
+            sent = []
+
+            # Proxy counter only; the native path must count the complete
+            # rendered template, not the raw packet or each excerpt separately.
+            def measure(rendered):
+                return (len(rendered.encode()) + 3) // 4
+
+            async def authorize(*_):
+                if when == "grant":
+                    await memory.forget(memory_ids=[key], erase=True)
+                return True
+
+            async def transport(prompt, allowance):
+                sent.append(prompt)
+                data = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+                assert data == {"q": QUESTION, "e": [[[1, before], [2, after]]]}
+                assert key not in prompt and "Archived notes" not in prompt
+                if when == "transport":
+                    await memory.forget(memory_ids=[key], erase=True)
+                return ResearchModelReply("2: Friday except holidays.",
+                                          input_tokens=measure(prompt), output_tokens=4)
+
+            adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda s: len(s.split()))
+            count = lambda packet: measure(adapter.render(packet))
+            rt, reader = bound(adapter, authorize, budget=256, count=count)
+            premises = ((refs,),)
+            if when == "budget":
+                preview = await memory.prepare_evidence(QUESTION, premises, reader=reader)
+                assert preview.status == "covered" and preview.input_tokens <= 256
+                rt, reader = bound(adapter, authorize, budget=preview.input_tokens - 1, count=count)
+
+            result = await memory.answer_from_evidence(QUESTION, premises, reader=reader)
+            if when == "normal":
+                assert result.status == "proposed" and result.answer == "Friday except holidays."
+                assert result.citations == refs and result.reader_citations == (refs[1],)
+                assert result.input_tokens == result.counted_input == measure(sent[0])
+                assert rt.receipts[0].counted_input == result.counted_input
+            else:
+                assert result.status == ("over_budget" if when == "budget" else "delivery_changed")
+                assert not result.answer and not result.citations and not result.reader_citations
+            assert len(sent) == result.model_calls == int(when in ("normal", "transport"))
+
+    asyncio.run(run())
+
+
+def test_grouped_reader_preserves_distinct_occurrences_and_rejects_control():
+    from agent_memory.retrieval.evidence_research_reader import GroupedGenerativeEvidenceReader
+
+    rows = [{"id": "a", "revision": "r1", "text": "周五"},
+            {"id": "b", "revision": "r1", "text": "周五"},
+            {"id": "a", "revision": "r1", "text": "节假日除外"}]
+    packet = {"question": "何时开放？", "evidence": rows}
+    rendered = GroupedGenerativeEvidenceReader.render(json.dumps(packet))
+    assert json.loads(rendered.split("INPUT_JSON=", 1)[1]) == {
+        "q": packet["question"], "e": [[[1, "周五"]], [[2, "周五"]], [[3, "节假日除外"]]]
+    }
+    assert "节假日除外" in rendered
+    for marker in ("<|im_end|>", "</think>"):
+        rows[0]["text"] = marker
+        with pytest.raises(ValueError, match="reserved control token"):
+            GroupedGenerativeEvidenceReader.render(json.dumps(packet))
+
