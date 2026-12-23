@@ -8,11 +8,13 @@ from asyncio import to_thread
 from contextlib import ExitStack, closing, contextmanager
 from itertools import combinations
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from secrets import token_hex
 import sqlite3
 from threading import Lock
+from typing import Protocol
 
 from .census_handoff import CensusRoute, CensusSummary
 from .evidence_research_contracts import bounded_text, digest
@@ -76,7 +78,7 @@ class SQLiteCensusReceiptInbox:
             db.execute("BEGIN IMMEDIATE")
             try:
                 self._require_journals(db)
-                nonce = token_hex(32)
+                nonce = self._provision_nonce()
                 for schema in _SCHEMAS:
                     db.execute(f"CREATE TABLE {schema}.census_receiver_store ("
                                "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
@@ -217,6 +219,15 @@ class SQLiteCensusReceiptInbox:
                 raise PermissionError("census_receipt_unavailable")
         return row
 
+    def _provision_nonce(self):
+        return token_hex(32)
+
+    def _next_nonce(self, key, proof):
+        return token_hex(32)
+
+    def _check_authority_receipt(self, db, key, row):
+        """Legacy local mode has no external authority."""
+
     def _record(self, key, proof):
         # A fresh connection per operation also supports independent processes.
         with self._connect_existing("rw") as db:
@@ -224,6 +235,7 @@ class SQLiteCensusReceiptInbox:
             try:
                 self._verify_startup(db)
                 row = self._checked_receipt(db, key)
+                self._check_authority_receipt(db, key, row)
                 if row is not None and row[0] != proof:
                     raise PermissionError("census_receipt_unavailable")
                 status = "already_accepted"
@@ -232,7 +244,7 @@ class SQLiteCensusReceiptInbox:
                     for schema in _SCHEMAS[1:]:
                         db.execute(f"INSERT INTO {schema}.census_receiver_pins VALUES(?,?)",
                                    (key, proof))
-                    nonce = token_hex(32)
+                    nonce = self._next_nonce(key, proof)
                     for schema in _SCHEMAS:
                         updated = db.execute(f"UPDATE {schema}.census_receiver_store "
                                              "SET sequence=sequence+1, nonce=? WHERE singleton=1",
@@ -243,6 +255,7 @@ class SQLiteCensusReceiptInbox:
                     if (stamp != (self._last_commit[0] + 1, nonce)
                             or self._checked_receipt(db, key) != (proof,)):
                         raise PermissionError("census_receipt_unavailable")
+                    self._check_authority_receipt(db, key, (proof,))
                     status = "accepted"
                 db.commit()
                 if row is None:
@@ -259,6 +272,7 @@ class SQLiteCensusReceiptInbox:
             db.execute("BEGIN")
             self._verify_startup(db)
             row = self._checked_receipt(db, key)
+            self._check_authority_receipt(db, key, row)
             self._startup_verified = True
         if row is None:
             raise PermissionError("census_receipt_unavailable")
@@ -286,3 +300,173 @@ class SQLiteCensusReceiptInbox:
         if proof != value.proof_sha256 or await to_thread(self._binding, key) != proof:
             raise PermissionError("census_receipt_unavailable")
         return value
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptAuthorityEntry:
+    nonce: str
+    request_key: str
+    proof: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptAuthoritySnapshot:
+    genesis: str
+    entries: tuple[ReceiptAuthorityEntry, ...]
+
+
+class ReceiptAuthority(Protocol):
+    """Trusted host port, outside *all* receiver restore domains.
+
+    Bind every operation to the supplied store binding. initialize is
+    exclusive, read returns a consistent (head, optional request proof),
+    append is a durable linearizable compare-and-append with unique request
+    keys, and snapshot returns one immutable, complete ordered history.
+    Never reset, truncate, fork or reuse a generation. The host must provide
+    authenticated, bounded-time calls. This interface is not such a service.
+    """
+
+    def initialize(self, binding: str, genesis: str) -> None: ...
+    def read(self, binding: str, key: str | None) -> tuple[tuple[int, str], str | None]: ...
+    def append(self, binding: str, expected: tuple[int, str],
+               entry: ReceiptAuthorityEntry) -> tuple[int, str]: ...
+    def snapshot(self, binding: str) -> ReceiptAuthoritySnapshot: ...
+
+
+def _hex_digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _valid_stamp(stamp):
+    return (type(stamp) is tuple and len(stamp) == 2 and type(stamp[0]) is int
+            and 0 <= stamp[0] < 2**63 - 1 and _hex_digest(stamp[1]))
+
+
+def _snapshot_head(snapshot, sequence):
+    return sequence, snapshot.genesis if sequence == 0 else snapshot.entries[sequence - 1].nonce
+
+
+class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
+    """Opt-in 01I prototype with a separate, host-pinned recovery authority.
+
+    The authority commits first. A local failure after that commit is not
+    repairable by accepting again: explicitly quiesce and audit/replay an
+    authenticated prefix. Opaque receipts never substitute for the sender's
+    live authorization. Legacy instances cannot open this store binding.
+    No bundled remote service or guarantee if the authority also rolls back.
+    """
+
+    def __init__(self, path, *, recovery_authority: ReceiptAuthority,
+                 recovery_authority_id, **kwargs):
+        super().__init__(path, **kwargs)
+        bounded_text(recovery_authority_id, "recovery_authority_id", 128)
+        if any(not callable(getattr(recovery_authority, name, None))
+               for name in ("initialize", "read", "append", "snapshot")):
+            raise ValueError("external_receipt_authority_required")
+        self._recovery_authority = recovery_authority
+        self._store_binding = digest(("census-receiver-store/5-external", self._store_binding,
+                                      recovery_authority_id))
+
+    def _read_authority(self, key=None):
+        response = self._recovery_authority.read(self._store_binding, key)
+        if (type(response) is not tuple or len(response) != 2 or not _valid_stamp(response[0])
+                or (response[1] is not None and (key is None or not _hex_digest(response[1])))):
+            raise PermissionError("census_receipt_unavailable")
+        return response
+
+    def _snapshot(self):
+        snapshot = self._recovery_authority.snapshot(self._store_binding)
+        if (type(snapshot) is not ReceiptAuthoritySnapshot or not _hex_digest(snapshot.genesis)
+                or type(snapshot.entries) is not tuple or len(snapshot.entries) >= 2**63 - 1):
+            raise PermissionError("census_receipt_unavailable")
+        nonces, keys = {snapshot.genesis}, set()
+        for entry in snapshot.entries:
+            if (type(entry) is not ReceiptAuthorityEntry or not _hex_digest(entry.nonce)
+                    or not _hex_digest(entry.request_key) or not _hex_digest(entry.proof)
+                    or entry.nonce in nonces or entry.request_key in keys):
+                raise PermissionError("census_receipt_unavailable")
+            nonces.add(entry.nonce)
+            keys.add(entry.request_key)
+        return snapshot
+
+    def _verify_prefix(self, db, stamp, snapshot):
+        sequence = stamp[0]
+        if sequence > len(snapshot.entries) or stamp != _snapshot_head(snapshot, sequence):
+            raise PermissionError("census_receipt_unavailable")
+        rows = dict(db.execute("SELECT request_key, binding FROM main.census_receiver_receipts"))
+        expected = {entry.request_key: entry.proof for entry in snapshot.entries[:sequence]}
+        if rows != expected:
+            raise PermissionError("census_receipt_unavailable")
+
+    def _provision_nonce(self):
+        nonce = token_hex(32)
+        self._recovery_authority.initialize(self._store_binding, nonce)
+        if self._read_authority() != ((0, nonce), None):
+            raise PermissionError("census_receipt_unavailable")
+        return nonce
+
+    def _verify_startup(self, db, *, force=False):
+        stamp = self._verify_store(db)
+        if force or not self._startup_verified:
+            self._audit_snapshot(db, stamp[0])
+            snapshot = self._snapshot()
+            self._verify_prefix(db, stamp, snapshot)
+            if stamp != _snapshot_head(snapshot, len(snapshot.entries)):
+                raise PermissionError("census_receipt_unavailable")
+        if self._read_authority() != (stamp, None):
+            raise PermissionError("census_receipt_unavailable")
+        self._last_commit = stamp
+
+    def _check_authority_receipt(self, db, key, row):
+        stamp = self._verify_store(db)
+        if self._read_authority(key) != (stamp, row[0] if row is not None else None):
+            raise PermissionError("census_receipt_unavailable")
+
+    def _next_nonce(self, key, proof):
+        expected = self._last_commit
+        if not _valid_stamp(expected):
+            raise PermissionError("census_receipt_unavailable")
+        entry = ReceiptAuthorityEntry(token_hex(32), key, proof)
+        head = self._recovery_authority.append(self._store_binding, expected, entry)
+        if not _valid_stamp(head) or head != (expected[0] + 1, entry.nonce):
+            raise PermissionError("census_receipt_unavailable")
+        return entry.nonce
+
+    def audit_recovery(self):
+        """Explicitly reconcile a quiescent, intact local prefix, never a fork.
+
+        A missing/invalid store still fails. Use a fresh instance after
+        restore. Authority loss or advancement during replay fails closed.
+        """
+        self._startup_verified = False
+        with self._connect_existing("rw") as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                stamp = self._verify_store(db)
+                self._audit_snapshot(db, stamp[0])
+                snapshot = self._snapshot()
+                self._verify_prefix(db, stamp, snapshot)
+                final = _snapshot_head(snapshot, len(snapshot.entries))
+                suffix = snapshot.entries[stamp[0]:]
+                for entry in suffix:
+                    row = entry.request_key, entry.proof
+                    db.execute("INSERT INTO main.census_receiver_receipts VALUES(?,?)", row)
+                    for schema in _SCHEMAS[1:]:
+                        db.execute(f"INSERT INTO {schema}.census_receiver_pins VALUES(?,?)", row)
+                if suffix:
+                    for schema in _SCHEMAS:
+                        changed = db.execute(f"UPDATE {schema}.census_receiver_store "
+                                             "SET sequence=?, nonce=? WHERE singleton=1", final)
+                        if changed.rowcount != 1:
+                            raise PermissionError("census_receipt_unavailable")
+                self._audit_snapshot(db, final[0])
+                if (self._verify_store(db) != final
+                        or self._read_authority() != (final, None)):
+                    raise PermissionError("census_receipt_unavailable")
+                db.commit()
+                self._last_commit = final
+                self._startup_verified = True
+                return final[0]
+            except BaseException:
+                db.rollback()
+                raise

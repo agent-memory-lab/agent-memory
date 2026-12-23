@@ -22,7 +22,10 @@ from agent_memory.retrieval.evidence_research_adapters import (
 )
 from agent_memory.retrieval.sqlite_census_delivery import SQLiteCensusDelivery
 from agent_memory.retrieval.sqlite_census_handoff import CensusRoute, SQLiteCensusHandoff
-from agent_memory.retrieval.sqlite_census_receipt_inbox import SQLiteCensusReceiptInbox
+from agent_memory.retrieval.sqlite_census_receipt_inbox import (
+    SQLiteCensusReceiptInbox, ExternallyAnchoredCensusReceiptInbox,
+    ReceiptAuthorityEntry, ReceiptAuthoritySnapshot,
+)
 
 START = datetime(2025, 8, 1, tzinfo=UTC)
 END = datetime(2025, 9, 1, tzinfo=UTC)
@@ -102,6 +105,57 @@ async def _contend(inbox, args, race, admin=None):
                 raise
             return status
         raise AssertionError("retry returned ACK after concurrent revocation")
+
+
+
+class _TestReceiptAuthority:
+    """Independent SQLite test double, not a production authority service."""
+    def __init__(self, path):
+        self.path = path
+
+    def _connect(self):
+        return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)
+
+    def initialize(self, binding, genesis):
+        with self.path.open("xb"):
+            pass
+        with closing(self._connect()) as db, db:
+            db.execute("CREATE TABLE authority (binding TEXT PRIMARY KEY, genesis TEXT NOT NULL)")
+            db.execute("CREATE TABLE log (seq INTEGER PRIMARY KEY, nonce TEXT UNIQUE NOT NULL, "
+                       "request_key TEXT UNIQUE NOT NULL, proof TEXT NOT NULL)")
+            db.execute("INSERT INTO authority VALUES(?,?)", (binding, genesis))
+
+    @staticmethod
+    def _head(db, binding):
+        row = db.execute("SELECT genesis FROM authority WHERE binding=?", (binding,)).fetchone()
+        if row is None:
+            raise PermissionError("unknown authority binding")
+        return db.execute("SELECT seq, nonce FROM log ORDER BY seq DESC LIMIT 1").fetchone() or (0, row[0])
+
+    def read(self, binding, key):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            stamp = self._head(db, binding)
+            row = db.execute("SELECT proof FROM log WHERE request_key=?", (key,)).fetchone()
+            return stamp, row[0] if row else None
+
+    def append(self, binding, expected, entry):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._head(db, binding) != expected:
+                raise PermissionError("external head changed")
+            head = expected[0] + 1, entry.nonce
+            db.execute("INSERT INTO log VALUES(?,?,?,?)", (*head, entry.request_key, entry.proof))
+            return head
+
+    def snapshot(self, binding):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            self._head(db, binding)
+            genesis = db.execute("SELECT genesis FROM authority").fetchone()[0]
+            entries = tuple(ReceiptAuthorityEntry(*row) for row in db.execute(
+                "SELECT nonce, request_key, proof FROM log ORDER BY seq"))
+            return ReceiptAuthoritySnapshot(genesis, entries)
 
 
 class IndependentReceiptTests(IsolatedAsyncioTestCase):
@@ -672,3 +726,100 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.inbox.audit_recovery(), 2)
         self.assertEqual(await self.inbox.accept(*self.args), "already_accepted")
         self.assertEqual(await self.inbox.accept(*other), "already_accepted")
+
+
+    def _external_inbox(self, live_read=None):
+        return ExternallyAnchoredCensusReceiptInbox(
+            self.home / "external-receiver.db",
+            checkpoint_path=self.home / "external-checkpoint.db",
+            anchor_path=self.home / "host" / "external-anchor.db",
+            authority_id="trusted-sender", scope=self.scope, recipient=ROUTE.recipient,
+            generation="external-generation-1", live_read=live_read or self.sender.read,
+            recovery_authority_id="independent-host",
+            recovery_authority=_TestReceiptAuthority(self.home / "authority.db"))
+
+    async def test_external_authority_replays_all_three_rolled_back_stores(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        for i, path in enumerate(inbox._paths):
+            self._backup(path, f"external-before-{i}")
+        self.assertEqual(await inbox.accept(*self.args), "accepted")
+        for i, path in enumerate(inbox._paths):
+            self._backup(f"external-before-{i}", path)
+        fresh = self._external_inbox()
+        for operation in (fresh.accept, fresh.read):
+            with self.assertRaises(PermissionError):
+                await operation(*self.args)
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        self.assertEqual((await fresh.read(*self.args)).count, 1)
+        await self.sender.set_route(ROUTE, allowed=False)
+        with self.assertRaises((PermissionError, ValueError)):
+            await fresh.read(*self.args)
+
+    async def test_external_commit_local_failure_is_recovered_not_accepted_twice(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        with closing(sqlite3.connect(inbox._paths[1])) as db, db:
+            db.execute("CREATE TRIGGER fail BEFORE UPDATE ON census_receiver_store "
+                       "BEGIN SELECT RAISE(ABORT, 'local failure after authority commit'); END")
+        with self.assertRaises(PermissionError):
+            await inbox.accept(*self.args)
+        self.assertEqual(inbox._read_authority()[0][0], 1)
+        with closing(sqlite3.connect(inbox._paths[0])) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
+        with closing(sqlite3.connect(inbox._paths[1])) as db, db:
+            db.execute("DROP TRIGGER fail")
+        fresh = self._external_inbox()
+        with self.assertRaises(PermissionError):
+            await fresh.accept(*self.args)
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+
+    async def test_external_same_header_rewrite_is_not_a_valid_prefix(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        await inbox.accept(*self.args)
+        for i, path in enumerate(inbox._paths):
+            table = "census_receiver_pins" if i else "census_receiver_receipts"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(f"UPDATE {table} SET binding=?", ("f" * 64,))
+        fresh = self._external_inbox()
+        for method in (fresh.accept, fresh.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        with self.assertRaises(PermissionError):
+            fresh.audit_recovery()
+
+    async def test_external_higher_unrelated_head_is_not_a_valid_prefix(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        await inbox.accept(*self.args)
+        for i, path in enumerate(inbox._paths):
+            table = "census_receiver_pins" if i else "census_receiver_receipts"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(f"INSERT INTO {table} VALUES(?,?)", ("a" * 64, "b" * 64))
+                db.execute("UPDATE census_receiver_store SET sequence=2, nonce=?", ("c" * 64,))
+        fresh = self._external_inbox()
+        with self.assertRaises(PermissionError):
+            fresh.audit_recovery()
+        with self.assertRaises(PermissionError):
+            await fresh.read(*self.args)
+
+    async def test_missing_external_authority_and_legacy_bypass_fail_closed(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        await inbox.accept(*self.args)
+        legacy = SQLiteCensusReceiptInbox(inbox._paths[0], checkpoint_path=inbox._paths[1],
+            anchor_path=inbox._paths[2], authority_id="trusted-sender", scope=self.scope,
+            recipient=ROUTE.recipient, generation="external-generation-1", live_read=self.sender.read)
+        with self.assertRaises(PermissionError):
+            await legacy.read(*self.args)
+        (self.home / "authority.db").unlink()
+        fresh = self._external_inbox()
+        for operation in (fresh.accept, fresh.read):
+            with self.assertRaises(PermissionError):
+                await operation(*self.args)
+        with self.assertRaises(PermissionError):
+            fresh.audit_recovery()
+        self.assertFalse((self.home / "authority.db").exists())
