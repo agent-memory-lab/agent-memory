@@ -130,6 +130,21 @@ def _field_values(records, field):
     return values
 
 
+def _field_context(scope, field, alias, values, *, truncated, incomplete):
+    """An incomplete prefix is not a transferable observation of absence."""
+    unknown = truncated or incomplete
+    state = None if unknown else _digest(("field-gap/2", scope.tenant_id, scope.namespace,
+                                          scope.workspace_id, scope.agent_id, min(len(values), 2)))
+    choices = ("stop", "followup") if unknown or not values else ("stop",)
+    baseline = "followup" if unknown else "stop"
+    if alias is not None:
+        if state is not None:
+            state = _digest(("alias-route/2", state, field, alias))
+        choices = ("canonical", "alias") if unknown or not values else ("stop",)
+        baseline = "canonical" if "canonical" in choices else "stop"
+    return state, choices, baseline
+
+
 async def capture_native(memory, cohort, case_id, *, query, field, training_revision=None,
                          one_shot=False, alias=None, prefer_alias=False, joint_lookup=False):
     """Freeze the stop-after-one baseline before observing follow-up outcomes.
@@ -192,17 +207,15 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         values = {} if backend.truncated else visible_values(records)
         if first is None:
             # Exclude random request IDs and future evidence from the visible prefix.
-            prefix = _digest((scope, query, field, tuple(r.key for r in records)))
-            state = _digest(("field-gap/1", scope.tenant_id, scope.namespace, scope.workspace_id,
-                             scope.agent_id, min(len(values), 2)))
-            choices = ("stop", "followup") if not values else ("stop",)
+            prefix = _digest(("field-prefix/2", scope, query, field, tuple(r.key for r in records),
+                              backend.truncated, backend.incomplete))
+            state, choices, baseline = _field_context(
+                scope, field, alias, values, truncated=backend.truncated, incomplete=backend.incomplete,
+            )
             if alias is not None:
                 # Both actions see identical first-search information.
                 prefix = _digest((prefix, alias))
-                state = _digest(("alias-route/1", state, field, alias))
-                choices = ("canonical", "alias") if not values else ("stop",)
-            first = Observation(cohort, case_id, prefix, state, choices,
-                                "canonical" if "canonical" in choices else "stop")
+            first = Observation(cohort, case_id, prefix, state, choices, baseline)
         # A first-round match alone must not conceal a visible counterclaim.
         # No progress on recheck remains an abstention, never a stale answer.
         if joint_lookup and len(backend.bundles) == 1:

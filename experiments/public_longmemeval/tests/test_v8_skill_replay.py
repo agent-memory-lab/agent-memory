@@ -214,3 +214,11 @@ def test_failure_veto_crosses_choice_sets_even_for_forced_action():
     failed = trial("c", success=False)
     forced = replace(failed, observation=replace(failed.observation, allowed_actions=("proceed",)))
     assert not train(T1, T2, forced).rules
+
+
+def test_unknown_state_cannot_activate_even_an_imported_rule():
+    unknown = replace(W, memory_sha256=None)
+    # A manually assembled/imported Skill cannot turn an unknown state into a
+    # learned rule, even if its fingerprint was explicitly pinned.
+    malformed = replace(SKILL, rules=(((None, tuple(sorted(ACTIONS))), "proceed"),))
+    assert malformed.choose(unknown, enabled_sha256=malformed.fingerprint, authorized=PINS) == "pause"

@@ -87,6 +87,9 @@ class Skill:
                        or c.tool_version == target.tool_version or c.at >= target.at
                        for c in self.exposures)):
             return observation.baseline
+        # Unknown or partial observations must never activate a learned rule.
+        if observation.memory_sha256 is None:
+            return observation.baseline
         context = observation.memory_sha256, tuple(sorted(observation.allowed_actions))
         action = dict(self.rules).get(context)
         return action if action in observation.allowed_actions else observation.baseline

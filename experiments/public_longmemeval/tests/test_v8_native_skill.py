@@ -494,3 +494,46 @@ def test_joint_conflict(tmp_path):
                     await capture_native(m, cohort, case, query="dispatch", field="identifier",
                                          joint_lookup=True)
     asyncio.run(run())
+
+
+def test_field_state_version_and_partial_prefix_fallback():
+    from experiments.public_longmemeval.v8_native_skill import _field_context
+    from agent_memory.evaluation.evidence import _digest
+
+    scope = MemoryScope("sandbox", user_id="one", session_id="one")
+
+    def context(values, alias=None, *, truncated=False, incomplete=False):
+        return _field_context(scope, "dock", alias, values, truncated=truncated, incomplete=incomplete)
+
+    empty = context({})
+    assert empty[0] is not None and empty[1:] == (("stop", "followup"), "stop")
+    assert empty[0] != _digest(("field-gap/1", scope.tenant_id, scope.namespace,
+                                scope.workspace_id, scope.agent_id, 0))
+    assert len({context(v)[0] for v in ({}, {"a": []}, {"a": [], "b": []})}) == 3
+    assert context({}, truncated=True) == (None, ("stop", "followup"), "followup")
+    assert context({"a": []}, incomplete=True) == (None, ("stop", "followup"), "followup")
+    assert context({}, "pier", truncated=True) == (None, ("canonical", "alias"), "canonical")
+    assert context({}, "pier")[0] != context({}, "wharf")[0]
+    assert context({"a": []})[1:] == (("stop",), "stop")
+
+
+def test_initial_partial_native_prefix_has_no_transfer_state(tmp_path, monkeypatch):
+    # Exercise the actual native reader path and inject an observed partial
+    # source at its integrity boundary; this is not a real clipping benchmark.
+    from experiments.public_longmemeval import v8_native_skill
+
+    async def run():
+        scope = MemoryScope("sandbox", user_id="partial", session_id="one")
+        cohort = Cohort("partial", "partial", CONTRACT, datetime(2026, 2, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "partial.db", scope=scope) as memory:
+            await memory.remember("Dispatch briefing.")
+            args = dict(case_id="partial", query="dispatch", field="dock", one_shot=True)
+            normal = await capture_native(memory, cohort, **args)
+            assert normal.observation.memory_sha256 is not None
+            monkeypatch.setattr(v8_native_skill, "complete_source_metadata_matches", lambda _: False)
+            partial = await capture_native(memory, cohort, **args)
+            assert partial.truncated and partial.trial is None
+            assert partial.observation.memory_sha256 is None
+            assert partial.observation.prefix_sha256 != normal.observation.prefix_sha256
+            assert partial.observation.baseline == "followup"
+    asyncio.run(run())
