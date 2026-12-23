@@ -68,3 +68,49 @@ class Dialogue(IsolatedAsyncioTestCase):
         for bad in (replace(w, event_ids=w.event_ids[:2]), replace(w, event_ids=w.event_ids[::-1]),
                     replace(w, scope=replace(self.scope, session_id="foreign"))):
             self.assertRaisesRegex(ValueError, "window", self.detect, bad, b)
+
+    async def test_automatic_former_preserves_both_antecedents(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        expected, bundle = await self.collect("Atlas room is West.", "Vega room is South.",
+                                              "Actually, make the former East.")
+        window = await _discover_window(self.m)
+        self.assertEqual(window, expected)
+        rows = self.detect(window, bundle)
+        self.assertEqual(rows[-1].claims[0].field, self.room)
+        self.assertEqual(rows[-1].dependencies, (rows[0].source, rows[1].source))
+        await self.m.forget(memory_ids=(expected.event_ids[1],), erase=True)
+        with self.assertRaises(ValueError):
+            await _discover_window(self.m)
+
+    async def test_automatic_chinese_latter(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        self.fields = Field("星云", "地点"), Field("银河", "地点")
+        _, bundle = await self.collect("星云地点是北京。", "银河地点是上海。", "后者换成成都。",
+                                       question="星云 银河 地点")
+        rows = self.detect(await _discover_window(self.m), bundle)
+        self.assertEqual(rows[-1].claims[0].field, self.fields[1])
+        self.assertEqual(len(rows[-1].dependencies), 2)
+
+    async def test_no_inferred_window_across_speakers(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        await self.m.remember("Atlas room is West.", actor="first")
+        await self.m.remember("Make it East.", actor="second")
+        with self.assertRaises(ValueError):
+            await _discover_window(self.m)
+
+    async def test_no_silent_truncation_at_eight(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        for i in range(9):
+            await self.m.remember(f"Atlas room is R{i}.")
+        with self.assertRaises(ValueError):
+            await _discover_window(self.m)
+
+    async def test_ordinal_requires_comparable_pair(self):
+        self.fields = self.room, Field("Vega", "cost")
+        w, b = await self.collect("Atlas room is West.", "Vega cost is 90.", "Make the latter East.")
+        self.assertRaisesRegex(ValueError, "incomparable", self.detect, w, b)
+
+    async def test_ordinal_after_a_topic_switch_is_ambiguous(self):
+        w, b = await self.collect("Atlas room is West.", "Vega room is South.",
+                                  "Vega room moved to East.", "Make the former North.")
+        self.assertRaisesRegex(ValueError, "ambiguous", self.detect, w, b)

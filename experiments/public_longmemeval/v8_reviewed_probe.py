@@ -36,7 +36,7 @@ class BoundPreview(fixtures.Amendments):
             self.assertFalse(rejected.citations)
         self.assertFalse(runtime.receipts)
 
-    async def dispatch(self, when=None, budget=256, automatic=False, dialogue=None):
+    async def dispatch(self, when=None, budget=256, automatic=False, dialogue=None, auto_dialogue=False):
         from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
         from .v8_reviewed_amendments import answer_reviewed
 
@@ -48,6 +48,8 @@ class BoundPreview(fixtures.Amendments):
         async def authorize(*args):
             if when == "before":
                 await change()
+            elif when == "unseen":
+                await self.m.remember("Zircon memorandum.")
             return when != "denied"
 
         async def adapter(prompt, records, allowance):
@@ -68,7 +70,7 @@ class BoundPreview(fixtures.Amendments):
         if dialogue is not None:
             mode["dialogue"] = dialogue
         answer = await answer_reviewed(self.m, self.question, fields=(self.room,), at=self.at,
-                                       reader=runtime.bind(route), budget=budget, **mode)
+                                       reader=runtime.bind(route), budget=budget, auto_dialogue=auto_dialogue, **mode)
         self.assertEqual(answer.model_calls, len(sent))
         return answer, sent
 
@@ -97,6 +99,25 @@ class BoundPreview(fixtures.Amendments):
         await self.m.forget(memory_ids=(ids[1],), erase=True)
         with self.assertRaisesRegex(ValueError, "window"):
             await self.dispatch(automatic=True, dialogue=window)
+
+    async def test_autonomous_inventory_without_turn_ids(self):
+        from agent_memory import AgentMemory, MemoryScope
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.m = await self.enterAsyncContext(AgentMemory.local(Path(tmp.name)/"new.db",
+                                             scope=MemoryScope("lab", session_id="auto")))
+        texts = ("Atlas room is West.", "Actually, make that East.", "North instead.")
+        self.question = "Atlas room"
+        for text in texts:
+            await self.m.remember(text)
+        result, sent = await self.dispatch(automatic=True, auto_dialogue=True)
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual({e["text"] for e in sent[0]["evidence"]}, set(texts))
+        # This new event does not match either retrieval query.
+        changed, sent = await self.dispatch("unseen", automatic=True, auto_dialogue=True)
+        self.assertEqual((changed.status, sent), ("delivery_changed", []))
 
     async def test_accounted_reader(self):
         result, sent = await self.dispatch()

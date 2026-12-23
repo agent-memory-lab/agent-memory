@@ -1,6 +1,6 @@
 """An opt-in, contiguous single-speaker window for implicit corrections.
 
-The host supplies the complete ordered event IDs for one conversation, never
+Native SQLite or the host supplies ordered event IDs for one conversation, never
 links or answer labels. Missing, displaced and extra events block dispatch.
 Surface cues expand native retrieval only. Never append them to the question.
 """
@@ -32,7 +32,7 @@ class DialogueWindow:
     def expand(self, query):
         if query.scope != self.scope or len(self.event_ids) > query.limit:
             raise ValueError("incompatible dialogue scope or recall limit")
-        cues = ' actually instead make that sorry meant rather "not" "no" 还是 不对 说错了 换成 定在 不是'
+        cues = ' actually instead make that sorry meant rather former latter 前者 后者 "not" "no" 还是 不对 说错了 换成 定在 不是'
         return replace(query, text=query.text + cues, request_id=str(uuid4()))
 
 
@@ -71,3 +71,60 @@ def implicit(text, history):
     if len(fields) != 1:
         raise ValueError("ambiguous dialogue antecedent")
     return fields[0], value, True, old
+
+
+def _session_inventory(repository, scope):
+    """Read only membership under a single SQLite snapshot; never hydrate text."""
+    from contextlib import closing
+
+    key = scope.partition_key()
+    with closing(repository._connect()) as db:
+        db.execute("BEGIN")
+        gap = db.execute("SELECT 1 FROM memory_tombstones WHERE partition_key=? "
+                         "AND memory_table='events' LIMIT 1", (key,)).fetchone()
+        rows = db.execute("SELECT id,actor,occurred_at,archived_at,event_type FROM events "
+                          "WHERE partition_key=? ORDER BY occurred_at,id LIMIT 9", (key,)).fetchall()
+    if (gap or not 2 <= len(rows) <= 8 or len({r[1] for r in rows}) != 1
+            or any(not r[1] or r[3] is not None or r[4] != "agent.memory" for r in rows)
+            or len({r[2] for r in rows}) != len(rows)):
+        raise ValueError("incomplete or ambiguous conversation")
+    return DialogueWindow(scope, tuple(r[0] for r in rows))
+
+
+async def _discover_window(memory):
+    """Exact session, single actor. Internal IDs still require native authorization."""
+    import asyncio
+    from agent_memory.sqlite import SQLiteMemoryRepository
+
+    kernel, scope = memory.provider, memory.scope
+    repository = getattr(kernel, "_repository", None)
+    if type(repository) is not SQLiteMemoryRepository or not scope.session_id:
+        raise ValueError("native SQLite session required")
+    async with kernel.serving_access(scope):
+        return await asyncio.to_thread(_session_inventory, repository, scope)
+
+
+_ORDINAL = re.compile(
+    rf"(?:actually,? )?(?:make )?the (former|latter)(?: one)?(?: is| should be)? ({_EN})(?: instead)?"
+    rf"|(前者|后者)(?:改为|换成|还是选|定在)({_ZH}?)吧?", re.I | re.ASCII,
+)
+
+
+def ordinal_change(text, history):
+    """Only a pair of distinct subjects sharing a field, or two fields of one subject."""
+    from .v8_explicit_changes import _UNSAFE
+    if len(text) > 160:
+        return None
+    match = _ORDINAL.fullmatch(text.strip().removesuffix(".").removesuffix("。"))
+    if not match:
+        return None
+    ordinal, value = [v for v in match.groups() if v]
+    if (len(history) != 2 or _UNSAFE.search(value) or value.lower() in
+            {"not", "unknown", "cancelled", "maybe", "pending", "it", "that", "none"}
+            or re.search("吗|呢|或者|的话|待定|也许|可能|试试", value)):
+        raise ValueError("ambiguous paired correction")
+    left, right = history
+    if left.subject != right.subject and left.attribute != right.attribute:
+        raise ValueError("incomparable dialogue referents")
+    selected = left if ordinal.lower() in ("former", "前者") else right
+    return selected, value, True, None

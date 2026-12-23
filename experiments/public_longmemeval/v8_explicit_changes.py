@@ -70,7 +70,7 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
         _instant(item.occurred_at)
     items = sorted(items, key=lambda m: (m.occurred_at, m.id))
     if dialogue is not None:
-        from .v8_dialogue_changes import DialogueWindow, implicit
+        from .v8_dialogue_changes import DialogueWindow, implicit, ordinal_change
         if type(dialogue) is not DialogueWindow:
             raise ValueError("typed dialogue window required")
         dialogue.validate(scope, items)
@@ -79,8 +79,12 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
     for item in items:
         ref = _whole_source(item)
         parsed = _parse(item.text, prefixes)
+        paired = None
         if parsed is None and dialogue is not None:
-            parsed = implicit(item.text, history)
+            paired = ordinal_change(item.text, history)
+            if paired and len(reviews) != 2:
+                raise ValueError("ambiguous dialogue sequence")
+            parsed = paired or implicit(item.text, history)
             if parsed is None:
                 raise ValueError("unresolved dialogue turn")
         if parsed is None:
@@ -93,7 +97,7 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
         if changed:
             if not prior or (old is not None and old != prior[1]) or value == prior[1]:
                 raise ValueError("missing or conflicting predecessor")
-            dependencies = (prior[2],)
+            dependencies = tuple(r.source for r in reviews) if paired else (prior[2],)
         elif prior and value != prior[1]:
             # A new assertion alone cannot resolve competing values.
             raise ValueError("conflicting assertions require review")

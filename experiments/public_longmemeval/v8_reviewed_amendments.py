@@ -5,7 +5,7 @@ counterclaims, in the same scope. Missing review stays mandatory. A fact's
 business date does not authorize historical access or establish known time.
 This compiler neither infers truth nor grants read permission.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 
@@ -118,7 +118,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((tuple(ref for ref in whole if ref in keep),),)
 
 
-async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, budget=256):
+async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, auto_dialogue=False, budget=256):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -131,6 +131,11 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
     memory._require_initialized()
     if budget > reader.exact_input_budget:
         raise ValueError("budget exceeds reader reservation")
+    if type(auto_dialogue) is not bool or (auto_dialogue and (dialogue is not None or vocabulary is None)):
+        raise ValueError("automatic dialogue requires vocabulary and no supplied window")
+    if auto_dialogue:
+        from .v8_dialogue_changes import _discover_window
+        dialogue = await _discover_window(memory)
     query, bundle, guard = await memory._evidence_candidates(question)
     if dialogue is not None:
         from .v8_dialogue_changes import DialogueWindow
@@ -148,12 +153,26 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         from .v8_explicit_changes import infer_changes
         reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
-    return query, snap, guard, premises
+    if auto_dialogue:
+        original_guard = guard
+
+        async def guard(request, original):
+            authorized = await original_guard(request, original)
+            try:
+                unchanged = await _discover_window(memory) == dialogue
+            except ValueError:
+                unchanged = False
+            if not unchanged:
+                # Drop the authorized event set; the Reader reports delivery_changed
+                # with actual usage even if the change happened during model I/O.
+                return replace(authorized, relevant_memories=(), citations=())
+            return authorized
+    return query, snap, guard, premises, dialogue
 
 
 async def prepare_reviewed(memory, question, *, reader, budget=256, **review):
     """Preview only. A packet never authorizes a subsequent send."""
-    query, snap, guard, premises = await _reviewed(memory, question, reader=reader, budget=budget, **review)
+    query, snap, guard, premises, window = await _reviewed(memory, question, reader=reader, budget=budget, **review)
     from agent_memory.retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
     result = minimum_evidence(snap, question, premises, count_input=reader.evidence_counter(query, budget),
                               input_budget=budget, item_limit=8)
@@ -164,7 +183,7 @@ async def prepare_reviewed(memory, question, *, reader, budget=256, **review):
 
 async def answer_reviewed(memory, question, *, reader, budget=256, **review):
     """Opt-in #71 native current-query Reader. No packet reuse."""
-    query, snap, guard, premises = await _reviewed(memory, question, reader=reader, budget=budget, **review)
+    query, snap, guard, premises, window = await _reviewed(memory, question, reader=reader, budget=budget, **review)
     if getattr(memory, "_recall_pipeline", None) is not None:
         raise ValueError("requires native candidate refresh")
     retrieve = getattr(memory._provider, "retrieve_event_candidates", None)
@@ -174,7 +193,6 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
     async def current_pool(request, original):
         # A guard over old IDs alone cannot see a newly inserted correction.
         # BoundReader compares these rows and citations before and after I/O.
-        window = review.get("dialogue")
         fresh = await retrieve(window.expand(request) if window is not None else request)
         require_validated_delivery(fresh)
         if (fresh.relevant_memories != original.relevant_memories
