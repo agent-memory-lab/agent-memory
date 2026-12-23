@@ -39,14 +39,16 @@ class OpenProofRefresh:
             self._pending.set()
         self._answer_digest = None
 
-    async def refresh(self, loop: EvidenceResearchLoop, contract: QueryContract) -> ResearchResult:
+    async def refresh(
+        self, loop: EvidenceResearchLoop, contract: QueryContract, *, _fence=None,
+    ) -> ResearchResult:
         if self._pending is not None:
             raise RuntimeError("proof_refresh_in_progress")
         if (type(contract) is not QueryContract or contract.fingerprint != self._contract
                 or type(loop) is not EvidenceResearchLoop or loop.proof_context_sha256 is None
                 or loop.requirement_graph is None):
             raise ValueError("bound_proof_refresh_required")
-        self._pending = asyncio.Event()
+        self._pending = asyncio.Event() if _fence is None else _fence
         last = self._answer_digest
         self._answer_digest = None
         try:

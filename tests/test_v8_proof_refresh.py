@@ -14,6 +14,7 @@ from agent_memory.retrieval.evidence_research_contracts import (
     ResearchLimits, TemporalResolution, digest,
 )
 from agent_memory.retrieval.proof_refresh import OpenProofRefresh
+from agent_memory.retrieval.sqlite_proof_refresh import SQLiteProofWatch
 from agent_memory.retrieval.requirement_graph import EvidenceRequirementGraph
 
 
@@ -144,4 +145,114 @@ def test_invalidation_during_retrieval_prevents_new_reader_calls(tmp_path):
             valid = await refresh.refresh(loop, contract)
             validate_proven_result(valid)
             assert refresh.revisions == (1, 1) and len(seen) == 1
+    asyncio.run(run())
+
+
+def test_native_watch_empty_insert_delete_and_refresh_without_manual_notification(tmp_path):
+    async def run():
+        scope = MemoryScope("auto-proof", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract)
+            empty = await watch.next_change()
+            assert empty.status == "partial" and not empty.answer
+            assert await watch.next_change() is None
+            # Commit after polling starts, with no host call to invalidate.
+            pending = asyncio.create_task(watch.next_change(polls=20))
+            await asyncio.sleep(0)
+            old = await memory.remember("Cobalt rehearsal 2026-02-15")
+            first = await pending
+            validate_proven_result(first)
+            assert first.answer.endswith("2026-02-15") and first.calls == 5
+            before = len(seen)
+            # Native retrieval itself writes evolution_records to this database.
+            assert await watch.next_change(polls=2) is None and len(seen) == before
+            await memory.forget(memory_ids=(old.event_id,), erase=True)
+            erased = await watch.next_change()
+            assert erased.status == "partial" and not erased.answer and not erased.evidence
+            await memory.remember("Cobalt rehearsal 2026-03-12")
+            current = await watch.next_change()
+            validate_proven_result(current)
+            assert current.answer.endswith("2026-03-12")
+            assert current.calls <= contract.limits.max_calls and current.model_calls == 0
+            assert await watch.next_change() is None
+            with pytest.raises(ValueError, match="poll_budget"):
+                await watch.next_change(polls=21)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("boundary", ["search", "final", "missing_trigger"])
+def test_native_watch_fences_concurrent_commits_even_during_last_guard(tmp_path, boundary):
+    async def run():
+        scope = MemoryScope("proof-race", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract)
+            backend = loop.backend
+            search, guard = backend.search, backend.finalize
+            checks = []
+
+            async def observe_search(*args):
+                result = await search(*args)
+                if boundary == "search":
+                    await memory.remember("Cobalt rehearsal 2026-03-12")
+                return result
+
+            async def observe_guard(*args):
+                result = await guard(*args)
+                checks.append(1)
+                if len(checks) == 2:
+                    if boundary == "missing_trigger":
+                        with backend.repository._connection() as db:
+                            db.execute("DROP TRIGGER open_proof_watch_events_INSERT")
+                    else:
+                        await memory.remember("Cobalt rehearsal 2026-03-12")
+                return result
+
+            backend.search, backend.finalize = observe_search, observe_guard
+            stale = await watch.next_change(polls=20)
+            assert stale.reason == "refresh_invalidated" and stale.answer is None
+            assert not stale.evidence and not stale.events and not hasattr(stale, "proof")
+            assert stale.calls == (1 if boundary == "search" else 5)
+            assert len(seen) == (0 if boundary == "search" else 1)
+            backend.search, backend.finalize = search, guard
+            if boundary == "missing_trigger":
+                with pytest.raises(ValueError, match="trigger_unavailable"):
+                    await watch.next_change()
+                return
+            conflict = await watch.next_change()
+            assert len(seen[-1]) == 2 and conflict.status == "partial" and not conflict.answer
+            assert await watch.next_change() is None
+    asyncio.run(run())
+
+
+def test_native_watch_ignores_rollback_and_preserves_cancelled_work(tmp_path):
+    async def run():
+        scope = MemoryScope("proof-rollback", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            row = await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract)
+            validate_proven_result(await watch.next_change())
+            repository = loop.backend.repository
+            update = "UPDATE events SET content=content WHERE id=?"
+            with repository._connection() as db:
+                assert db.execute(update, (row.event_id,)).rowcount == 1
+                db.rollback()
+            assert await watch.next_change() is None
+            with repository._connection() as db:
+                assert db.execute(update, (row.event_id,)).rowcount == 1
+
+            async def cancelled(*args):
+                raise asyncio.CancelledError
+
+            search = loop.backend.search
+            loop.backend.search = cancelled
+            with pytest.raises(asyncio.CancelledError):
+                await watch.next_change()
+            loop.backend.search = search
+            validate_proven_result(await watch.next_change())
+            assert len(seen) == 2
+            assert await watch.next_change() is None
     asyncio.run(run())

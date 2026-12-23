@@ -111,3 +111,9 @@
 03 [OpenProofRefresh](../../../src/agent_memory/retrieval/proof_refresh.py) 在单事件循环内接收宿主显式失效通知，阻止后续调用和过时交付。下次请求在独立预算内重新取证。真实 SQLite 测试覆盖擦除、空范围、替换、并发新增冲突及检索中失效。扩展回归 146 通过，22 项未配置 PostgreSQL 跳过。无持久变更订阅。
 
 04 [capture_native](../../../experiments/public_longmemeval/v8_native_skill.py) 从 SQLite 实际检索形成经授权版本约束的离线试验。行程、图书任务用于训练，物流和会议各找回一个字段，缺字段任务空查一次。撤销授权后回退。35 项通过，包含 5 个受控实库用例。工具版本仅按标签隔离，未用业务轨迹，尚不能推断生产收益。
+
+### 2026-12-23 · 03/04 · 自动变更检测和跨版本迁移
+
+03 显式启用 [SQLiteProofWatch](../../../src/agent_memory/retrieval/sqlite_proof_refresh.py) 在库内安装 12 张源表的 36 个触发器。每次 next_change(polls=20) 最多轮询 20 次、每次间隔 50 毫秒、至多重查一次。库级保守失效，写入回滚与检索日志不触发。外部权限、时间和恢复仍需通知。5 项新增测试重复三轮通过。
+
+04 固定本批实验代码，在两个独立 Python 3.13 环境以 [v8_transfer_probe](../../../experiments/public_longmemeval/v8_transfer_probe.py) 的 freeze 与 verify 子命令通过管道传递冻结技能。将 PYTHONPATH 分别指向 4d2903f4 和 851e0529 的 src，需 pytest 和启用断言。两端检查 kernel.py、question_packing.py 摘要。受控五组任务中，目标端原生 retrieve 找回 4 项，契约接口单查 1 项，契约内置补查与迁移策略均 3 项、9 次检索、26 次循环调用、字段 JSON 共 679 字节。长字段超出每次 256 字节限制。相对内置补查无增益，不启用。未测生产数据。
