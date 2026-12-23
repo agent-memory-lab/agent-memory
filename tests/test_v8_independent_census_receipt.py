@@ -919,3 +919,70 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         await self.sender.set_route(ROUTE, allowed=False)
         with self.assertRaises((PermissionError, ValueError)):
             await fresh.read(*self.args)
+
+
+    async def test_postgres_authority_terminated_session_fails_closed(self):
+        # Terminate only this test's own PG backend, not the shared CI service.
+        # This is real server-side connection loss before commit, not a mocked
+        # psycopg exception or a claim about a network partition after commit.
+        from contextlib import contextmanager
+        import psycopg
+
+        authority = self._postgres_receipt_authority()
+
+        def receiver():
+            return ExternallyAnchoredCensusReceiptInbox(
+                self.home / "pg-kill-receiver.db",
+                checkpoint_path=self.home / "pg-kill-checkpoint.db",
+                anchor_path=self.home / "host" / "pg-kill-anchor.db",
+                authority_id="trusted-sender", scope=self.scope, recipient=ROUTE.recipient,
+                generation="pg-kill-generation-1", live_read=self.sender.read,
+                recovery_authority_id="independent-pg-host", recovery_authority=authority)
+
+        inbox = receiver()
+        inbox.provision_new()
+        transaction = authority._transaction
+
+        @contextmanager
+        def terminated_transaction():
+            with transaction() as db:
+                yield db
+                # A separate authenticated connection terminates the current
+                # transaction's actual backend after its SQL has executed.
+                with psycopg.connect(authority._dsn) as control:
+                    self.assertTrue(control.execute(
+                        "SELECT pg_terminate_backend(%s, 5000)",
+                        (db.info.backend_pid,)).fetchone()[0])
+                # Observe the real connection failure before the transaction
+                # manager can commit or return a successful acknowledgement.
+                db.execute("SELECT 1")
+
+        append = authority.append
+
+        def interrupted_append(*args):
+            with patch.object(authority, "_transaction", terminated_transaction):
+                return append(*args)
+
+        with patch.object(authority, "append", interrupted_append):
+            with self.assertRaises(PermissionError):
+                await inbox.accept(*self.args)
+        self.assertEqual(inbox._read_authority()[0][0], 0)
+        with closing(sqlite3.connect(inbox._paths[0])) as db:
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
+
+        fresh = receiver()
+        self.assertEqual(fresh.audit_recovery(), 0)
+        self.assertEqual(await fresh.accept(*self.args), "accepted")
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        self.assertEqual(fresh._read_authority()[0][0], 1)
+        # A previously accepted request cannot be confirmed using local
+        # state when the current authority read loses its connection.
+        with patch.object(authority, "_transaction", terminated_transaction):
+            for operation in (fresh.read, fresh.accept):
+                with self.assertRaises(PermissionError):
+                    await operation(*self.args)
+        self.assertEqual((await fresh.read(*self.args)).count, 1)
+        await self.sender.set_route(ROUTE, allowed=False)
+        with self.assertRaises((PermissionError, ValueError)):
+            await fresh.read(*self.args)
