@@ -69,3 +69,21 @@ class Amendments(IsolatedAsyncioTestCase):
         await self.m.forget(memory_ids=(self.rows[1].source.source_id,),erase=True)
         self.bundle = await self.m.recall(self.question)
         self.assertRaises(ValueError,self.selected,*self.rows)
+
+    def test_reviewed_fragments_keep_both_versions_and_unknown_restores_whole(self):
+        a,b,c,d = self.rows
+        first = replace(a.source, span=SourceSpan(0, 5))
+        last = replace(a.source, span=SourceSpan(19, a.source.source_chars))
+        sliced = replace(a, fragments=(first, last))
+        self.assertEqual(self.selected(sliced,b,c,d), {first,last,b.source})
+        # Unknown dependencies require every full turn, even reviewed sources.
+        self.assertEqual(self.selected(sliced,b,c), {r.source for r in self.rows})
+
+    def test_reviewed_fragments_reject_wrong_identity_and_overlap(self):
+        a,b,_,_ = self.rows
+        first = replace(a.source, span=SourceSpan(0, 5))
+        overlap = replace(a.source, span=SourceSpan(4, 8))
+        for fragments in ((b.source,), (replace(first, revision="a"*64),),
+                          (first, overlap), (first, first)):
+            with self.assertRaises(ValueError):
+                replace(a, fragments=fragments)

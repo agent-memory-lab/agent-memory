@@ -1,0 +1,35 @@
+name: V8 reviewed fragments native integration
+on:
+  push:
+    branches: [codex/v8-sprint-semantic-1223]
+    paths:
+      - .github/workflows/v8-reviewed-grouped.yml
+      - experiments/public_longmemeval/v8_reviewed_amendments.py
+      - experiments/public_longmemeval/v8_reviewed_grouped_probe.py
+      - experiments/public_longmemeval/tests/test_v8_reviewed_amendments.py
+permissions:
+  contents: read
+jobs:
+  native-reviewed-grouped:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7a6b8ab3f5f10fe7e57daa5429510163670dd817
+          path: native-work
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify native reviewed-span dispatch without models
+        env:
+          PYTHONPATH: native-work/src:src
+        run: |
+          set -euo pipefail
+          test "$(git -C native-work rev-parse HEAD)" = 7a6b8ab3f5f10fe7e57daa5429510163670dd817
+          python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments
+          python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe

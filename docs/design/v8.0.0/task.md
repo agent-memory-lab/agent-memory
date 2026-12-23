@@ -139,3 +139,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### 2026-12-24 · V8-02/26 · 在窗口生成阶段保留已审核义务
 
 上一提交 required_spans 只进入选证器，词项 Top-7 窗口可能先丢掉已审核的必要原文。本批仅在显式义务模式下优先保留覆盖必要区间的候选，并使用原有合并后的句段边界生成不超过 900 字符的同源连续包络（保留相邻更正及限定）；不截取未经审核的任意片段。超出冻结候选池或来源长度时拒绝，不读取新来源。无词项但明确必要的窗口不再被词项过滤。保持默认窗口顺序和每源一连续窗口限制，不修改固定四路工作流，不代表跨分片原生集成。新增 4 个测试方法，待 CI，复现 python -m unittest experiments.public_longmemeval.tests.test_v8_budget_windows experiments.public_longmemeval.tests.test_v8_budget_portfolio experiments.public_longmemeval.tests.test_v8_budget_delivery。代理计量不是实际 Token、QA 或成本验收；回退本批三个实验文件、测试及台账清单。
+
+### 2026-12-24 · V8-02/26 · 已审核区间接入原生分组 Reader（待 CI）
+
+在 #79 的现有 Review 中增加可选 fragments，可信宿主必须对整轮声明、限定、更正、反证及依赖的联合充分性负责；原文修订、来源长度、区间、重复/重叠校验，未知审核存在时整个候选池恢复整轮。只在已审核闭合候选池中将必要来源编译为同一 Premise 的全部必要区间，不增加独立选择器。原有 answer_reviewed 仍调用 #71 BoundReader、minimum_evidence、候选刷新及交付 Guard；新增轻量工作流固定 #71 7a6b8ab3f5f10fe7e57daa5429510163670dd817，用真实 SQLite 和原生 GroupedGenerativeEvidenceReader 对照整轮超预算、分片交付、差一预算、派发前/中擦除。模拟传输和完整模板字节代理，不是实际 Tokenizer、真实 QA 或成本验收。新增两项编译回归及四项原生调用专项，均待 CI；不改变既有四路工作流，不读取留出或启动模型。回退本批 Review 扩展、对应测试、轻量工作流及台账清单。

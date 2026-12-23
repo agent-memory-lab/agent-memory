@@ -55,6 +55,10 @@ class Review:
     source: SourceEvidence
     claims: tuple[Claim, ...]
     dependencies: tuple[SourceEvidence, ...] = ()
+    # Explicit trusted whole-turn review: these fragments jointly retain every
+    # reviewed claim, qualification, counterclaim and dependency needed from
+    # this source. Inferred/unknown reviews leave this empty (whole turn).
+    fragments: tuple[SourceEvidence, ...] = ()
 
     def __post_init__(self):
         if type(self.source) is not SourceEvidence or not self.source.revision:
@@ -62,6 +66,19 @@ class Review:
         for group, kind in ((self.claims, Claim), (self.dependencies, SourceEvidence)):
             if type(group) is not tuple or len(group) > 16 or any(type(c) is not kind for c in group):
                 raise ValueError("invalid review")
+        if (type(self.fragments) is not tuple or len(self.fragments) > 16
+                or any(type(f) is not SourceEvidence for f in self.fragments)):
+            raise ValueError("invalid reviewed fragments")
+        if self.fragments:
+            if self.source.span.start != 0 or self.source.span.end != self.source.source_chars:
+                raise ValueError("whole-source review required for fragments")
+            ordered = sorted(self.fragments, key=lambda f: (f.span.start, f.span.end))
+            if any((f.source_id, f.revision, f.source_chars) != (
+                    self.source.source_id, self.source.revision, self.source.source_chars)
+                    or not self.source.span.contains(f.span) for f in ordered):
+                raise ValueError("fragment outside reviewed source revision")
+            if any(a.span.end > b.span.start for a, b in zip(ordered, ordered[1:])):
+                raise ValueError("overlapping reviewed fragments")
         if not self.claims:
             raise ValueError("omit incomplete reviews, do not assert irrelevance")
 
@@ -115,7 +132,15 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
             if dep not in keep:
                 keep.add(dep)
                 pending.append(dep)
-    return ((tuple(ref for ref in whole if ref in keep),),)
+    # An unreviewed candidate can have unknown dependencies on arbitrary text.
+    # In that case preserve all original whole turns, not even reviewed slices.
+    if len(index) != len(whole):
+        return ((tuple(whole),),)
+    selected = tuple(fragment for ref in whole if ref in keep
+                     for fragment in (index[ref].fragments or (ref,)))
+    if not 1 <= len(selected) <= 16:
+        raise ValueError("reviewed fragment inventory exceeds premise limit")
+    return ((selected,),)
 
 
 async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, auto_dialogue=False, speaker_local=False, budget=256):
