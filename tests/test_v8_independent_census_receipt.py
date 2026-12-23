@@ -823,3 +823,99 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             fresh.audit_recovery()
         self.assertFalse((self.home / "authority.db").exists())
+
+    def _postgres_receipt_authority(self):
+        # The PG service is outside all three SQLite files. Never test against
+        # a non-test database or remove a schema supplied by the environment.
+        from urllib.parse import urlsplit, unquote
+        from uuid import uuid4
+
+        dsn = os.getenv("AGENT_MEMORY_TEST_POSTGRES_DSN", "").strip()
+        if not dsn:
+            self.skipTest("AGENT_MEMORY_TEST_POSTGRES_DSN is not configured")
+        parsed = urlsplit(dsn)
+        self.assertIn(parsed.scheme, ("postgres", "postgresql"))
+        self.assertIn("test", unquote(parsed.path.lstrip("/")).casefold())
+        import psycopg
+        from psycopg import sql
+        from agent_memory_postgres.receipt_authority import PostgresReceiptAuthority
+
+        schema = "receipt_test_" + uuid4().hex
+        with psycopg.connect(dsn) as db:
+            db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+
+        def cleanup():
+            with psycopg.connect(dsn) as db:
+                db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+        self.addCleanup(cleanup)
+        authority = PostgresReceiptAuthority(dsn, schema=schema)
+        authority.install()
+        return authority
+
+    async def test_postgres_authority_cas_race_binding_and_unique_key(self):
+        authority = self._postgres_receipt_authority()
+        binding, genesis = "a"*64, "b"*64
+        authority.initialize(binding, genesis)
+        with self.assertRaises(PermissionError):
+            authority.initialize(binding, genesis)
+        with self.assertRaises(PermissionError):
+            authority.read("f"*64, None)
+        first = ReceiptAuthorityEntry("c"*64, "1"*64, "2"*64)
+        second = ReceiptAuthorityEntry("d"*64, "3"*64, "4"*64)
+
+        async def attempt(entry):
+            try:
+                return await asyncio.to_thread(authority.append, binding, (0, genesis), entry)
+            except PermissionError:
+                return None
+
+        results = await asyncio.gather(attempt(first), attempt(second))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        winner, loser = (first, second) if results[0] is not None else (second, first)
+        head = (1, winner.nonce)
+        self.assertEqual(authority.read(binding, winner.request_key), (head, winner.proof))
+        with self.assertRaises(PermissionError):
+            authority.append(binding, head, replace(loser, request_key=winner.request_key))
+        self.assertEqual(authority.read(binding, loser.request_key), (head, None))
+        self.assertEqual(authority.append(binding, head, loser), (2, loser.nonce))
+        self.assertEqual(authority.snapshot(binding),
+                         ReceiptAuthoritySnapshot(genesis, (winner, loser)))
+
+    async def test_postgres_authority_lost_ack_rollback_replay_and_revocation(self):
+        authority = self._postgres_receipt_authority()
+
+        def receiver():
+            return ExternallyAnchoredCensusReceiptInbox(
+                self.home / "pg-receiver.db",
+                checkpoint_path=self.home / "pg-checkpoint.db",
+                anchor_path=self.home / "host" / "pg-anchor.db",
+                authority_id="trusted-sender", scope=self.scope, recipient=ROUTE.recipient,
+                generation="pg-generation-1", live_read=self.sender.read,
+                recovery_authority_id="independent-pg-host", recovery_authority=authority)
+
+        inbox = receiver()
+        inbox.provision_new()
+        for i, path in enumerate(inbox._paths):
+            self._backup(path, f"pg-before-{i}")
+        append = authority.append
+
+        def lost_ack(*args):
+            append(*args)
+            raise PermissionError("simulated lost authority commit acknowledgement")
+
+        with patch.object(authority, "append", lost_ack):
+            with self.assertRaises(PermissionError):
+                await inbox.accept(*self.args)
+        self.assertEqual(inbox._read_authority()[0][0], 1)
+        self.assertEqual(receiver().audit_recovery(), 1)
+        for i, path in enumerate(inbox._paths):
+            self._backup(f"pg-before-{i}", path)
+        fresh = receiver()
+        with self.assertRaises(PermissionError):
+            await fresh.accept(*self.args)
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        await self.sender.set_route(ROUTE, allowed=False)
+        with self.assertRaises((PermissionError, ValueError)):
+            await fresh.read(*self.args)
