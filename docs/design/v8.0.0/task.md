@@ -176,3 +176,8 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 显式历史更正的主体与属性绑定（待 CI）
 
 发现原生 discover_premises 的版本检查将任意词项命中当旧值、任意 change 动词当新值；同一来源包含不同主体/属性时可能误将无关变更当作请求的版本链。仅在显式 original/revised 路径要求同一请求主体和非时间属性锚点，按来源原顺序判断；无主语的日期更正仅在同一事件紧邻已匹配句且后缀为日期/时间词时作为候选，不跨无关句或来源推断。仍为保守词法提议，不能证明开放自然语言中的真实更正/时态；复杂情形回退宿主显式 Premise。新增五项负例和一项含噪声正例；保留现有更正、独立引用、预算与 Guard。复现：python -m pytest -q tests/test_v8_premise_discovery.py。未执行真实模型、未使用标签或留出集，不启用默认策略；专项、完整双库、效果均待当前 SHA 验证。回退仅还原本批 discover_premises、测试及台账指纹。
+
+
+### V8-26 · 显式集合日期更正回归（待 CI）
+
+实际 #71 7a6b8ab3 Reader 工作流 [51400815806](https://github.com/agent-memory-lab/agent-memory/actions/runs/51400815806) 的固定16题门槛 selected_complete>=12 失败（11/16；supported_anchor_hit 11/16），唯一候选齐全但交付缺失为显式集合日期更正；上一SHA对应工作流通过。根因：更正前缀后的 all moved to Friday 不能通过纯日期后缀检查，且前文长干扰打断邻接。保留原邻接、主体与属性约束，仅对同一原始来源内显式集合更正、唯一前置复数属性且带日期的匹配句、无竞争上下文时提出候选；遇其他主体、可能复数指代、时间或限定、多个匹配前提即拒绝。新增正负例和跨来源拒绝；非语义证明、不改门槛或默认策略。复现 python -m pytest -q tests/test_v8_premise_discovery.py；原 Reader workflow、双库及同条件真实QA均待新SHA验证。回退本批代码、测试及台账指纹。未使用留出集或付费API。

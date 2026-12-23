@@ -113,35 +113,64 @@ def _nominees(bundle, events, terms):
 def _ordered_change(events, anchors, names):
     """Require the same requested subject/facet before a change.
 
-    This is a conservative lexical proposal, not semantic proof of an update.
-    A detached date-only correction may bind to an immediately preceding
-    matching sentence in the same event, never across an unrelated sentence
-    or a source boundary.
+    A detached date correction normally needs an adjacent matching sentence.
+    A source-scoped explicit collective correction can also refer to a unique
+    earlier plural, dated assertion if intervening sentences introduce no
+    competing subject, plural referent or temporal/qualifying context.
+    These are conservative lexical proposals, not semantic proof.
     """
     subjects = {_term_key(name) for name in names}
     temporal = {_term_key(word) for word in ("date", "dates", "time", "times", "日期", "时间")}
     facets = anchors - subjects - temporal
+
+    def plural(word):
+        return word.isascii() and len(word) > 3 and word.endswith("s") and not word.endswith("ss")
+
+    def date_tail(tail):
+        words = lexical_terms(tail)
+        return bool(words) and all(word in _DATE_TERMS or word.isdigit()
+                                   or word in ("now", "on", "at", "to", "is", "was", "am", "pm")
+                                   for word in words)
+
     prior = False
     for event in events:
-        preceding = False
+        preceding = collective = False
+        linked_count = 0
         for sentence in _BOUNDARY.split(event.text):
             if not sentence.strip():
                 continue
-            terms = set(map(_term_key, lexical_terms(sentence)))
+            words = lexical_terms(sentence)
+            terms = set(map(_term_key, words))
             linked = subjects <= terms and bool(terms & (facets or anchors))
             change = _CHANGE.search(sentence)
             if change:
                 tail = sentence[change.end():].strip(" .:。！")
-                tail_terms = lexical_terms(tail)
                 detached = (preceding and _DEPENDENT.match(sentence.strip())
-                            and not _names(sentence) and bool(tail_terms)
-                            and all(word in _DATE_TERMS or word.isdigit()
-                                    or word in ("now", "on", "at", "to", "is", "was", "am", "pm")
-                                    for word in tail_terms))
-                if linked or detached:
+                            and not _names(sentence) and date_tail(tail))
+                scoped = re.fullmatch(
+                    r"correction\s*:\s*all\s+(?:moved|rescheduled|changed|revised)\b\s*(.+)",
+                    sentence.strip(), flags=re.I,
+                )
+                collective_change = (collective and scoped and not _names(sentence)
+                                     and date_tail(scoped.group(1)))
+                if linked or detached or collective_change:
                     return prior and bool(tail)
-                preceding = False
+                preceding = collective = False
                 continue
+            if linked:
+                linked_count += 1
+                collective = (linked_count == 1 and bool(subjects)
+                              and any(plural(word) and _term_key(word) in facets for word in words)
+                              and any(word in _DATE_TERMS or word.isdigit() for word in words))
+            elif collective and (
+                _names(sentence) or requires_context(sentence)
+                or any(word in _DATE_TERMS or word.isdigit() for word in words)
+                or any(plural(word) for word in query_content_anchors(sentence))
+                or any(match.group().casefold() not in ("and", "or", "it", "them", "these", "those")
+                       for match in _TIME_OR_ACCESS.finditer(sentence))
+                or any(word.startswith(("schedul", "timetable")) for word in words)
+            ):
+                collective = False
             prior |= linked
             preceding = linked
     return False

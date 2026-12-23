@@ -349,3 +349,36 @@ def test_version_discovery_keeps_matching_change_after_unrelated_change():
     status, evidence = discover("Original and revised Cedar concert dates?", first + " " + noise + " " + update)
     assert status == "covered"
     assert first in " ".join(evidence) and update in " ".join(evidence)
+
+
+@pytest.mark.parametrize("gap", [
+    "",
+    " The clerk archived a file. The archivist signed a copy.",
+    " The archivist checked each page and filed a signed copy in the office." * 16,
+])
+def test_version_discovery_explicit_collective_date_correction(gap):
+    question = "Aster deliveries original and corrected day?"
+    first = "Aster deliveries are scheduled for Monday."
+    change = "Correction: all moved to Friday."
+    status, evidence = discover(question, first + gap + " " + change)
+    assert status == "covered"
+    assert first in " ".join(evidence) and change in " ".join(evidence)
+
+
+@pytest.mark.parametrize("gap", [
+    " The parcels arrived.",
+    " The train timetable was posted.",
+    " The Birch concert was set for Tuesday.",
+    " The shipment arrives on Monday.",
+    " Except on holidays.",
+    " Aster deliveries were set for Tuesday.",
+])
+def test_version_discovery_collective_correction_rejects_competing_context(gap):
+    text = "Aster deliveries are scheduled for Monday." + gap + " Correction: all moved to Friday."
+    assert discover("Aster deliveries original and corrected day?", text)[0] == "missing_premise"
+
+
+def test_version_discovery_collective_correction_never_crosses_source_boundary():
+    assert discover("Aster deliveries original and corrected day?",
+                    "Aster deliveries are scheduled for Monday.",
+                    "Correction: all moved to Friday.")[0] != "covered"
