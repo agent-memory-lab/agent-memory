@@ -461,6 +461,22 @@ class EvidenceResearchLoop:
                 recovery_pending = False
                 before = {r.key for r in records}
                 before_receipts = {r.signature for r in receipts}
+                if budgeted and round_index:
+                    # A single search can satisfy multiple leaves. Do not spend
+                    # the reader's input guard, reader and final guard on a
+                    # redundant search. Include both journals and host checks.
+                    tail = 3 + 2 * int(session.sink is not None)
+                    tail += int(self.temporal_resolver is not None and any(
+                        r.kind == "temporal" for r in contract.requirements
+                    )) + int(verifier is not None)
+                    slots = contract.limits.max_calls - session.calls - tail
+                    if slots < 1:
+                        raise _Stop("call_budget_exhausted")
+                    if session.models + reader_model_calls > contract.limits.max_model_calls:
+                        raise _Stop("model_call_budget_exhausted")
+                    if len(pending) > slots:
+                        session.events.append(ResearchEvent("wave_budget", "reserved_for_validation"))
+                        pending = pending[:slots]
                 for gap_index, gap in enumerate(pending):
                     requirement = requirements[gap.requirement_id] if gap else None
                     route = gap.route if gap else "native"

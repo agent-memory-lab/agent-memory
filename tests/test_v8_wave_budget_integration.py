@@ -1,9 +1,5 @@
-"""Native SQLite integration acceptance, prepared but NOT executed in the sandbox.
-
-Copy into tests/ after applying the research patch on the pinned full checkout.
-"""
+"""Native SQLite checks for opt-in research waves and final revalidation."""
 import asyncio
-from dataclasses import replace
 
 import pytest
 
@@ -76,4 +72,84 @@ def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_
                 assert len(result.evidence) <= 4
                 assert sum(token_estimate(r.text) for r in result.evidence) <= 256
                 assert result.entailment_verified is False
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("journal", [False, True])
+@pytest.mark.parametrize("outcome", ["both", "one", "erased", "split"])
+def test_followup_keeps_room_to_read_and_revalidate(tmp_path, journal, outcome):
+    """One native result can fill two gaps. Another search would starve the reader."""
+    async def run():
+        scope = MemoryScope("v8-finalization", session_id="one")
+        async with AgentMemory.local(tmp_path / "followup.db", scope=scope) as memory:
+            await memory.remember("Deployment briefing references violet.")
+            details = await memory.remember(
+                "Violet specialist is Mei." if outcome in ("one", "split")
+                else "Violet specialist is Mei in Oslo."
+            )
+            split = outcome == "split"
+            if split:
+                await memory.remember("Office city is Oslo.")
+            limits = ResearchLimits(
+                max_calls=7 + 3 * int(journal) + int(split),
+                max_evidence_items=4,
+                max_model_calls=0,
+            )
+            contract = QueryContract(
+                MemoryQuery(scope, "deployment", limit=4, token_budget=256,
+                            include_current_state=False),
+                (EvidenceRequirement("owner", "violet specialist"),
+                 EvidenceRequirement("city", "office city")),
+                limits=limits,
+            )
+            backend = SQLiteResearchBackend.from_memory(memory)
+            searches, reads, entries = [], [], []
+            search = backend.search
+
+            async def observe(c, requirement, route, allowance):
+                searches.append(requirement.id if requirement else None)
+                return await search(c, requirement, route, allowance)
+
+            async def sink(entry):
+                entries.append(entry.action)
+
+            async def read(c, records, allowance):
+                reads.append(c.fingerprint)
+                uses, gaps = [], []
+                for rid, term in (("owner", "Mei"), ("city", "Oslo")):
+                    matches = tuple(r.key for r in records if term in r.text)
+                    if matches:
+                        uses.append(EvidenceUse(rid, matches))
+                    else:
+                        gaps.append(EvidenceGap(rid))
+                if not gaps and outcome == "erased":
+                    await memory.forget(memory_ids=(details.event_id,), erase=True)
+                return ReaderAssessment("" if gaps else "Mei, Oslo", tuple(uses), tuple(gaps))
+
+            backend.search = observe
+            result = await EvidenceResearchLoop(
+                backend, read, reserve_research_budget=True, reader_model_calls=0,
+                decision_sink=sink if journal else None,
+            ).answer(contract)
+            assert searches == ([None, "owner", "city"] if split else [None, "owner"])
+            assert reads == [contract.fingerprint] * 2
+            assert result.calls <= contract.limits.max_calls
+            assert result.model_call_reservations == 0
+            deferred = any(
+                e.stage == "wave_budget" and e.outcome == "reserved_for_validation"
+                for e in result.events
+            )
+            assert deferred == (not split)
+            if outcome in ("both", "split"):
+                assert result.status == "answered" and result.answer == "Mei, Oslo"
+                assert result.calls == contract.limits.max_calls
+                assert len(entries) == (3 if journal else 0)
+            else:
+                assert result.status == "partial" and result.answer is None and not result.evidence
+                if outcome == "erased":
+                    assert result.reason == "evidence_changed_before_delivery"
+                else:
+                    assert result.missing_requirements == ("city",)
+                    assert result.reason == "call_budget_exhausted"
+
     asyncio.run(run())
