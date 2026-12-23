@@ -110,7 +110,7 @@ def choose(question, options, measure, cap=256, *, required_spans=()):
     for item in options:
         rank = ranks.setdefault(item[0], len(ranks))
         w = _window(item, query, rank)
-        if w.span not in seen and w.words:
+        if w.span not in seen and (w.words or _coverage(w.span, required)):
             seen.add(w.span)
             windows.append(w)
 
@@ -135,7 +135,7 @@ def choose(question, options, measure, cap=256, *, required_spans=()):
             choices = []
             met = satisfied(ids)
             for i, w in enumerate(windows):
-                gain = _gain(w, selected, covered)
+                gain = _gain(w, selected, covered) if w.words else 0
                 # Mandatory intervals may be lexically identical or unrelated
                 # to the question wording. Retain the legacy one-window per
                 # key transport restriction until the grouped reader is used.

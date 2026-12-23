@@ -54,3 +54,21 @@ class OriginalWindowTests(unittest.TestCase):
         spans = self.spans("When did delivery arrive?", text)
         self.assertEqual(spans[0], "Delivery arrived after 10.")
         self.assertIn(text, spans)
+
+    def test_reviewed_late_interval_survives_lexical_cutoff(self):
+        text = "Atlas opens on Monday. " * 60 + "It was Friday. Actually, Saturday. Only for members."
+        a = text.index("Saturday")
+        required = ((a, a + len("Saturday")),)
+        self.assertFalse(any(l <= a and required[0][1] <= r for l, r in windows("Atlas opens?", text)))
+        got = windows("Atlas opens?", text, required=required)
+        self.assertLessEqual(len(got), 7)
+        self.assertEqual(text[got[0][0]:got[0][1]],
+                         "It was Friday. Actually, Saturday. Only for members.")
+
+    def test_reviewed_envelope_covers_more_than_three_units(self):
+        text = "Atlas opens. " * 80 + "Alpha. Beta. Gamma. Delta. Epsilon."
+        a, b = text.index("Alpha"), text.index("Epsilon") + len("Epsilon")
+        required = ((a, a + 5), (b - 7, b))
+        got = windows("Atlas opens?", text, required=required)
+        self.assertEqual(text[got[0][0]:got[0][1]], "Alpha. Beta. Gamma. Delta. Epsilon.")
+        self.assertTrue(all(0 <= l < r <= len(text) and r - l <= 900 for l, r in got))

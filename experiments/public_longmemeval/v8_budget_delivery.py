@@ -18,6 +18,10 @@ def rescue(question, date, ids, source, count, packet_text, trace, *, required_s
 
     if not ids or len(ids) > 8 or len(set(ids)) != len(ids):
         raise ValueError("invalid rescue pool")
+    if any(key not in ids or end > len(source[key].text)
+           for key, _, end in required):
+        trace["required_span_failure"] = "outside_pool"
+        return blocked()
     try:
         trace["shell"] = measure([])
         trace["min_whole"] = min(measure([[key, 0, len(source[key].text)]]) for key in ids)
@@ -31,7 +35,8 @@ def rescue(question, date, ids, source, count, packet_text, trace, *, required_s
     options = []
     for key in ids:
         text = source[key].text
-        for left, right in windows(question, text):
+        local = tuple((a, b) for k, a, b in required if k == key)
+        for left, right in windows(question, text, required=local):
             options.append((key, left, right, text[left:right]))
     trace["options"] = len(options)
     spans = choose(question, options, measure, cap=256, required_spans=required)

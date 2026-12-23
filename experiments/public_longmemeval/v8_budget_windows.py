@@ -50,7 +50,7 @@ def _pieces(text, start, end, pattern):
     yield left, end
 
 
-def windows(question: str, text: str) -> list[tuple[int, int]]:
+def windows(question: str, text: str, *, required=()) -> list[tuple[int, int]]:
     """Rank up to seven half-open slices. Offsets index unmodified Python text.
 
     No token estimates, invented ellipses or mid-word cuts. A long indivisible
@@ -58,6 +58,10 @@ def windows(question: str, text: str) -> list[tuple[int, int]]:
     """
     if not isinstance(question, str) or not isinstance(text, str):
         raise TypeError("question and text must be strings")
+    required = tuple(required)
+    for a, b in required:
+        if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(text):
+            raise ValueError("required interval outside source")
     wanted = _terms(question)
     units = []
     for a, b in _pieces(text, 0, len(text), _END):
@@ -96,6 +100,23 @@ def windows(question: str, text: str) -> list[tuple[int, int]]:
             candidates[key] = max(candidates.get(key, float("-inf")), score)
 
     whole = (0, len(text))
+    if required:
+        # Keep reviewed obligations visible before the seven-window lexical
+        # cutoff. Only use existing unit boundaries, including merged correction
+        # chains. A single-source envelope may cover several distant obligations.
+        for group in (*((r,) for r in required), required):
+            a = min(x[0] for x in group)
+            b = max(x[1] for x in group)
+            hits = [(left, right) for left, right, _ in units if left < b and right > a]
+            if hits:
+                left, right = hits[0][0], hits[-1][1]
+                if left <= a and b <= right and right - left <= 900:
+                    candidates.setdefault((left, right), 0.0)
+        if len(text) <= 900:
+            candidates.setdefault(whole, 0.0)
+        return sorted(candidates, key=lambda k: (
+            -sum(k[0] <= a and b <= k[1] for a, b in required),
+            k[1] - k[0], -candidates[k], k[0]))[:7]
     ranked = sorted(candidates, key=lambda k: (-candidates[k], k[1] - k[0], k[0]))
     if len(text) <= 900 and whole not in ranked[:7]:
         return ranked[:6] + [whole]

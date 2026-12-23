@@ -57,3 +57,24 @@ class Delivery(TestCase):
                 "Dock opens?", "2026", ["a", "b"], pool, len, render, {},
                 required_spans=required)
         self.assertEqual((spans, packet, status), ([], None, "over_budget"))
+
+    def test_reviewed_window_not_dropped_before_selection(self):
+        text = "Atlas opens Monday. " * 60 + "It was Friday. Actually, Saturday. Only for members."
+        a = text.index("Saturday")
+        required = (("x", a, a + len("Saturday")),)
+        pool = {"x": SimpleNamespace(text=text)}
+        render = lambda q, date, spans, source: q + date + "".join(
+            source[k].text[l:r] for k, l, r in spans)
+        trace = {}
+        spans, packet, status = delivery.rescue("Atlas opens?", "2026", ["x"],
+            pool, len, render, trace, required_spans=required)
+        self.assertEqual(status, "ready")
+        self.assertIn("It was Friday. Actually, Saturday. Only for members.", packet)
+        self.assertEqual(trace["required_span_covered"], 1)
+        self.assertEqual(len(spans), 1)
+        # A requirement outside the frozen pool must not cause an extra read.
+        trace = {}
+        self.assertEqual(delivery.rescue("Atlas opens?", "2026", ["x"],
+            pool, len, render, trace, required_spans=(("missing", 0, 1),)),
+            ([], None, "over_budget"))
+        self.assertEqual(trace["required_span_failure"], "outside_pool")

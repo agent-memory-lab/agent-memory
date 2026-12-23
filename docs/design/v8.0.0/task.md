@@ -135,3 +135,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### 2026-12-23 · V8-02/26 · 显式必要区间的选证与终验
 
 实验 rescue 增加可选 required_spans，调用方必须提供已审核的原始来源半开区间；候选存在或来源键命中不代表必要原文已交付。有限 beam 优先补足义务，保留不同来源的同文必需事件，不能以词项相似度剪掉明确义务。最终交付重新核对每项区间；预算或候选不满足时不返回部分包，且搜索失败不证明不可行。沿用旧协议每来源最多一窗口，不冒充 #71 分组 Reader 集成。默认路径及冻结四路工作流不变，未启动模型推理。新增 4 个测试方法，待 CI；复现 python -m unittest experiments.public_longmemeval.tests.test_v8_budget_portfolio experiments.public_longmemeval.tests.test_v8_budget_delivery。代理计量不代表真实 Token、QA 或成本验收。回退本批选证/交付、相应测试及台账清单。
+
+### 2026-12-24 · V8-02/26 · 在窗口生成阶段保留已审核义务
+
+上一提交 required_spans 只进入选证器，词项 Top-7 窗口可能先丢掉已审核的必要原文。本批仅在显式义务模式下优先保留覆盖必要区间的候选，并使用原有合并后的句段边界生成不超过 900 字符的同源连续包络（保留相邻更正及限定）；不截取未经审核的任意片段。超出冻结候选池或来源长度时拒绝，不读取新来源。无词项但明确必要的窗口不再被词项过滤。保持默认窗口顺序和每源一连续窗口限制，不修改固定四路工作流，不代表跨分片原生集成。新增 4 个测试方法，待 CI，复现 python -m unittest experiments.public_longmemeval.tests.test_v8_budget_windows experiments.public_longmemeval.tests.test_v8_budget_portfolio experiments.public_longmemeval.tests.test_v8_budget_delivery。代理计量不是实际 Token、QA 或成本验收；回退本批三个实验文件、测试及台账清单。

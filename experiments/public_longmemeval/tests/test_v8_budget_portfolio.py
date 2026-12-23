@@ -123,3 +123,10 @@ class Portfolio(unittest.TestCase):
         with self.assertRaises(ValueError):
             choose("Dock?", [row("a", "Dock")], lambda _: 20,
                    required_spans=(("a", True, 4),))
+
+    def test_explicit_nonlexical_interval_is_not_pruned(self):
+        opts = [row("first", "Dock opens Monday"), row("second", "It was."),
+                row("third", "It was.")]
+        required = tuple(x[:3] for x in opts)
+        self.assertEqual(choose("Dock opens?", opts, lambda s: 20 * len(s),
+                                required_spans=required), [list(x) for x in required])
