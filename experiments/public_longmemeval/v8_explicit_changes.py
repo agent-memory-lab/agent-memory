@@ -70,17 +70,24 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
         _instant(item.occurred_at)
     items = sorted(items, key=lambda m: (m.occurred_at, m.id))
     if dialogue is not None:
-        from .v8_dialogue_changes import DialogueWindow, implicit, ordinal_change
+        from .v8_dialogue_changes import DialogueWindow, implicit, ordinal_change, personal_change
         if type(dialogue) is not DialogueWindow:
             raise ValueError("typed dialogue window required")
         dialogue.validate(scope, items)
     history = {}
     reviews = []
-    for item in items:
+    for index, item in enumerate(items):
         ref = _whole_source(item)
         parsed = _parse(item.text, prefixes)
         paired = None
-        if parsed is None and dialogue is not None:
+        if dialogue is not None and dialogue.speakers:
+            actor = dialogue.speakers[index]
+            if parsed is None:
+                owned = {f: v for f, v in history.items() if f.subject == actor}
+                parsed = personal_change(item.text, owned, actor)
+            if parsed[0].subject != actor:
+                raise ValueError("cross-speaker assertion requires review")
+        elif parsed is None and dialogue is not None:
             paired = ordinal_change(item.text, history)
             if paired and len(reviews) != 2:
                 raise ValueError("ambiguous dialogue sequence")

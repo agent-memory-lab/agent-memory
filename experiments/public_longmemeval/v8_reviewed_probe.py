@@ -36,7 +36,7 @@ class BoundPreview(fixtures.Amendments):
             self.assertFalse(rejected.citations)
         self.assertFalse(runtime.receipts)
 
-    async def dispatch(self, when=None, budget=256, automatic=False, dialogue=None, auto_dialogue=False):
+    async def dispatch(self, when=None, budget=256, automatic=False, dialogue=None, auto_dialogue=False, speakers=False):
         from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
         from .v8_reviewed_amendments import answer_reviewed
 
@@ -67,6 +67,9 @@ class BoundPreview(fixtures.Amendments):
         runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
                                count_input=lambda binding, args: (len(args[0].encode()) + 3) // 4)
         mode = {"vocabulary": (self.room,)} if automatic else {"reviews": tuple(self.rows)}
+        if speakers:
+            from .v8_reviewed_amendments import Field
+            mode = dict(vocabulary=(self.room, Field("Vega", "room")), speaker_local=True)
         if dialogue is not None:
             mode["dialogue"] = dialogue
         answer = await answer_reviewed(self.m, self.question, fields=(self.room,), at=self.at,
@@ -118,6 +121,22 @@ class BoundPreview(fixtures.Amendments):
         # This new event does not match either retrieval query.
         changed, sent = await self.dispatch("unseen", automatic=True, auto_dialogue=True)
         self.assertEqual((changed.status, sent), ("delivery_changed", []))
+
+    async def test_interleaved_first_person_only_sends_own_chain(self):
+        from agent_memory import AgentMemory, MemoryScope
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.m = await self.enterAsyncContext(AgentMemory.local(Path(tmp.name)/"speakers.db",
+                                             scope=MemoryScope("lab", session_id="pair")))
+        self.question = "Atlas Vega room"
+        for actor, text in (("Atlas", "Atlas room is West."), ("Vega", "Vega room is South."),
+                            ("Atlas", "I meant East.")):
+            await self.m.remember(text, actor=actor)
+        result, sent = await self.dispatch(auto_dialogue=True, speakers=True)
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual({e["text"] for e in sent[0]["evidence"]}, {"Atlas room is West.", "I meant East."})
 
     async def test_accounted_reader(self):
         result, sent = await self.dispatch()

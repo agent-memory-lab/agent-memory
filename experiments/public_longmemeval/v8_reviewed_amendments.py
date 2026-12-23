@@ -118,7 +118,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((tuple(ref for ref in whole if ref in keep),),)
 
 
-async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, auto_dialogue=False, budget=256):
+async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, auto_dialogue=False, speaker_local=False, budget=256):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -133,9 +133,11 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         raise ValueError("budget exceeds reader reservation")
     if type(auto_dialogue) is not bool or (auto_dialogue and (dialogue is not None or vocabulary is None)):
         raise ValueError("automatic dialogue requires vocabulary and no supplied window")
+    if type(speaker_local) is not bool or (speaker_local and not auto_dialogue):
+        raise ValueError("speaker binding requires automatic dialogue")
     if auto_dialogue:
         from .v8_dialogue_changes import _discover_window
-        dialogue = await _discover_window(memory)
+        dialogue = await _discover_window(memory, speaker_local=speaker_local)
     query, bundle, guard = await memory._evidence_candidates(question)
     if dialogue is not None:
         from .v8_dialogue_changes import DialogueWindow
@@ -159,7 +161,7 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         async def guard(request, original):
             authorized = await original_guard(request, original)
             try:
-                unchanged = await _discover_window(memory) == dialogue
+                unchanged = await _discover_window(memory, speaker_local=speaker_local) == dialogue
             except ValueError:
                 unchanged = False
             if not unchanged:

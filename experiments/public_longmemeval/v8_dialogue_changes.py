@@ -1,10 +1,11 @@
-"""An opt-in, contiguous single-speaker window for implicit corrections.
+"""An opt-in, contiguous session window for implicit corrections.
 
 Native SQLite or the host supplies ordered event IDs for one conversation, never
 links or answer labels. Missing, displaced and extra events block dispatch.
 Surface cues expand native retrieval only. Never append them to the question.
 """
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from uuid import uuid4
 import re
 
@@ -15,9 +16,13 @@ from agent_memory.domain import MemoryScope
 class DialogueWindow:
     scope: MemoryScope
     event_ids: tuple[str, ...]
+    speakers: tuple[str, ...] = ()
 
     def __post_init__(self):
         ids = self.event_ids
+        if self.speakers != () and (type(self.speakers) is not tuple or len(self.speakers) != len(ids)
+                                   or any(type(a) is not str or not a.strip() for a in self.speakers)):
+            raise ValueError("invalid speaker inventory")
         if (type(self.scope) is not MemoryScope or not self.scope.session_id
                 or type(ids) is not tuple or not 2 <= len(ids) <= 8
                 or any(type(i) is not str or not i.strip() for i in ids)
@@ -73,7 +78,7 @@ def implicit(text, history):
     return fields[0], value, True, old
 
 
-def _session_inventory(repository, scope):
+def _session_inventory(repository, scope, speaker_local=False):
     """Read only membership under a single SQLite snapshot; never hydrate text."""
     from contextlib import closing
 
@@ -83,16 +88,28 @@ def _session_inventory(repository, scope):
         gap = db.execute("SELECT 1 FROM memory_tombstones WHERE partition_key=? "
                          "AND memory_table='events' LIMIT 1", (key,)).fetchone()
         rows = db.execute("SELECT id,actor,occurred_at,archived_at,event_type FROM events "
-                          "WHERE partition_key=? ORDER BY occurred_at,id LIMIT 9", (key,)).fetchall()
-    if (gap or not 2 <= len(rows) <= 8 or len({r[1] for r in rows}) != 1
+                          "WHERE partition_key=? ORDER BY occurred_at DESC,id DESC LIMIT 9", (key,)).fetchall()
+    # Inspect the ninth event as a boundary witness. Never cut to fit the cap.
+    # An earlier matching retrieval hit still blocks dispatch at validate().
+    for i in range(1, len(rows)):
+        newer, older = (datetime.fromisoformat(r[2]) for r in rows[i-1:i+1])
+        if newer.utcoffset() is None or older.utcoffset() is None or newer <= older:
+            raise ValueError("ambiguous turn timing")
+        if newer - older >= timedelta(minutes=30):
+            rows = rows[:i]
+            break
+    rows.reverse()
+    mixed = len({r[1] for r in rows}) > 1
+    if (gap or not 2 <= len(rows) <= 8 or (mixed and not speaker_local)
             or any(not r[1] or r[3] is not None or r[4] != "agent.memory" for r in rows)
             or len({r[2] for r in rows}) != len(rows)):
         raise ValueError("incomplete or ambiguous conversation")
-    return DialogueWindow(scope, tuple(r[0] for r in rows))
+    return DialogueWindow(scope, tuple(r[0] for r in rows),
+                          tuple(r[1] for r in rows) if mixed else ())
 
 
-async def _discover_window(memory):
-    """Exact session, single actor. Internal IDs still require native authorization."""
+async def _discover_window(memory, *, speaker_local=False):
+    """Exact session, latest bounded segment. Internal IDs still require native authorization."""
     import asyncio
     from agent_memory.sqlite import SQLiteMemoryRepository
 
@@ -101,7 +118,7 @@ async def _discover_window(memory):
     if type(repository) is not SQLiteMemoryRepository or not scope.session_id:
         raise ValueError("native SQLite session required")
     async with kernel.serving_access(scope):
-        return await asyncio.to_thread(_session_inventory, repository, scope)
+        return await asyncio.to_thread(_session_inventory, repository, scope, speaker_local)
 
 
 _ORDINAL = re.compile(
@@ -128,3 +145,21 @@ def ordinal_change(text, history):
         raise ValueError("incomparable dialogue referents")
     selected = left if ordinal.lower() in ("former", "前者") else right
     return selected, value, True, None
+
+
+def personal_change(text, history, speaker):
+    """Only explicit first-person repair in a mixed, authenticated conversation."""
+    match = re.fullmatch(
+        rf"(?:(?:actually,? )?I meant ({_EN})|(?:我说的是|我的改为)({_ZH}))[.。]?",
+        text.strip(), re.I | re.ASCII,
+    )
+    if not match or len(history) != 1:
+        raise ValueError("ambiguous speaker correction")
+    field = next(iter(history))
+    if field.subject != speaker:
+        raise ValueError("unbound speaker")
+    value = next(v for v in match.groups() if v)
+    parsed = implicit("I meant " + value if match[1] else "不对，是" + value, history)
+    if parsed is None:
+        raise ValueError("unresolved speaker correction")
+    return parsed

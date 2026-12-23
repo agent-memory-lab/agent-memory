@@ -114,3 +114,38 @@ class Dialogue(IsolatedAsyncioTestCase):
         w, b = await self.collect("Atlas room is West.", "Vega room is South.",
                                   "Vega room moved to East.", "Make the former North.")
         self.assertRaisesRegex(ValueError, "ambiguous", self.detect, w, b)
+
+    async def test_idle_boundary_keeps_full_latest_segment(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        for n in range(14):
+            await self.m.remember(f"Unrelated archive {n}.")
+        with self.m.provider._repository._connection() as db:
+            db.execute("UPDATE events SET occurred_at='2001-01-01T00:00:00+00:00' WHERE partition_key=?",
+                       (self.scope.partition_key(),))
+        texts = ("Atlas room is West.", "Actually, make it East.")
+        ids = tuple([(await self.m.remember(t)).event_id for t in texts])
+        window = await _discover_window(self.m)
+        self.assertEqual(window.event_ids, ids)
+        rows = self.detect(window, await self.m.recall(window.expand(MemoryQuery(self.scope, "Atlas room")).text))
+        self.assertEqual(rows[-1].dependencies, (rows[0].source,))
+
+    async def test_first_person_uses_authenticated_actor_not_latest_speaker(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        for actor, text in (("Atlas", "Atlas room is West."), ("Vega", "Vega room is South."),
+                            ("Atlas", "I meant East.")):
+            await self.m.remember(text, actor=actor)
+        window = await _discover_window(self.m, speaker_local=True)
+        bundle = await self.m.recall(window.expand(MemoryQuery(self.scope, "Atlas Vega room")).text)
+        rows = self.detect(window, bundle)
+        self.assertEqual(rows[-1].dependencies, (rows[0].source,))
+        self.assertEqual(rows[-1].claims[0].field, self.room)
+        forged = replace(window, speakers=("Atlas", "Atlas", "Atlas"))
+        self.assertRaisesRegex(ValueError, "cross-speaker", self.detect, forged, bundle)
+
+    async def test_cross_speaker_pronoun_requires_personal_binding(self):
+        from experiments.public_longmemeval.v8_dialogue_changes import _discover_window
+        await self.m.remember("Atlas room is West.", actor="Atlas")
+        await self.m.remember("Make it East.", actor="Vega")
+        window = await _discover_window(self.m, speaker_local=True)
+        bundle = await self.m.recall(window.expand(MemoryQuery(self.scope, "Atlas room")).text)
+        self.assertRaisesRegex(ValueError, "ambiguous speaker", self.detect, window, bundle)
