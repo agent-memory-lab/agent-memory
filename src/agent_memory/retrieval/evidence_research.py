@@ -96,7 +96,8 @@ def _reader_inputs(contract, records):
 
 
 class _Session:
-    def __init__(self, contract, sink):
+    def __init__(self, contract, sink, invalidated=None):
+        self.invalidated = invalidated
         self.contract, self.sink = contract, sink
         self.started = monotonic()
         self.calls = self.tokens = self.models = self.actual_models = 0
@@ -105,6 +106,10 @@ class _Session:
         self.attempt_id = uuid4().hex
 
     async def call(self, stage, invoke, *, inputs=(), output=0, models=0, final=False, overhead=0):
+        # Host range changes can invalidate even unchanged rows. Stop before
+        # starting another callback, including journals and the reader.
+        if self.invalidated is not None and self.invalidated.is_set():
+            raise _Stop("refresh_invalidated")
         limits = self.contract.limits
         remaining = limits.max_elapsed_ms - int((monotonic() - self.started) * 1000)
         if remaining <= 0:
@@ -371,7 +376,7 @@ class EvidenceResearchLoop:
             decision_sink,
         )
 
-    async def answer(self, contract: QueryContract) -> ResearchResult:
+    async def answer(self, contract: QueryContract, *, _invalidated=None) -> ResearchResult:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
@@ -393,7 +398,7 @@ class EvidenceResearchLoop:
         if (reader_model_calls == 0
                 and getattr(self.backend, "guard_reader_input", False) is not True):
             raise ValueError("deterministic_reader_requires_input_guard")
-        session = _Session(contract, self.decision_sink)
+        session = _Session(contract, self.decision_sink, _invalidated)
         if graph is not None:
             session.events.append(ResearchEvent("requirement_graph", graph.fingerprint))
         if reader_model_calls == 0:
