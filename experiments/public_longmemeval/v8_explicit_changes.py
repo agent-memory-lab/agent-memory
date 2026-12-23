@@ -50,7 +50,7 @@ def _parse(text, prefixes):
     return hits[0] if len(hits) == 1 else None
 
 
-def infer_changes(bundle, *, scope, vocabulary):
+def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
     """Return source-pinned annotations, never a determination of truth."""
     require_validated_delivery(bundle)
     if (type(scope) is not MemoryScope or type(vocabulary) is not tuple
@@ -68,11 +68,21 @@ def infer_changes(bundle, *, scope, vocabulary):
         prefixes.append((field, re.compile(subject + sep + attribute + boundary)))
     for item in items:
         _instant(item.occurred_at)
+    items = sorted(items, key=lambda m: (m.occurred_at, m.id))
+    if dialogue is not None:
+        from .v8_dialogue_changes import DialogueWindow, implicit
+        if type(dialogue) is not DialogueWindow:
+            raise ValueError("typed dialogue window required")
+        dialogue.validate(scope, items)
     history = {}
     reviews = []
-    for item in sorted(items, key=lambda m: (m.occurred_at, m.id)):
+    for item in items:
         ref = _whole_source(item)
         parsed = _parse(item.text, prefixes)
+        if parsed is None and dialogue is not None:
+            parsed = implicit(item.text, history)
+            if parsed is None:
+                raise ValueError("unresolved dialogue turn")
         if parsed is None:
             continue
         field, value, changed, old = parsed

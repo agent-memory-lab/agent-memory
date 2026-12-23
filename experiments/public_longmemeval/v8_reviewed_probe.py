@@ -36,7 +36,7 @@ class BoundPreview(fixtures.Amendments):
             self.assertFalse(rejected.citations)
         self.assertFalse(runtime.receipts)
 
-    async def dispatch(self, when=None, budget=256, automatic=False):
+    async def dispatch(self, when=None, budget=256, automatic=False, dialogue=None):
         from agent_memory.retrieval.evidence_research_contracts import ReaderAssessment
         from .v8_reviewed_amendments import answer_reviewed
 
@@ -65,6 +65,8 @@ class BoundPreview(fixtures.Amendments):
         runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
                                count_input=lambda binding, args: (len(args[0].encode()) + 3) // 4)
         mode = {"vocabulary": (self.room,)} if automatic else {"reviews": tuple(self.rows)}
+        if dialogue is not None:
+            mode["dialogue"] = dialogue
         answer = await answer_reviewed(self.m, self.question, fields=(self.room,), at=self.at,
                                        reader=runtime.bind(route), budget=budget, **mode)
         self.assertEqual(answer.model_calls, len(sent))
@@ -76,6 +78,25 @@ class BoundPreview(fixtures.Amendments):
         result, sent = await self.dispatch(automatic=True)
         self.assertEqual(len(sent), 1)
         self.assertEqual(set(result.citations), {r.source for r in self.rows})
+
+    async def test_pronoun_discovery_from_missing_turns(self):
+        from .v8_dialogue_changes import DialogueWindow
+        from .v8_reviewed_amendments import Field
+        await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
+        self.room = Field("Orion", "room")
+        self.question = "Orion room"
+        texts = ("Orion room is West.", "Actually, make that East.", "No, it’s North instead.")
+        ids = tuple([(await self.m.remember(t)).event_id for t in texts])
+        self.assertEqual([m.id for m in (await self.m.recall(self.question)).relevant_memories], [ids[0]])
+        window = DialogueWindow(self.scope, ids)
+        result, sent = await self.dispatch(automatic=True, dialogue=window)
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(sent[0]["question"], self.question)
+        self.assertEqual({e["text"] for e in sent[0]["evidence"]}, set(texts))
+        self.assertEqual({c.source_id for c in result.citations}, set(ids))
+        await self.m.forget(memory_ids=(ids[1],), erase=True)
+        with self.assertRaisesRegex(ValueError, "window"):
+            await self.dispatch(automatic=True, dialogue=window)
 
     async def test_accounted_reader(self):
         result, sent = await self.dispatch()

@@ -118,7 +118,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((tuple(ref for ref in whole if ref in keep),),)
 
 
-async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, budget=256):
+async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, budget=256):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -132,10 +132,21 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
     if budget > reader.exact_input_budget:
         raise ValueError("budget exceeds reader reservation")
     query, bundle, guard = await memory._evidence_candidates(question)
+    if dialogue is not None:
+        from .v8_dialogue_changes import DialogueWindow
+        if (type(dialogue) is not DialogueWindow or vocabulary is None
+                or memory._recall_pipeline is not None):
+            raise ValueError("native dialogue vocabulary required")
+        expanded = dialogue.expand(query)
+        retrieve = memory._provider.retrieve_event_candidates
+        original_ids = {m.id for m in bundle.relevant_memories}
+        bundle = await retrieve(expanded)
+        if not original_ids.issubset({m.id for m in bundle.relevant_memories}):
+            raise ValueError("dialogue expansion displaced evidence")
     snap = snapshot_delivery_bundle(bundle)
     if vocabulary is not None:
         from .v8_explicit_changes import infer_changes
-        reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary)
+        reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
     return query, snap, guard, premises
 
@@ -163,7 +174,8 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
     async def current_pool(request, original):
         # A guard over old IDs alone cannot see a newly inserted correction.
         # BoundReader compares these rows and citations before and after I/O.
-        fresh = await retrieve(request)
+        window = review.get("dialogue")
+        fresh = await retrieve(window.expand(request) if window is not None else request)
         require_validated_delivery(fresh)
         if (fresh.relevant_memories != original.relevant_memories
                 or fresh.citations != original.citations):
