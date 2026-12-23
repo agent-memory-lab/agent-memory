@@ -5,7 +5,8 @@ a LIVE read of the already accepted sender handoff. No result or ticket is store
 at the receiver. A receipt is not an authorization or permission to act.
 """
 from asyncio import to_thread
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from itertools import combinations
 from copy import deepcopy
 from pathlib import Path
 import re
@@ -16,36 +17,40 @@ from .census_handoff import CensusRoute, CensusSummary
 from .evidence_research_contracts import bounded_text, digest
 
 
+_SCHEMAS = ("main", "witness", "anchor")
+
+
 class SQLiteCensusReceiptInbox:
     """Independent SQLite receipt store; caller must provision its trusted path.
 
     The authority must be a live authenticated lookup, never a cached summary.
     Sender and receiver transactions are deliberately separate. Lost ACKs may
     leave a receipt committed, but retries cannot create a second receipt.
-    The host pins a separate checkpoint file outside the receiver restore set.
-    Both files require local durable rollback journals on the same SQLite VFS.
-    Restoring either file alone to an earlier commit blocks all use. Restoring
-    both together defeats this check; no remote effects or distributed snapshot
-    are covered. Never provision as a repair or while restoring.
+    The host must pin anchor_path outside the receiver/checkpoint restore
+    set. All three paths require durable DELETE journals on the same local
+    SQLite VFS. The anchor holds only a commit header and opaque request pins.
+    Restoring the receiver and checkpoint together cannot roll back the anchor
+    under this custody assumption. A coordinated rollback of all three stores
+    is undetectable; no remote effects or distributed snapshot are covered.
+    Never provision as a repair or while restoring.
     """
 
-    def __init__(self, path, *, checkpoint_path, authority_id, scope, recipient,
+    def __init__(self, path, *, checkpoint_path, anchor_path, authority_id, scope, recipient,
                  generation, live_read):
         bounded_text(authority_id, "authority_id", 128)
         bounded_text(recipient, "recipient", 128)
         bounded_text(generation, "receiver_generation", 128)
         if not callable(live_read):
             raise ValueError("live_authority_required")
-        self._path = Path(path).resolve()
-        self._checkpoint = Path(checkpoint_path).resolve()
-        if self._checkpoint == self._path:
+        self._paths = tuple(Path(p).resolve() for p in (path, checkpoint_path, anchor_path))
+        if len(set(self._paths)) != len(_SCHEMAS):
             raise ValueError("independent_checkpoint_required")
         self._authority_id = authority_id
         self._scope = scope
         self._recipient = recipient
         self._live_read = live_read
-        # Earlier stores have no per-request witness. Never rebuild it from a restore.
-        self._store_binding = digest(("census-receiver-store/3", authority_id,
+        # Earlier stores lack a host anchor. Never rebuild it from a restore.
+        self._store_binding = digest(("census-receiver-store/4", authority_id,
                                       scope.partition_key(), recipient, generation))
 
     def provision_new(self):
@@ -54,14 +59,17 @@ class SQLiteCensusReceiptInbox:
         Exclusive file creation prevents accidental reinitialization. A crash
         during provisioning leaves a store which is rejected, not silently rebuilt.
         """
-        with self._path.open("xb"), self._checkpoint.open("xb"):
-            pass
+        with ExitStack() as stack:
+            # Reserve the host path first. Never repopulate missing local
+            # stores when an existing anchor signals a prior installation.
+            for path in reversed(self._paths):
+                stack.enter_context(path.open("xb"))
         with self._connect_existing("rw") as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 self._require_journals(db)
                 nonce = token_hex(32)
-                for schema in ("main", "witness"):
+                for schema in _SCHEMAS:
                     db.execute(f"CREATE TABLE {schema}.census_receiver_store ("
                                "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
                                "binding TEXT NOT NULL, sequence INTEGER NOT NULL, "
@@ -70,8 +78,9 @@ class SQLiteCensusReceiptInbox:
                                (self._store_binding, nonce))
                 db.execute("CREATE TABLE main.census_receiver_receipts ("
                            "request_key TEXT PRIMARY KEY, binding TEXT NOT NULL)")
-                db.execute("CREATE TABLE witness.census_receiver_pins ("
-                           "request_key TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+                for schema in _SCHEMAS[1:]:
+                    db.execute(f"CREATE TABLE {schema}.census_receiver_pins ("
+                               "request_key TEXT PRIMARY KEY, binding TEXT NOT NULL)")
                 db.commit()
             except BaseException:
                 db.rollback()
@@ -81,15 +90,15 @@ class SQLiteCensusReceiptInbox:
     def _connect_existing(self, mode):
         # Neither the main database nor ATTACH may create a missing store.
         try:
-            if self._path.samefile(self._checkpoint):
+            if any(a.samefile(b) for a, b in combinations(self._paths, 2)):
                 raise PermissionError("census_receipt_unavailable")
-            uri = self._path.as_uri() + "?mode=" + mode
-            with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
-                db.execute("ATTACH DATABASE ? AS witness",
-                           (self._checkpoint.as_uri() + "?mode=" + mode,))
+            uris = [path.as_uri() + "?mode=" + mode for path in self._paths]
+            with closing(sqlite3.connect(uris[0], uri=True, isolation_level=None)) as db:
+                for schema, uri in zip(_SCHEMAS[1:], uris[1:], strict=True):
+                    db.execute(f"ATTACH DATABASE ? AS {schema}", (uri,))
                 if mode == "rw":
-                    db.execute("PRAGMA main.synchronous=FULL")
-                    db.execute("PRAGMA witness.synchronous=FULL")
+                    for schema in _SCHEMAS:
+                        db.execute(f"PRAGMA {schema}.synchronous=FULL")
                 yield db
         except (sqlite3.Error, OSError) as exc:
             raise PermissionError("census_receipt_unavailable") from exc
@@ -97,16 +106,16 @@ class SQLiteCensusReceiptInbox:
     @staticmethod
     def _require_journals(db):
         # WAL lacks SQLite's multi-file atomic commit. Never change a host's mode.
-        for schema in ("main", "witness"):
+        for schema in _SCHEMAS:
             if db.execute(f"PRAGMA {schema}.journal_mode").fetchone() != ("delete",):
                 raise PermissionError("census_receipt_unavailable")
 
     def _verify_store(self, db):
         self._require_journals(db)
         rows = [db.execute(f"SELECT binding, sequence, nonce FROM {schema}.census_receiver_store "
-                           "WHERE singleton=1").fetchone() for schema in ("main", "witness")]
+                           "WHERE singleton=1").fetchone() for schema in _SCHEMAS]
         row = rows[0]
-        if (not row or row != rows[1] or row[0] != self._store_binding
+        if (not row or any(other != row for other in rows[1:]) or row[0] != self._store_binding
                 or type(row[1]) is not int or not 0 <= row[1] < 2**63 - 1
                 or type(row[2]) is not str or not re.fullmatch(r"[0-9a-f]{64}", row[2])):
             raise PermissionError("census_receipt_unavailable")
@@ -131,14 +140,15 @@ class SQLiteCensusReceiptInbox:
 
     @staticmethod
     def _checked_receipt(db, key):
-        # A table-only restore can leave both store headers current. Check
+        # A table-only restore can leave store headers current. Check
         # the independent request pin even for a purported first acceptance.
         row = db.execute("SELECT binding FROM main.census_receiver_receipts "
                          "WHERE request_key=?", (key,)).fetchone()
-        pin = db.execute("SELECT binding FROM witness.census_receiver_pins "
-                         "WHERE request_key=?", (key,)).fetchone()
-        if row != pin:
-            raise PermissionError("census_receipt_unavailable")
+        for schema in _SCHEMAS[1:]:
+            pin = db.execute(f"SELECT binding FROM {schema}.census_receiver_pins "
+                             "WHERE request_key=?", (key,)).fetchone()
+            if row != pin:
+                raise PermissionError("census_receipt_unavailable")
         return row
 
     def _record(self, key, proof):
@@ -153,9 +163,11 @@ class SQLiteCensusReceiptInbox:
                 status = "already_accepted"
                 if row is None:
                     db.execute("INSERT INTO main.census_receiver_receipts VALUES(?,?)", (key, proof))
-                    db.execute("INSERT INTO witness.census_receiver_pins VALUES(?,?)", (key, proof))
+                    for schema in _SCHEMAS[1:]:
+                        db.execute(f"INSERT INTO {schema}.census_receiver_pins VALUES(?,?)",
+                                   (key, proof))
                     nonce = token_hex(32)
-                    for schema in ("main", "witness"):
+                    for schema in _SCHEMAS:
                         updated = db.execute(f"UPDATE {schema}.census_receiver_store "
                                              "SET sequence=sequence+1, nonce=? WHERE singleton=1",
                                              (nonce,))

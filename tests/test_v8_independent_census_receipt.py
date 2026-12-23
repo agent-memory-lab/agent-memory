@@ -37,7 +37,7 @@ def _crash_receiver(home, ticket, contract, before_commit):
         def _checked_receipt(db, key):
             row = SQLiteCensusReceiptInbox._checked_receipt(db, key)
             if before_commit and row and db.in_transaction:
-                # Both receipt rows and both headers have been written.
+                # Receipt rows and commit headers have been written.
                 os._exit(41)
             return row
 
@@ -57,6 +57,7 @@ async def _receive(home, ticket, contract, inbox_type, *, race=None):
         await backend.enable_census_epochs(scope)
         sender = SQLiteCensusHandoff(SQLiteCensusDelivery(backend))
         inbox = inbox_type(home / "receiver.db", checkpoint_path=home / "host-checkpoint.db",
+                           anchor_path=home / "host" / "anchor.db",
                            authority_id="trusted-sender", scope=scope, recipient=ROUTE.recipient,
                            generation="receiver-generation-1", live_read=sender.read)
         args = ticket, contract, ROUTE
@@ -123,6 +124,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             db.backup(target)
         self.ticket = await self._accept_sender(self.ledger, self.sender)
         self.args = (self.ticket, self.contract, ROUTE)
+        (self.home / "host").mkdir()
         self.inbox = self._inbox()
         self.inbox.provision_new()
 
@@ -150,6 +152,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
     def _inbox(self, live_read=None, generation="receiver-generation-1"):
         return SQLiteCensusReceiptInbox(self.home / "receiver.db",
             checkpoint_path=self.home / "host-checkpoint.db",
+            anchor_path=self.home / "host" / "anchor.db",
             authority_id="trusted-sender", scope=self.scope,
             recipient=ROUTE.recipient, generation=generation,
             live_read=live_read or self.sender.read)
@@ -390,6 +393,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         await self.inbox.accept(*self.args)
         other = SQLiteCensusReceiptInbox(
             self.home / "other.db", checkpoint_path=self.home / "other-pin.db",
+            anchor_path=self.home / "host" / "other.db",
             authority_id="trusted-sender", scope=self.scope,
             recipient=ROUTE.recipient, generation="receiver-generation-1",
             live_read=self.sender.read)
@@ -431,18 +435,18 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 await method(*self.args)
         self.assertEqual(len(self._rows()), 1)
 
-    async def test_silently_skipped_pin_rolls_back_both_headers_and_receipt(self):
-        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+    async def test_silently_skipped_anchor_pin_rolls_back_headers_and_receipt(self):
+        with closing(sqlite3.connect(self.home / "host" / "anchor.db")) as db:
             db.execute("CREATE TRIGGER skip BEFORE INSERT ON census_receiver_pins "
                        "BEGIN SELECT RAISE(IGNORE); END")
         with self.assertRaises(PermissionError):
             await self.inbox.accept(*self.args)
         self.assertEqual(self._rows(), [])
-        for name in ("host-checkpoint.db", "receiver.db"):
+        for name in ("host-checkpoint.db", "receiver.db", "host/anchor.db"):
             with closing(sqlite3.connect(self.home / name)) as db:
                 self.assertEqual(db.execute("SELECT sequence FROM census_receiver_store").fetchall(),
                                  [(0,)])
-        with closing(sqlite3.connect(self.home / "host-checkpoint.db")) as db:
+        with closing(sqlite3.connect(self.home / "host" / "anchor.db")) as db:
             db.execute("DROP TRIGGER skip")
         self.assertEqual(await self.inbox.accept(*self.args), "accepted")
 
@@ -497,4 +501,44 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         for method in (reopened.accept, reopened.read):
             with self.assertRaises((PermissionError, ValueError)):
                 await method(*self.args)
+        self.assertEqual(len(self._rows()), 1)
+
+    async def test_pair_restore_after_lost_ack_cannot_restart_request(self):
+        files = ("receiver.db", "host-checkpoint.db")
+        for name in files:
+            self._backup(name, "old-" + name)
+        await self._run_crash(before_commit=False)
+        for name in files:
+            self._backup(name, "current-" + name)
+            self._backup("old-" + name, name)
+        reopened = self._inbox()
+        for method in (reopened.accept, reopened.read):
+            with self.assertRaises(PermissionError):
+                await method(*self.args)
+        self.assertEqual(self._rows(), [])
+        for name in files:
+            self._backup("current-" + name, name)
+        self.assertEqual(await reopened.accept(*self.args), "already_accepted")
+        self.assertEqual((await reopened.read(*self.args)).count, 1)
+
+    async def test_pair_table_restore_cannot_bypass_current_headers(self):
+        await self.inbox.accept(*self.args)
+        for path, table in (("receiver.db", "census_receiver_receipts"),
+                            ("host-checkpoint.db", "census_receiver_pins")):
+            with closing(sqlite3.connect(self.home / path)) as db:
+                db.execute(f"DELETE FROM {table}")
+                db.commit()
+        with self.assertRaises(PermissionError):
+            await self._inbox().accept(*self.args)
+        self.assertEqual(self._rows(), [])
+
+    async def test_missing_anchor_is_not_reconstructed_from_matching_pair(self):
+        await self.inbox.accept(*self.args)
+        anchor = self.home / "host" / "anchor.db"
+        anchor.unlink()
+        reopened = self._inbox()
+        for operation in (reopened.accept, reopened.read):
+            with self.assertRaises(PermissionError):
+                await operation(*self.args)
+        self.assertFalse(anchor.exists())
         self.assertEqual(len(self._rows()), 1)
