@@ -11,12 +11,6 @@ from statistics import median
 import sys
 import tempfile
 
-from . import v8_native_e5_causal_qa as causal
-from .v8_budget_audit import pools
-from .v8_reader_delivery import turns, seed, CANDIDATE_LIMITS
-from .v8_source_bound_reader import render_frozen_grouped
-from agent_memory import AgentMemory, MemoryScope
-from agent_memory.retrieval.premise_discovery import ranked_evidence
 
 
 def choose_observed_plan(packet, trace, attempts):
@@ -53,6 +47,12 @@ def original_spans(raw, query, source, ids):
 
 
 async def pair(query, record, ids, count):
+    from . import v8_native_e5_causal_qa as causal
+    from .v8_reader_delivery import turns, seed, CANDIDATE_LIMITS
+    from .v8_source_bound_reader import render_frozen_grouped
+    from agent_memory import AgentMemory, MemoryScope
+    from agent_memory.retrieval.premise_discovery import ranked_evidence
+
     if not ids:
         return {"plan": "empty_pool", "old": None, "grouped": None}
     source = turns(record)
@@ -119,6 +119,9 @@ def summarize(rows):
 
 async def main(prepared, candidate_file, digest, tokenizer_file):
     from tokenizers import Tokenizer
+    from . import v8_native_e5_causal_qa as causal
+    from .v8_budget_audit import pools
+
     prepared, candidate_file = Path(prepared), Path(candidate_file)
     artifact, cases = causal.validate_retrieval(prepared, candidate_file, digest)
     pool_digest = pools(prepared, artifact)

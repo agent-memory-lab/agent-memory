@@ -184,7 +184,7 @@
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
     "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
-    "experiments/public_longmemeval/v8_grouped_meter_replay.py": "ebfeb9e1f6a82a0b097036d7ed2bd78d4fcc9187",
+    "experiments/public_longmemeval/v8_grouped_meter_replay.py": "67dcc571ba89ba1650e2bf750dc9235c540e4c6d",
     "experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py": "c64d29144df5c14bf2f0fe92cae6826d4d6a0683",
     ".github/workflows/v8-grouped-meter-replay.yml": "0e3cd3b41578ca208b06a681357f3fce42e32449"
   },
