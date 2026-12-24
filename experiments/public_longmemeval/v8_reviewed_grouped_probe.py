@@ -75,7 +75,7 @@ class GroupedReviewed(fixtures.Amendments):
             bundle = await self.m.recall(self.question)
             row = next(m for m in bundle.relevant_memories if m.id == key)
             observed_date = row.occurred_at.date().isoformat()
-        sent = []
+        sent, audit = [], []
 
         tokenizer_path = os.environ.get("V8_QWEN_TOKENIZER")
         gguf_path = os.environ.get("V8_QWEN_GGUF")
@@ -100,6 +100,14 @@ class GroupedReviewed(fixtures.Amendments):
                     return len(checked_deployment_ids(reference_ids, actual_ids))
                 return len(reference_ids)
 
+            def measure_output(decoded):
+                reference_ids = tokenizer.encode(decoded, add_special_tokens=False).ids
+                if deployment is not None:
+                    actual_ids = deployment.tokenize(decoded.encode("utf-8"),
+                                                     add_bos=False, special=True)
+                    return len(checked_deployment_ids(reference_ids, actual_ids))
+                return len(reference_ids)
+
             if chat:
                 for marker in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
                     self.assertIsNotNone(tokenizer.token_to_id(marker))
@@ -108,6 +116,8 @@ class GroupedReviewed(fixtures.Amendments):
             def measure(prompt):
                 # Complete rendered bytes, a proxy for integration only.
                 return (len(prompt.encode()) + 3) // 4
+
+            measure_output = measure
 
         async def authorize(*_):
             if when == "grant":
@@ -140,16 +150,24 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertNotIn("Archived notes", prompt)
             if when == "transport":
                 await self.m.forget(memory_ids=(key,), erase=True)
+            if when == "output_budget":
+                # No provider output usage: the decoded local guard must catch
+                # a long unspaced proposal that a word counter would accept.
+                reply = "2: " + ("x-" * 160)
+                self.assertLessEqual(len(reply.split()), allowance.max_output_tokens)
+                self.assertGreater(measure_output(reply), allowance.max_output_tokens)
+                return ResearchModelReply(reply, input_tokens=measure(prompt))
             reply = "2: East, except holidays."
             return ResearchModelReply(reply, input_tokens=measure(prompt),
-                                      output_tokens=measure(reply) if tokenizer_path else 4)
+                                      output_tokens=measure_output(reply))
 
         if bind_metadata:
             adapter_type = QwenChatSourceBoundGroupedReader if chat else SourceBoundGroupedReader
-            adapter = adapter_type(transport, count_output=lambda x: len(x.split()),
+            adapter = adapter_type(transport, count_output=measure_output, audit=audit.append,
                                    metadata=(SourceMeta(whole, "user", observed_date),))
         else:
-            adapter = GroupedGenerativeEvidenceReader(transport, count_output=lambda x: len(x.split()))
+            adapter = GroupedGenerativeEvidenceReader(transport, count_output=measure_output,
+                                                       audit=audit.append)
         binding = ModelBinding(task="reader", endpoint="local", adapter_id="grouped",
                                adapter=adapter, context_tokens=304, max_output_tokens=48,
                                count_mode="exact")
@@ -179,10 +197,17 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertEqual(result.counted_input, measure(sent[0]))
             self.assertEqual(result.input_tokens, result.counted_input)
         else:
-            self.assertEqual(result.status,
-                             "over_budget" if when == "budget" else "delivery_changed")
+            self.assertEqual(result.status, {
+                "budget": "over_budget", "output_budget": "abstained",
+                "grant": "delivery_changed", "transport": "delivery_changed",
+            }[when])
             self.assertFalse(result.answer or result.citations or result.reader_citations)
-        self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport")))
+        if when == "output_budget":
+            self.assertIsNone(result.output_tokens)
+            self.assertEqual(len(audit), 1)
+            self.assertEqual(audit[0]["reason"], "rendered_count_over_budget")
+            self.assertGreater(audit[0]["rendered_tokens"], 48)
+        self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport", "output_budget")))
         if tokenizer_path:
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
                   "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
@@ -221,6 +246,9 @@ class GroupedReviewed(fixtures.Amendments):
 
     async def test_native_grouped_chat_revoked_during_dispatch(self):
         await self.run_grouped("transport", bind_metadata=True, chat=True)
+
+    async def test_native_grouped_chat_decoded_output_budget(self):
+        await self.run_grouped("output_budget", bind_metadata=True, chat=True)
 
     def test_source_metadata_identity_and_ordinals(self):
         from dataclasses import replace

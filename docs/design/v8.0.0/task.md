@@ -160,3 +160,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### 2026-12-24 · V8-26 · 实际部署 Token ID 一致性门禁（待验收）
 
 完整 Chat 计量不能仅比较 HF 和 GGUF 的长度。本批在现有实验 Reader 增加精确 ID 比对，长度相同但 ID 不同、额外 BOS、无效序列均拒绝。原生 SQLite 分组探针支持显式 V8_QWEN_GGUF，必须同时提供既有固定 V8_QWEN_TOKENIZER；验证四路既有 GGUF 完整 SHA256 和 llama-cpp-python==0.3.23，vocab_only 加载，不下载权重、不调用生成。每次完整 render 计量均用 special=True/add_bos=False 比对同一字符串，只有一致才取部署计数；日志只记长度与一致性，不记录正文或 ID。新增三项独立控制测试，轻量原工作流执行，不修改长四路推理工作流。实际 GGUF 验收须在已授权且已有该工件的 runner 用 V8_QWEN_GGUF=/path/to/verified.gguf V8_QWEN_TOKENIZER=/path/to/verified/tokenizer.json PYTHONPATH=path/to/pinned71/src:src python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe。当前未核实该工件可用性和账本，真实 GGUF 一致、真实 QA、费用和时延待验证；模拟传输不证明实际生成。回退本批实验代码、探针和台账指纹即可，生产默认不变。
+
+### 2026-12-24 · V8-26 · Reader 解码输出计量独立验收（待 CI）
+
+原完整 Chat 探针虽用固定 tokenizer 计量输入，Reader 本地 count_output 仍按空白词数计，不能验证 48 输出 Token 限额在供应商未回报输出用量时的行为。探针改用同一固定 tokenizer 的无额外特殊符号输出计量（显式 GGUF 时逐 ID 对齐；无 tokenizer 时仅为字节代理），新增单词数很少但实际分词超预算、输出用量未知的模拟回复，要求原生 Reader 拒绝交付、保留一次调用和未知用量、审计 rendered_count_over_budget。既有 256 输入/授权/引用断言不变。只改实验探针，不改生产或裁判门槛，不下载 GGUF、不运行生成、不访问留出。复现使用既有 v8-reviewed-grouped.yml 和 pinned #71；当前 SHA 结果待 CI。
