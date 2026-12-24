@@ -41,6 +41,7 @@ class OpenProofRefresh:
 
     async def refresh(
         self, loop: EvidenceResearchLoop, contract: QueryContract, *, _fence=None,
+        _temporal_support=None,
     ) -> ResearchResult:
         if self._pending is not None:
             raise RuntimeError("proof_refresh_in_progress")
@@ -54,7 +55,9 @@ class OpenProofRefresh:
         try:
             # No automatic retry, even on invalidation. One contract budget also
             # covers an empty result, every follow-up and all guard operations.
-            result = await loop.answer(contract, _invalidated=self._pending)
+            result = await loop.answer(
+                contract, _invalidated=self._pending, _temporal_support=_temporal_support,
+            )
             if self._pending.is_set():
                 # Discard even diagnostic evidence keys, preserving actual costs.
                 return ResearchResult(

@@ -484,3 +484,168 @@ def test_paired_watch_vs_full_requery_cost_and_counterevidence(tmp_path):
             print("PROOF_PAIRED_COST", rows)
 
     asyncio.run(run())
+
+
+def _touch(loop, row):
+    with loop.backend.repository._connection() as db:
+        assert db.execute("UPDATE events SET content=content WHERE id=?", (row.event_id,)).rowcount
+
+
+def test_incremental_support_matches_full_reexecution(tmp_path):
+    """One repeated input, new evidence, erasure and host invalidation."""
+    async def run():
+        scope = MemoryScope("proof-incremental", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            original = await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            control, _, baseline_seen = _fixture(memory, scope, contract=contract)
+            baseline = OpenProofRefresh(contract)
+            watch = await SQLiteProofWatch.open(loop, contract, reuse_temporal_support=True)
+            pairs = []
+
+            async def compare(*, replay=False):
+                expected = await baseline.refresh(control, contract)
+                actual = await watch.next_change()
+                assert (actual.status, actual.answer, actual.evidence) == (
+                    expected.status, expected.answer, expected.evidence
+                )
+                assert actual.calls == expected.calls - int(replay)
+                assert actual.model_calls == expected.model_calls == 0
+                assert (actual.reserved_tokens < expected.reserved_tokens) == replay
+                assert any(e.outcome == "support_replayed" for e in actual.events) == replay
+                if actual.answer is not None:
+                    validate_proven_result(actual)
+                    assert actual.proof.content == expected.proof.content
+                    assert actual.proof.validation.attempt_id != expected.proof.validation.attempt_id
+                if replay:
+                    assert [e.stage for e in actual.events if e.outcome == "completed"] == [
+                        "retrieve_native", "reader_input_guard", "temporal_policy", "final_guard",
+                    ]
+                pairs.append((expected.calls, actual.calls,
+                              expected.reserved_tokens, actual.reserved_tokens))
+                return actual
+
+            first = await compare()
+            _touch(loop, original)
+            repeated = await compare(replay=True)
+            assert repeated.proof.content == first.proof.content
+            assert repeated.proof.validation != first.proof.validation
+            assert watch._refresh.revisions == (1, 2)
+            other = await memory.remember("Cobalt rehearsal 2026-03-12")
+            assert (await compare()).status == "partial"
+            await memory.forget(memory_ids=(other.event_id,), erase=True)
+            assert (await compare()).answer == first.answer
+            watch.invalidate()
+            assert (await compare()).answer == first.answer
+            assert (len(baseline_seen), len(seen)) == (5, 4)
+            print("TEMPORAL_SUPPORT_PAIR", pairs)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["reader", "host", "partial", "global", "race", "cancel"])
+def test_incremental_support_scoped_to_authorized_inputs(tmp_path, change):
+    async def run():
+        scope = MemoryScope("proof-support-fences", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            row = await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            watch = await SQLiteProofWatch.open(loop, contract, reuse_temporal_support=True)
+            validate_proven_result(await watch.next_change())
+            _touch(loop, row)
+            if change == "reader":
+                original = loop.reader
+
+                async def replacement(*args):
+                    return await original(*args)
+
+                loop.reader = replacement
+            elif change == "host":
+                loop.proof_context_sha256 = digest("host/2")
+            elif change == "partial":
+                search = loop.backend.search
+
+                async def incomplete(*args):
+                    return replace(await search(*args), partial_reason="transport_partial")
+
+                loop.backend.search = incomplete
+            elif change == "global":
+                with loop.backend.repository._connection() as db:
+                    db.execute("UPDATE open_proof_epoch SET revision=hex(randomblob(16))")
+            else:
+                resolver = loop.temporal_resolver
+
+                async def expire(*args):
+                    if change == "cancel":
+                        raise asyncio.CancelledError
+                    _touch(loop, row)
+                    return await resolver(*args)
+
+                loop.temporal_resolver = expire
+                if change == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await watch.next_change()
+                else:
+                    failed = await watch.next_change()
+                    assert failed.reason == "refresh_invalidated" and not failed.evidence
+                    assert failed.calls == 3
+                assert len(seen) == 1
+                loop.temporal_resolver = resolver
+            result = await watch.next_change()
+            validate_proven_result(result)
+            assert len(seen) == 2 and result.calls == 5
+            if change == "partial":
+                loop.backend.search = search
+                _touch(loop, row)
+                validate_proven_result(await watch.next_change())
+                assert len(seen) == 3
+
+    asyncio.run(run())
+
+
+def test_incremental_support_cannot_ignore_uncited_or_reordered_records(tmp_path):
+    """Changing the input is material even when the selected witness stays the same."""
+    async def run():
+        scope = MemoryScope("proof-support-order", session_id="one")
+        async with AgentMemory.local(tmp_path / "native.db", scope=scope) as memory:
+            original = await memory.remember("Cobalt rehearsal 2026-02-15")
+            loop, contract, seen = _fixture(memory, scope)
+            reader = loop.reader
+
+            async def select_original(c, records, allowance):
+                cited = tuple(r for r in records if r.source_id == original.event_id)
+                return await reader(c, cited, allowance)
+
+            async def resolve_original(c, records, allowance):
+                row = next(r for r in records if r.source_id == original.event_id)
+                return (TemporalResolution("date", row.text.split()[-1], "day", False, (row.key,)),)
+
+            loop.reader = select_original
+            loop.temporal_resolver = resolve_original
+            watch = await SQLiteProofWatch.open(loop, contract, reuse_temporal_support=True)
+            first = await watch.next_change()
+            await memory.remember("Cobalt rehearsal extra notes")
+            second = await watch.next_change()
+            assert second.answer == first.answer and len(second.evidence) == 2
+            assert len(seen) == 2
+            search = loop.backend.search
+
+            async def reverse(*args):
+                batch = await search(*args)
+                bundle = batch.bundle
+                return replace(batch, bundle=replace(
+                    bundle, relevant_memories=bundle.relevant_memories[::-1],
+                    episodes=bundle.episodes[::-1], procedures=bundle.procedures[::-1],
+                ))
+
+            loop.backend.search = reverse
+            _touch(loop, original)
+            third = await watch.next_change()
+            assert third.evidence == second.evidence[::-1]
+            assert third.proof.content.support_sha256 == second.proof.content.support_sha256
+            assert len(seen) == 3
+            _touch(loop, original)
+            repeated = await watch.next_change()
+            assert repeated.proof.content == third.proof.content and len(seen) == 3
+
+    asyncio.run(run())

@@ -616,3 +616,71 @@ def test_native_batch_partial_reason_never_becomes_a_learning_trial(
                 await capture_native(memory, cohort, **args)
             assert len(calls) == 2
     asyncio.run(run())
+
+
+def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypatch):
+    """Four synthetic families with paired variants, not independent QA trials."""
+    from experiments.public_longmemeval import v8_native_skill as native
+
+    # A False recovery flag alone cannot distinguish a conflict from no evidence.
+    # Observe the actual parsed values separately for each arm, outside the skill.
+    observed = {}
+
+    async def observe(*args, **kwargs):
+        values = set()
+        parse = native._field_values
+
+        def inspect(records, field):
+            found = parse(records, field)
+            values.update(found)
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(native, "_field_values", inspect)
+            result = await capture_native(*args, **kwargs)
+        assert not result.truncated and result.recovered == (len(values) == 1)
+        observed[id(result)] = values
+        return result
+
+    async def run():
+        trials = []
+        for family in ("loans", "canals", "theatres", "taxes"):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, NATIVE, datetime(2026, 1, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (family + ".db"), scope=scope) as memory:
+                await memory.remember(family + " briefing.")
+                await memory.remember("code = Example")
+                trial = await capture_native(
+                    memory, cohort, family, query=family, field="identifier", alias="code",
+                    prefer_alias=family in ("loans", "canals"), training_revision=pin(family),
+                )
+                trials.append(trial.trial)
+        pins = frozenset(t.revision_sha256 for t in trials)
+        skill = distill(tuple(trials), target_tool=native.SEGMENTED, authorized=pins)
+        monkeypatch.setattr(native, "capture_native", observe)
+        for family in ("luggage", "aquarium", "greenhouse", "exhibition"):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, native.SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            for variant in ("base", "nuisance", "shift", "clash"):
+                case = family + variant
+                async with AgentMemory.local(tmp_path / (case + ".db"), scope=scope) as memory:
+                    notice = "delayed" if variant == "nuisance" else "standard"
+                    await memory.remember(f"{family} briefing {notice}.")
+                    key = "identifier" if variant == "shift" else "code"
+                    await memory.remember(key + " = Emerald")
+                    if variant == "clash":
+                        await memory.remember("identifier = Amber")
+                    arms = await native.replay_alias_routes(
+                        memory, cohort, case, query=family, field="identifier", alias="code",
+                        skill=skill, enabled_sha256=skill.fingerprint, authorized=pins,
+                        include_joint=True,
+                    )
+                    _, alias, learned, joint = arms
+                    assert all(t.trial is None and t.searches == 2 and t.wire_bytes <= 512
+                               and t.peak_bytes <= 256 for t in arms)
+                    assert learned == alias
+                    assert observed[id(learned)] == (set() if variant == "shift" else {"Emerald"})
+                    expected = {"Emerald", "Amber"} if variant == "clash" else {"Emerald"}
+                    assert observed[id(joint)] == expected
+
+    asyncio.run(run())

@@ -11,7 +11,8 @@ import asyncio
 import sqlite3
 from contextlib import closing
 
-from .evidence_research import EvidenceResearchLoop
+from .evidence_proof import ProvenResearchResult
+from .evidence_research import EvidenceResearchLoop, _TemporalSupportReplay
 from .evidence_research_adapters import SQLiteResearchBackend
 from .fact_lookup import visible_partitions
 from .proof_refresh import OpenProofRefresh
@@ -151,7 +152,11 @@ class _RevisionFence(asyncio.Event):
 class SQLiteProofWatch:
     """One bounded wait, at most one execution. None never authorizes reuse."""
 
-    def __init__(self, loop, contract):
+    def __init__(self, loop, contract, *, reuse_temporal_support=False):
+        if type(reuse_temporal_support) is not bool:
+            raise ValueError("invalid_temporal_support_policy")
+        self._reuse_temporal_support = reuse_temporal_support
+        self._support = None
         if (type(loop) is not EvidenceResearchLoop
                 or type(loop.backend) is not SQLiteResearchBackend
                 or getattr(loop.backend, "bound_scope", None) != contract.query.scope
@@ -168,12 +173,19 @@ class SQLiteProofWatch:
         self._running = False
 
     @classmethod
-    async def open(cls, loop, contract):
-        watch = cls(loop, contract)
+    async def open(cls, loop, contract, *, reuse_temporal_support=False):
+        """Opt in only for pure readers determined by the contract and ordered records.
+
+        Retain support keys for one successful first wave. External changes to
+        reader policy, permissions, time or restores require invalidate().
+        Neither a hit nor a miss certifies completeness outside native recall.
+        """
+        watch = cls(loop, contract, reuse_temporal_support=reuse_temporal_support)
         await asyncio.to_thread(_install, watch._repository, watch._keys)
         return watch
 
     def invalidate(self):
+        self._support = None
         self._refresh.invalidate()
         self._last = None
 
@@ -197,7 +209,18 @@ class SQLiteProofWatch:
                 revision = _revision(self._repository, self._keys)
                 if revision != self._last:
                     fence = _RevisionFence(self._repository, self._keys, revision)
-                    result = await self._refresh.refresh(self._loop, self._contract, _fence=fence)
+                    previous, self._support = self._support, None
+                    # Only partition-local changes may carry a support hint.
+                    # Drop it on global changes, cancellation or any failed guard.
+                    replay = None
+                    if self._reuse_temporal_support:
+                        same_epoch = self._last is not None and self._last[0] == revision[0]
+                        replay = _TemporalSupportReplay(previous if same_epoch else None)
+                    result = await self._refresh.refresh(
+                        self._loop, self._contract, _fence=fence, _temporal_support=replay,
+                    )
+                    if replay is not None and type(result) is ProvenResearchResult:
+                        self._support = replay.current
                     # A cancelled or fenced attempt has not consumed this change.
                     # An ordinary partial (e.g. an empty range) has: do not spin.
                     if result.reason != "refresh_invalidated":

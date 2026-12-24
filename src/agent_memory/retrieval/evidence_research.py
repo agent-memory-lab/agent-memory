@@ -18,6 +18,7 @@ from uuid import uuid4
 from ..domain import MemoryBundle, canonical_json
 from .census import count_text
 from .delivery_guard import delivery_evidence_key
+from .evidence import complete_source_metadata_matches
 from .evidence_proof import (
     ProvenResearchResult,
     build_research_proof,
@@ -79,6 +80,33 @@ def evidence_records(bundles):
                 occurred_at,
             )
     return tuple(records.values())
+
+
+class _TemporalSupportReplay:
+    """Local memo of deterministic support only, never text or an authorization.
+
+    The watch discards the entire attempt unless it receives a new guarded proof.
+    All graph contracts have temporal requirements, so rendering never uses the
+    original reader's free text. Recompute temporal values even on a hit.
+    """
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.current = None
+
+    @staticmethod
+    def eligible(batch):
+        bundle = batch.bundle
+        return (not batch.partial_reason and not batch.receipts and not bundle.current_state
+                and all(complete_source_metadata_matches(item) for item in (
+                    *bundle.relevant_memories, *bundle.episodes, *bundle.procedures,
+                )))
+
+    def lookup(self, reader, binding):
+        old, self.previous = self.previous, None
+        if old is not None and old[0] is reader and old[1] == binding:
+            return ReaderAssessment(supports=old[2])
+        return None
 
 
 class _Stop(Exception):
@@ -384,7 +412,9 @@ class EvidenceResearchLoop:
             decision_sink,
         )
 
-    async def answer(self, contract: QueryContract, *, _invalidated=None) -> ResearchResult:
+    async def answer(
+        self, contract: QueryContract, *, _invalidated=None, _temporal_support=None,
+    ) -> ResearchResult:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
@@ -679,16 +709,30 @@ class EvidenceResearchLoop:
                         reader_input_digests.append(input_digest(records))
                 except ValueError as error:
                     raise _Stop("invalid_processing_lineage") from error
-                assessment = await session.call(
-                    "reader",
-                    lambda a, records=records: self.reader(
-                        deepcopy(contract), deepcopy(records), a
-                    ),
-                    inputs=_reader_inputs(contract, records),
-                    output=contract.limits.reader_output_tokens,
-                    models=reader_model_calls,
-                    overhead=getattr(self.reader, "input_overhead_bytes", 0),
-                )
+                # Match every input (including uncited records and their order)
+                # only after a fresh native search and its current input guard.
+                binding = assessment = None
+                reader = self.reader
+                if (type(_temporal_support) is _TemporalSupportReplay
+                        and not round_index and graph is not None and proof_context is not None
+                        and not reader_model_calls and not historical and not guard_options
+                        and not contract.query.include_current_state
+                        and records and _temporal_support.eligible(batch)):
+                    binding = (graph.fingerprint, proof_context, reader_input_digests[0])
+                    assessment = _temporal_support.lookup(reader, binding)
+                if assessment is None:
+                    assessment = await session.call(
+                        "reader",
+                        lambda a, records=records: reader(
+                            deepcopy(contract), deepcopy(records), a
+                        ),
+                        inputs=_reader_inputs(contract, records),
+                        output=contract.limits.reader_output_tokens,
+                        models=reader_model_calls,
+                        overhead=getattr(reader, "input_overhead_bytes", 0),
+                    )
+                else:
+                    session.events.append(ResearchEvent("reader", "support_replayed"))
                 if type(assessment) is not ReaderAssessment:
                     raise _Stop("invalid_reader_assessment")
                 support = self._support(assessment, requirements, records)
@@ -791,6 +835,11 @@ class EvidenceResearchLoop:
                             )
                         except ValueError as error:
                             raise _Stop("invalid_delivery_proof") from error
+                    if binding is not None and proof is not None:
+                        # Detach even the support tuples from the reader proposal.
+                        uses = tuple(EvidenceUse(n.requirement_id, n.evidence_keys)
+                                     for n in proof.content.nodes)
+                        _temporal_support.current = (reader, binding, uses)
                     session.events.append(
                         ResearchEvent(
                             "delivery", "validated", evidence_keys=tuple(sorted(final_keys))
