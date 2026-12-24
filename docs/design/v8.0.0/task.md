@@ -200,3 +200,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### V8-26 / V8-03 · 宿主端点绑定与部分 ReaderAssessment 桥接（待 CI）
 
 新增可选 `prepare_reviewed_research`：在同一授权候选包上编译，完整时返回原前提；仅明确缺端点时按宿主固定 QueryContract 指纹、字段/UTC 时刻到独立 fact 需求的一一映射，生成已获准 native/semantic 缺口提案。已有支持必须由宿主独立评估且引用当前包中实际 evidence_records 键，不自动推断支持；矛盾、漏支持、外域、失效和错误映射拒绝。部分提案清空答案并保留实际调用计量。复用现有循环规划和终验，不创建新检索器，不改默认路径。新增真实 SQLite 夹具测试：成功映射、保留支持和计量、错误绑定/陈旧合同/缺支持/矛盾/虚构键/外域拒绝以及完整编译路径。复现沿用 #71 固定 native-work，`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`。本提交未执行专项测试，完整回调接入、256 实际分词、真实 QA、成本与留出均待验证；回退此提交。
+
+### V8-26 / V8-03 · 补查完成轮的合同一致性与新来源复编译（待 CI）
+
+上一版完整编译路径提前返回，未核验宿主字段/时点绑定，可能与缺口轮采用不同合同约束。统一完整和缺口路径的绑定校验，仍保留已有编译错误及独立支持要求。新增完整路径非法映射回归，并用真实 SQLite 新写入来源、重新取得授权候选的独立快照验证缺口到完整前提、保留先前锁定反证及旧快照拒绝新来源。此测试不是生产多波回调，不重复检索来替代现有运行时累计快照。下一步由研究循环提供与累计 records 严格绑定的宿主授权证据视图。复现沿用 #71 固定 native-work，`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`。本提交尚未跑专项，真实分词、QA、成本、留出均待验证；回退此提交。默认路径不变。

@@ -177,6 +177,53 @@ class Amendments(IsolatedAsyncioTestCase):
         complete, partial = prepare(reviews=complete_reviews, assessment=None)
         self.assertIsNotNone(complete)
         self.assertIsNone(partial)
+        # A complete review must validate the same host contract as a gap.
+        for invalid in (bindings[:-1], bindings[:-1] + ((self.cost, self.at, "old-room"),),
+                        bindings[:-1] + ((self.cost, self.at, "unmapped"),)):
+            with self.assertRaisesRegex(ValueError, "endpoint binding"):
+                prepare(reviews=complete_reviews, assessment=None, bindings=invalid)
+
+    async def test_research_bridge_recompiles_with_new_authorized_source(self):
+        from agent_memory.domain import MemoryQuery
+        from agent_memory.retrieval.evidence_research import evidence_records
+        from agent_memory.retrieval.evidence_research_contracts import (
+            EvidenceGap, EvidenceRequirement, EvidenceUse, QueryContract, ReaderAssessment,
+        )
+        a, b, c, d = self.rows
+        early = self.at - timedelta(days=1)
+        reviews = (replace(a, claims=(Claim(self.room, end=self.at),)),
+                   replace(b, claims=(Claim(self.room, start=self.at),)),
+                   replace(c, claims=(Claim(self.cost, start=self.at),)), d)
+        bindings = ((self.room, early, "old-room"), (self.room, self.at, "new-room"),
+                    (self.cost, early, "old-cost"), (self.cost, self.at, "new-cost"))
+        contract = QueryContract(MemoryQuery(self.scope, self.question), tuple(
+            EvidenceRequirement(req_id, req_id, allowed_routes=("semantic", "native"))
+            for _, _, req_id in bindings))
+        keys = {r.source_id: r.key for r in evidence_records((self.bundle,))}
+        assessed = ReaderAssessment(supports=tuple(
+            EvidenceUse(req, (keys[row.source.source_id],))
+            for req, row in (("old-room", a), ("new-room", b), ("new-cost", c))))
+        kwargs = dict(contract=contract, contract_fingerprint=contract.fingerprint,
+                      bindings=bindings, fields=(self.room, self.cost), at=self.at,
+                      compare_from=early, required=(d.source,))
+        premises, partial = prepare_reviewed_research(
+            self.bundle, **kwargs, reviews=reviews, assessment=assessed)
+        self.assertIsNone(premises)
+        self.assertEqual(partial.gaps, (EvidenceGap("old-cost", "semantic"),))
+        # A genuinely new source, not a changed review of the old text.
+        text = "Atlas meeting cost was 20 before December 1."
+        result = await self.m.remember(text)
+        ref = SourceEvidence(result.event_id, sha256(text.encode()).hexdigest(), len(text),
+                             SourceSpan(0, len(text)))
+        current = await self.m.recall(self.question)
+        review = Review(self.scope, ref, (Claim(self.cost, start=early, end=self.at),))
+        complete, partial = prepare_reviewed_research(
+            current, **kwargs, reviews=(*reviews, review))
+        self.assertIsNone(partial)
+        self.assertEqual(set(complete[0][0]), {a.source, b.source, c.source, d.source, ref})
+        # The old inventory cannot be used with the new source's review.
+        with self.assertRaisesRegex(ValueError, "missing, changed or duplicate"):
+            prepare_reviewed_research(self.bundle, **kwargs, reviews=(*reviews, review))
 
     def test_compare_rejects_undated_only_missing_and_reversed_times(self):
         early = self.at - timedelta(hours=1)

@@ -263,10 +263,11 @@ def prepare_reviewed_research(bundle, *, contract, contract_fingerprint, binding
             reviews=reviews, compare_from=compare_from, required=required,
         )
     except MissingReviewedField as missing:
+        premises = None
         gaps = missing.gaps
-    else:
-        return premises, None
 
+    # The same contract bindings must hold on every wave, including the
+    # successful one. A complete inventory must not bypass host validation.
     endpoints = (_instant(at),) if compare_from is None else (
         _instant(compare_from), _instant(at))
     expected = {(field, t) for field in fields for t in endpoints}
@@ -289,6 +290,9 @@ def prepare_reviewed_research(bundle, *, contract, contract_fingerprint, binding
             raise ValueError("invalid host endpoint binding")
         mapped[coord] = req_id
         used_ids.add(req_id)
+
+    if premises is not None:
+        return premises, None
 
     if type(assessment) is not ReaderAssessment or assessment.gaps:
         raise ValueError("independent partial assessment required")
