@@ -81,13 +81,41 @@ def variants(query, live, refs, render, shorter, count, *, guarded=False):
     return result
 
 
-async def replay(prepared, tokenizer, output, guarded=False):
+def from_attempt(query, record, ids, locked, count, shorter, guarded):
+    """Use only the matching, pre-approved pool and the exact original coordinates."""
+    from . import v8_native_e5_causal_qa as causal
+    from .v8_reader_delivery import turns
+
+    live, sources = {}, turns(record)
+    for session in record["sessions"]:
+        for i, turn in enumerate(session["turns"]):
+            k = f"{session['source_id']}.t{i:04d}"
+            if k in ids:
+                text = sources[k].text
+                live[k] = Source(
+                    sha256(text.encode()).hexdigest(),
+                    session["occurred_at"],
+                    turn["role"],
+                    text,
+                )
+    refs = tuple(Fragment(k, live[k].revision, a, b) for k, a, b, _ in locked.get("fixed", ()))
+    row = variants(
+        query, {k: live[k] for k in ids}, refs, causal.render, shorter, count, guarded=guarded
+    )
+    base = row["fixed"]
+    if refs and (
+        base["tokens"] != locked["costs"][-1]
+        or base["coords"] != (locked["refill"] if base["fit"] else [])
+    ):
+        raise ValueError("locked control drift")
+    return row
+
+
+def metering(prepared, tokenizer):
     from tokenizers import Tokenizer
 
     from . import v8_native_e5_causal_qa as causal
     from .public_retrieval import sha
-    from .v8_candidate_depth import pools
-    from .v8_reader_delivery import turns
 
     if (prepared / "gold.evaluator-only.jsonl").exists() or (prepared / "split.json").exists():
         raise ValueError("blind projection required")
@@ -104,34 +132,21 @@ async def replay(prepared, tokenizer, output, guarded=False):
             raise ValueError("system message drift")
         return wire.replace(causal.SYSTEM, SHORT, 1)
 
+    return count, shorter
+
+
+async def replay(prepared, tokenizer, output, guarded=False):
+    from . import v8_native_e5_causal_qa as causal
+    from .v8_candidate_depth import pools
+
+    count, shorter = metering(prepared, tokenizer)
     rows = []
     _, cases = causal.inputs(prepared)
     for query, record in cases:
         ids = pools(causal.ranked_turns(query["question"], record), 8)["strict"]
         locked = {}
         report = await pair(query, record, ids, count, locked=locked)
-        live, sources = {}, turns(record)
-        for session in record["sessions"]:
-            for i, turn in enumerate(session["turns"]):
-                k = f"{session['source_id']}.t{i:04d}"
-                if k in ids:
-                    text = sources[k].text
-                    live[k] = Source(
-                        sha256(text.encode()).hexdigest(),
-                        session["occurred_at"],
-                        turn["role"],
-                        text,
-                    )
-        refs = tuple(Fragment(k, live[k].revision, a, b) for k, a, b, _ in locked.get("fixed", ()))
-        row = variants(
-            query, {k: live[k] for k in ids}, refs, causal.render, shorter, count, guarded=guarded
-        )
-        base = row["fixed"]
-        if refs and (
-            base["tokens"] != locked["costs"][-1]
-            or base["coords"] != (locked["refill"] if base["fit"] else [])
-        ):
-            raise ValueError("locked control drift")
+        row = from_attempt(query, record, ids, locked, count, shorter, guarded)
         rows.append(dict(case_id=query["case_id"], plan=report["plan"], **row))
     if len({r["case_id"] for r in rows}) != 50 or len(rows) != 50:
         raise ValueError("unexpected cohort")

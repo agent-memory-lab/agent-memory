@@ -1,4 +1,4 @@
-"""Independent scorer for the frozen BM25 2x2 development probe."""
+"""Independent scorer for one frozen development arm."""
 
 import json
 import sys
@@ -56,7 +56,9 @@ def inspect(row, modes=MODES):
     return measurements
 
 
-def score(path, expected, corpus):
+def score(path, expected, corpus, arm="bm25"):
+    if arm not in ("bm25", "dense", "fusion"):
+        raise ValueError("invalid arm")
     raw = Path(path).read_bytes()
     if sha256(raw).hexdigest() != expected:
         raise ValueError("changed proposal")
@@ -72,7 +74,7 @@ def score(path, expected, corpus):
     modes = MODES + ("guarded",) if "guarded" in rows[0] else MODES
     if any(("guarded" in r) != ("guarded" in modes) for r in rows):
         raise ValueError("mixed protocol")
-    counts = {r["case_id"]: {"bm25": inspect(r, modes)} for r in rows}
+    counts = {r["case_id"]: {arm: inspect(r, modes)} for r in rows}
     totals, details, _, _ = _aggregate(counts, corpus, modes=modes)
     for row in details:
         print("COUNTS", json.dumps(row))

@@ -128,3 +128,16 @@ class FirsthandPlanTest(unittest.TestCase):
         row["guarded"]["coords"][0][1] = 1
         with self.assertRaisesRegex(ValueError, "moved"):
             inspect(row, modes)
+
+    def test_four_way_probe_rejects_unpinned_coordinates_before_selection(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from experiments.public_longmemeval.v8_guarded_replay import verify_controls
+        from experiments.public_longmemeval.v8_locked_score import POOL
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "control.json"
+            path.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "control drift"):
+                verify_controls(path, [], POOL)
