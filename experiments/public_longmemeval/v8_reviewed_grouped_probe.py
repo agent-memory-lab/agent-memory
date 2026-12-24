@@ -2,8 +2,9 @@
 import json
 import os
 from hashlib import sha256
+from functools import lru_cache
 from pathlib import Path
-from unittest import main
+from unittest import TestCase, main
 
 from agent_memory.model_execution import ModelRuntime
 from agent_memory.model_routing import ModelBinding, ModelRouter, RouteRequest
@@ -15,7 +16,45 @@ from .tests import test_v8_reviewed_amendments as fixtures
 from .v8_reviewed_amendments import Claim, Review, answer_reviewed, prepare_reviewed
 from .v8_source_bound_reader import (
     QwenChatSourceBoundGroupedReader, SourceBoundGroupedReader, SourceMeta,
+    checked_deployment_ids,
 )
+
+
+@lru_cache(maxsize=1)
+def deployment_tokenizer(path):
+    """Use only the already staged, verified four-arm GGUF artifact.
+
+    No download, no inference, no additional model call. Hash the entire file
+    once in this process and load its vocabulary using the pinned llama.cpp
+    binding. This is intentionally opt-in on an authorized runner.
+    """
+    import llama_cpp
+    if llama_cpp.__version__ != "0.3.23":
+        raise ValueError("unexpected deployment tokenizer version")
+    with Path(path).open("rb") as f:
+        digest = sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13":
+        raise ValueError("unexpected deployment GGUF digest")
+    return llama_cpp.Llama(model_path=str(path), vocab_only=True, n_ctx=512,
+                           n_batch=128, n_gpu_layers=0, verbose=False)
+
+
+class DeploymentTokenIdentity(TestCase):
+    def test_equal_counts_are_not_identity(self):
+        with self.assertRaisesRegex(ValueError, "tokenizer mismatch"):
+            checked_deployment_ids([10, 20, 30], [10, 21, 30])
+
+    def test_extra_bos_or_template_is_not_identity(self):
+        with self.assertRaisesRegex(ValueError, "tokenizer mismatch"):
+            checked_deployment_ids([10, 20], [1, 10, 20])
+
+    def test_valid_ids_and_invalid_sequences(self):
+        self.assertEqual(checked_deployment_ids([10, 20], (10, 20)), (10, 20))
+        for bad in ([], [True, 20], [-1, 20], [10.0, 20], "10"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid"):
+                checked_deployment_ids([10, 20], bad)
 
 
 class GroupedReviewed(fixtures.Amendments):
@@ -39,6 +78,10 @@ class GroupedReviewed(fixtures.Amendments):
         sent = []
 
         tokenizer_path = os.environ.get("V8_QWEN_TOKENIZER")
+        gguf_path = os.environ.get("V8_QWEN_GGUF")
+        if gguf_path and not tokenizer_path:
+            raise ValueError("GGUF parity requires the pinned reference tokenizer")
+        deployment = deployment_tokenizer(gguf_path) if chat and gguf_path else None
         if tokenizer_path:
             from tokenizers import Tokenizer
             raw = Path(tokenizer_path).read_bytes()
@@ -49,7 +92,13 @@ class GroupedReviewed(fixtures.Amendments):
             def measure(prompt):
                 # Explicit chat envelope contains its own control tokens.
                 # No extra BOS or template is allowed in this mode.
-                return len(tokenizer.encode(prompt, add_special_tokens=not chat).ids)
+                reference_ids = tokenizer.encode(prompt, add_special_tokens=not chat).ids
+                if deployment is not None:
+                    # Count the actual deployment IDs, not merely the reference length.
+                    actual_ids = deployment.tokenize(prompt.encode("utf-8"),
+                                                     add_bos=False, special=True)
+                    return len(checked_deployment_ids(reference_ids, actual_ids))
+                return len(reference_ids)
 
             if chat:
                 for marker in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
@@ -82,6 +131,9 @@ class GroupedReviewed(fixtures.Amendments):
                 if tokenizer_path:
                     print("GROUPED_CHAT_TOKENIZER", "complete", measure(prompt),
                           "raw", measure(SourceBoundGroupedReader.prompt + user), flush=True)
+                    if deployment is not None:
+                        print("GROUPED_GGUF_PARITY", "complete", measure(prompt),
+                              "exact_ids", True, flush=True)
             else:
                 user = prompt.split("INPUT_JSON=", 1)[1]
             self.assertEqual(json.loads(user), {"q": self.question, "e": [group]})

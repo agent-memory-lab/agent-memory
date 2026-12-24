@@ -156,3 +156,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 ### 2026-12-24 · V8-26 · 原生分片 Reader 完整 Chat 封装（待 CI）
 
 在现有 SourceBoundGroupedReader 上新增显式 QwenChatSourceBoundGroupedReader：完整渲染包括 system/user/assistant 角色控制标记和冻结四路 Qwen 采用的无思考起始布局；父类继续检查原文控制标记、修订、坐标和角色。原生 ModelRuntime 同一 render 用于规划计量与实际派发，宿主必须使用相同部署分词器、special=True/add_bos=False 及预分词 ID，不重复应用模板。旧 raw Reader 不变。新增真实 SQLite 测试覆盖完整模板精确边界、差一拒绝、派发中撤权，固定 tokenizer.json 检查控制符为单 token。复现仍为 python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe，需固定 #71 src 及原 workflow Qwen tokenizer。待当前 SHA 实测；不等价于实际 GGUF 分词器、真实生成或固定 50 题质量收益，不启动付费推理或留出集，不改变默认策略。回退实验适配器、测试及台账指纹即可。
+
+### 2026-12-24 · V8-26 · 实际部署 Token ID 一致性门禁（待验收）
+
+完整 Chat 计量不能仅比较 HF 和 GGUF 的长度。本批在现有实验 Reader 增加精确 ID 比对，长度相同但 ID 不同、额外 BOS、无效序列均拒绝。原生 SQLite 分组探针支持显式 V8_QWEN_GGUF，必须同时提供既有固定 V8_QWEN_TOKENIZER；验证四路既有 GGUF 完整 SHA256 和 llama-cpp-python==0.3.23，vocab_only 加载，不下载权重、不调用生成。每次完整 render 计量均用 special=True/add_bos=False 比对同一字符串，只有一致才取部署计数；日志只记长度与一致性，不记录正文或 ID。新增三项独立控制测试，轻量原工作流执行，不修改长四路推理工作流。实际 GGUF 验收须在已授权且已有该工件的 runner 用 V8_QWEN_GGUF=/path/to/verified.gguf V8_QWEN_TOKENIZER=/path/to/verified/tokenizer.json PYTHONPATH=path/to/pinned71/src:src python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe。当前未核实该工件可用性和账本，真实 GGUF 一致、真实 QA、费用和时延待验证；模拟传输不证明实际生成。回退本批实验代码、探针和台账指纹即可，生产默认不变。

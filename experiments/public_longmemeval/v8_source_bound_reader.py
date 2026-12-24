@@ -100,3 +100,18 @@ class QwenChatSourceBoundGroupedReader(SourceBoundGroupedReader):
         return ("<|im_start|>system\n" + system + "<|im_end|>\n"
                 + "<|im_start|>user\n" + wire + "<|im_end|>\n"
                 + "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+def checked_deployment_ids(reference_ids, deployment_ids):
+    """Fail closed on token identity drift, even with an equal token count.
+
+    The caller passes the IDs for one identical fully rendered input. Keep
+    source text and raw token IDs out of failure messages and public logs.
+    A successful comparison certifies only this input and tokenizer pair.
+    """
+    for ids in (reference_ids, deployment_ids):
+        if (type(ids) not in (list, tuple) or not ids
+                or any(type(i) is not int or i < 0 for i in ids)):
+            raise ValueError("invalid deployment token sequence")
+    if tuple(reference_ids) != tuple(deployment_ids):
+        raise ValueError("deployment tokenizer mismatch")
+    return tuple(deployment_ids)
