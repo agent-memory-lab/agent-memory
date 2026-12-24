@@ -160,3 +160,7 @@
 ### 2026-12-24 · V8-10 / V8-20 · 强确定性撤销回退（待 CI）
 
 保留旧 choose 兼容接口与 offline-skill/2 指纹；增加 propose 区分经过指纹、授权、时间、暴露和状态核验的真实学习动作与无适用规则（None）。受控 SQLite 等义字段迁移回放新增显式 strong_fallback，必须同时批准 include_joint；无适用规则、撤销、未知状态或首轮 stop 时独立执行原有强确定性联合查询，不读取对照组结果决定动作，不增加单臂调用或传输上限。旧回放默认行为保持不变。新增 proposal 反例及原七族回放的授权、撤销、未批准联合对照断言。复现 python -m pytest -q experiments/public_longmemeval/tests/test_v8_skill_replay.py experiments/public_longmemeval/tests/test_v8_native_skill.py 。当前 SHA 实际测试、独立迁移净收益、真实成本和 P95 均待验证；无生产默认改动、训练标签、留出访问或付费推理。回退本批实验代码、测试及台账指纹即可。
+
+### 2026-12-24 · V8-10 / V8-20 · 已授权学习动作的反证保护（待 CI）
+
+strong_fallback 原先仅保护无规则、撤销和 stop；获批准的单字段动作仍可能遗漏等义字段反证。显式强控制模式现独立执行同预算的联合查询，不允许任何学习提案替代共同反证义务；第三臂为受保护的确定性控制而非学习收益。旧单路学习回放仅作离线诊断，默认生产行为不变。复用八个训练任务，在两个独立冲突任务族分别核验已批准 alias/canonical 提案、强控制拒绝确认、撤销后的同一回退以及两轮/512 字节预算；真实 SQLite 测试待 CI，不能据此推断全库无冲突或学习净收益。复现 python -m pytest -q experiments/public_longmemeval/tests/test_v8_native_skill.py -k learned_field_route_vs_both_fixed_routes_and_drift 。未使用基准标签、留出集或付费推理。回退本批实验、回归及台账指纹即可。

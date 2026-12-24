@@ -326,9 +326,12 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     searches. A changed prefix invalidates this comparison. Opt in to the
     fourth, deterministic route before observing any outcomes. This route
     depends only on host-approved equivalent keys, never training records.
-    With strong_fallback explicitly enabled, missing, revoked or inapplicable
-    learned routes execute that same joint policy independently. A first-hit
-    stop is not a learned route and cannot bypass the joint conflict check.
+    With strong_fallback explicitly enabled, the candidate always executes
+    the joint policy independently, even when a learned single-key proposal
+    is authorized. A route preference alone cannot discharge the shared
+    counterevidence obligation. The proposal remains shadow-only; the third
+    arm in this mode is a guarded control, not a learned performance result.
+    The original unguarded comparison remains diagnostic-only.
     This is still an offline experiment, not a production policy.
     """
     from .v8_skill_replay import Skill
@@ -341,11 +344,9 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     options = dict(query=query, field=field, alias=alias)
     canonical = await capture_native(memory, cohort, case_id, **options)
     if strong_fallback:
-        action = skill.propose(canonical.observation, enabled_sha256=enabled_sha256,
-                               authorized=authorized)
-        # No outcome from the control arm is used to choose the action.
-        learned = await capture_native(memory, cohort, case_id, prefer_alias=action == "alias",
-                                       joint_lookup=action not in ("canonical", "alias"), **options)
+        # A learned route is not proof that the other equivalent field agrees.
+        # Keep the independent, same-budget joint check for every candidate.
+        learned = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
     else:
         action = skill.choose(canonical.observation, enabled_sha256=enabled_sha256,
                               authorized=authorized)

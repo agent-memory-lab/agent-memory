@@ -462,7 +462,7 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                     assert revoked[2] == revoked[0]
                     strong = await replay_alias_routes(m, cohort, family, authorized=pins,
                                                        include_joint=True, strong_fallback=True, **opts)
-                    assert strong[2] == arms[2]
+                    assert strong[2] == strong[3]
                     revoked_strong = await replay_alias_routes(
                         m, cohort, family, authorized=pins - {pin("rail")},
                         include_joint=True, strong_fallback=True, **opts,
@@ -472,6 +472,31 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                     with pytest.raises(ValueError, match="native to segmented"):
                         await replay_alias_routes(m, cohort, family, authorized=pins,
                                                   strong_fallback=True, **opts)
+        # Fresh users/families: both approved route preferences must retain
+        # counterevidence, not only the no-rule or revoked branches.
+        for family, field, alias, expected_action in (
+            ("conflict-alias", "identifier", "code", "alias"),
+            ("conflict-canonical", "location", "site", "canonical"),
+        ):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (family + ".db"), scope=scope) as m:
+                await m.remember("Dispatch briefing.")
+                await m.remember(field + " = Amber")
+                await m.remember(alias + " = Green")
+                opts = dict(query="dispatch", field=field, alias=alias, skill=skill,
+                            enabled_sha256=skill.fingerprint, include_joint=True,
+                            strong_fallback=True)
+                arms = await replay_alias_routes(m, cohort, family, authorized=pins, **opts)
+                assert skill.propose(arms[0].observation, enabled_sha256=skill.fingerprint,
+                                     authorized=pins) == expected_action
+                assert arms[2] == arms[3] and not arms[2].recovered
+                assert all(x.trial is None and x.searches == 2
+                           and x.wire_bytes <= 512 and x.peak_bytes <= 256 for x in arms)
+                revoked = await replay_alias_routes(m, cohort, family,
+                                                    authorized=pins - {pin("rail")}, **opts)
+                assert revoked[2] == revoked[3] and not revoked[2].recovered
+                print("conflict", expected_action, [x.recovered for x in arms])
         print("canonical, alias, learned, joint", results)
         print("searches/calls/bytes", [tuple(map(sum, zip(*arm))) for arm in zip(*costs)])
         assert [x[:3] for x in results] == [(0, 1, 1)]*2 + [(1, 0, 1)]*2 + [(1, 0, 0), (0, 1, 0), (0, 0, 0)]
