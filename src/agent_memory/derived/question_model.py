@@ -868,17 +868,13 @@ class QuestionContent(_Contract):
         if len(self.generation_manifest.inputs) > self.instance.definition.max_dependencies:
             _fail("question_dependency_capacity")
         # Count the actual materialized value and structure, not only visible text.
-        if (
-            len(
-                json.dumps(
-                    to_jsonable({"value": self.value, "structure": self.structure}),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode()
-            )
-            > self.instance.definition.max_output_bytes
-        ):
+        projection = to_jsonable({"value": self.value, "structure": self.structure})
+        size = len(json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode())
+        if size > self.instance.definition.max_output_bytes:
             _fail("question_output_capacity")
+        # _object recursively owns and freezes this tree. Bind its digest to this
+        # instance only. The wire format contains neither the binding nor a cache.
+        _set(self, "_structure_binding", (self.structure, digest(projection["structure"])))
 
     @property
     def value_digest(self):
@@ -886,7 +882,10 @@ class QuestionContent(_Contract):
 
     @property
     def structure_digest(self):
-        return digest(to_jsonable(self.structure))
+        frozen, fingerprint = self._structure_binding
+        if self.structure is not frozen:
+            return digest(to_jsonable(self.structure))
+        return fingerprint
 
     @property
     def generation_manifest_digest(self):

@@ -4,14 +4,14 @@ Measure recovery of an unambiguous cited field after a second native search,
 not truth or semantic QA. The host supplies cohort boundaries, explicit
 training consent and a revocable revision covering the entire input snapshot.
 No gold answers, record bodies or generated answers enter the skill. The
-runtime always runs its normal policy; the learned action is shadow-only.
+online policy is unchanged. The opt-in joint-order arm is offline only.
 """
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
 import zlib
 
-from agent_memory.domain import MemoryQuery
+from agent_memory.domain import MemoryKind, MemoryQuery
 from agent_memory.evaluation.acceptance import _hash
 from agent_memory.evaluation.evidence import _digest, _text
 from agent_memory.retrieval.evidence import complete_source_metadata_matches
@@ -20,6 +20,7 @@ from agent_memory.retrieval.evidence_research import (
     QueryContract, ReaderAssessment, ResearchLimits, evidence_records,
 )
 from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+from agent_memory.retrieval.fact_lookup import visible_partitions
 from agent_memory.retrieval.lossless_packing import LosslessBudget
 
 from .v8_policy_replay import Cohort
@@ -80,10 +81,58 @@ class NativeTrace:
     peak_bytes: int
     truncated: bool
     segments: int
+    scope_checks: int = 0  # additional SQLite statements, not free searches
+
+
+def _covers_scope(db, repository, scope, items):
+    """Only whole, already guarded events in a small, event-only SQLite scope.
+
+    Check the source tables rather than the lexical matches. Unseen events
+    (including inherited ones) and any other candidate kind preclude a shortcut.
+    Do not fetch additional text or expose the IDs of undisclosed records.
+    """
+    keys = visible_partitions(scope)
+    where, params = repository._visible_scope_clause(scope)
+    placeholders = ",".join("(?)" for _ in keys)
+    ids = tuple(i.id for i in items)
+    marks = ",".join("?" for _ in ids)
+    return not db.execute(
+        f"WITH visible(k) AS (VALUES {placeholders}) "
+        "SELECT EXISTS(SELECT 1 FROM events WHERE partition_key IN visible "
+        f"AND archived_at IS NULL AND id NOT IN ({marks})) "
+        "OR EXISTS(SELECT 1 FROM claims WHERE partition_key IN visible) "
+        "OR EXISTS(SELECT 1 FROM claim_versions WHERE partition_key IN visible) "
+        "OR EXISTS(SELECT 1 FROM admission_records WHERE partition_key IN visible) "
+        f"OR EXISTS(SELECT 1 FROM artifacts WHERE {where})",
+        (*keys, *ids, *params),
+    ).fetchone()[0]
 
 
 class _CaptureBackend(SQLiteResearchBackend):
     """Keep evidence only in this run so a negative trial can be rechecked."""
+
+    def _check_snapshot(self, connection, contract, bundles, receipts):
+        checked = super()._check_snapshot(connection, contract, bundles, receipts)
+        if (self.scope_values is None or len(bundles) != 1 or self.truncated or self.incomplete):
+            return checked
+        # Inside both the input and final guard transactions. A late insert
+        # must invalidate delivery even if the originally cited row is intact.
+        bundle = checked.bundles[0]
+        items = bundle.relevant_memories
+        values = self.scope_values(evidence_records(checked.bundles))
+        # A parser may skip a malformed or multiline counterclaim. Require
+        # every row to have contributed to the same single-field value.
+        complete = False
+        if (len(values) == 1 and len(next(iter(values.values()))) == len(items)
+                and not bundle.episodes and not bundle.procedures
+                and all(i.kind == MemoryKind.EVENT and i.text.splitlines() == [i.text]
+                        for i in items)):
+            self.scope_checks += 1
+            complete = _covers_scope(connection, self.repository, contract.query.scope, items)
+        if self.complete and not complete:
+            return replace(checked, bundles=())
+        self.complete = complete
+        return checked
 
     async def search(self, contract, requirement, route, allowance):
         if self.segmented:
@@ -146,7 +195,8 @@ def _field_context(scope, field, alias, values, *, truncated, incomplete):
 
 
 async def capture_native(memory, cohort, case_id, *, query, field, training_revision=None,
-                         one_shot=False, alias=None, prefer_alias=False, joint_lookup=False):
+                         one_shot=False, alias=None, prefer_alias=False, joint_lookup=False,
+                         verify_full_scope=False, joint_alias_first=False):
     """Freeze the stop-after-one baseline before observing follow-up outcomes.
 
     A missing training pin selects evaluation only. Interrupted runs are not
@@ -155,6 +205,11 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     the learned route with one joint lexical follow-up. A single visible
     spelling in round one cannot establish that the other is consistent.
     A bounded retrieval cannot certify global absence of conflicting rows.
+    Optional verify_full_scope is a deterministic ablation, never training.
+    It can omit a duplicate joint search only after the SQLite input guard
+    confirms a single value across every live source. Recheck at delivery.
+    joint_alias_first changes only the search word order, never the schema,
+    action set, number of queries, or shared byte budget.
     """
     if type(cohort) is not Cohort or memory.scope.user_id != cohort.user_id:
         raise ValueError("cohort does not own the memory scope")
@@ -179,12 +234,22 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     if training_revision is not None:
         _hash(training_revision, "approved training revision")
     segmented = cohort.tool_version == SEGMENTED
+    if (type(verify_full_scope) is not bool
+            or (verify_full_scope and not (segmented and joint_lookup))):
+        raise ValueError("verified scope requires segmented joint lookup")
+    if (type(joint_alias_first) is not bool
+            or (joint_alias_first and not (segmented and joint_lookup))):
+        raise ValueError("ordered fields require segmented joint lookup")
     lookup = alias if prefer_alias else field
     if joint_lookup:
         # A single lexical query. No additional retrieval or per-key budget.
         lookup = f"{field} {alias}"
-        if lookup == query:
+        initial = query.casefold().split()
+        if lookup.casefold().split() == initial:
             raise ValueError("joint lookup repeats initial query")
+        reverse = f"{alias} {field}"
+        if joint_alias_first and reverse.casefold().split() != initial:
+            lookup = reverse
     contract = QueryContract(
         MemoryQuery(memory.scope, query, limit=4, token_budget=512 if segmented else 256,
                     include_current_state=False),
@@ -218,7 +283,7 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
             first = Observation(cohort, case_id, prefix, state, choices, baseline)
         # A first-round match alone must not conceal a visible counterclaim.
         # No progress on recheck remains an abstention, never a stale answer.
-        if joint_lookup and len(backend.bundles) == 1:
+        if joint_lookup and len(backend.bundles) == 1 and not backend.complete:
             return ReaderAssessment(gaps=(EvidenceGap("field"),))
         if len(values) == 1:
             keys = next(iter(values.values()))
@@ -248,6 +313,8 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
             raise ValueError("field envelope overhead exceeds reserved budget")
     budget = None if cohort.tool_version == NATIVE else LosslessBudget(measure, codec)
     backend = _CaptureBackend.from_memory(memory, reader_budget=budget)
+    backend.scope_values = visible_values if verify_full_scope else None
+    backend.complete, backend.scope_checks = False, 0
     backend.framed, backend.serialize = framed, serialize
     backend.segmented, backend.segments = segmented, 0
     backend.raw = lambda items: _wire(query, schema, items, framed=False)
@@ -276,7 +343,8 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         trial = Trial(replace(first, baseline=action), training_revision, recovered,
                       _digest(("sqlite-field-followup/2", cohort.tool_version, action)))
     return NativeTrace(first, trial, searches, recovered, result.calls, backend.wire_bytes,
-                       backend.peak_bytes, backend.truncated, backend.segments)
+                       backend.peak_bytes, backend.truncated, backend.segments,
+                       backend.scope_checks)
 
 
 async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
@@ -318,7 +386,8 @@ async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
 
 async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
                               skill, enabled_sha256, authorized, include_joint=False,
-                              strong_fallback=False, shadow_actions=None):
+                              strong_fallback=False, shadow_actions=None, verify_full_scope=False,
+                              learn_joint_order=False):
     """Offline paired replay on a frozen snapshot, with trusted synonymous keys.
 
     The first search of the canonical arm supplies the decision prefix. Neither
@@ -329,16 +398,22 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     With strong_fallback explicitly enabled, the candidate always executes
     the joint policy independently, even when a learned single-key proposal
     is authorized. A route preference alone cannot discharge the shared
-    counterevidence obligation. The proposal remains shadow-only; the third
-    arm in this mode is a guarded control, not a learned performance result.
+    counterevidence obligation. By default the proposal remains shadow-only.
+    With learn_joint_order enabled the only permitted change is placing the
+    alias first in the joint follow-up. No proposal, revocation or a repeat
+    of the first query falls back to the canonical-first joint control.
     An optional host-owned list records only the proposed action (or None)
-    after a successful paired replay. It cannot change the guarded route.
+    after a successful paired replay. It does not certify the executed order.
+    Optional verify_full_scope runs the same deterministic scope checks in
+    both joint arms, including when the proposal is disabled or withdrawn.
     The original unguarded comparison remains diagnostic-only.
     This is still an offline experiment, not a production policy.
     """
     from .v8_skill_replay import Skill
     if (type(include_joint) is not bool or type(strong_fallback) is not bool
             or (strong_fallback and not include_joint)
+            or type(verify_full_scope) is not bool or (verify_full_scope and not strong_fallback)
+            or type(learn_joint_order) is not bool or (learn_joint_order and not strong_fallback)
             or (shadow_actions is not None and
                 (not strong_fallback or type(shadow_actions) is not list))
             or type(skill) is not Skill or skill.target_tool != SEGMENTED
@@ -346,13 +421,17 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
             or any(c.tool_version != NATIVE for c in skill.exposures)):
         raise ValueError("native to segmented comparison required")
     options = dict(query=query, field=field, alias=alias)
+    joint_options = dict(options, joint_lookup=True, verify_full_scope=verify_full_scope)
     canonical = await capture_native(memory, cohort, case_id, **options)
     if strong_fallback:
         proposal = skill.propose(canonical.observation, enabled_sha256=enabled_sha256,
                                  authorized=authorized)
         # A learned route is not proof that the other equivalent field agrees.
         # Keep the independent, same-budget joint check for every candidate.
-        learned = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
+        learned = await capture_native(
+            memory, cohort, case_id, joint_alias_first=learn_joint_order and proposal == "alias",
+            **joint_options,
+        )
     else:
         action = skill.choose(canonical.observation, enabled_sha256=enabled_sha256,
                               authorized=authorized)
@@ -361,7 +440,7 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     if not canonical.observation == learned.observation == alternate.observation:
         raise ValueError("alias experiment prefix drift")
     if include_joint:
-        joint = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
+        joint = await capture_native(memory, cohort, case_id, **joint_options)
         if joint.observation != canonical.observation:
             raise ValueError("joint experiment prefix drift")
         if shadow_actions is not None:

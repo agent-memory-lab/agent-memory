@@ -472,6 +472,22 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                     with pytest.raises(ValueError, match="native to segmented"):
                         await replay_alias_routes(m, cohort, family, authorized=pins,
                                                   strong_fallback=True, **opts)
+        scope = MemoryScope("fixture", user_id="delivery", session_id="one")
+        cohort = Cohort("delivery", "delivery", SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "delivery.db", scope=scope) as m:
+            await m.remember("code = Emerald")
+            args = dict(query="code number", field="identifier", alias="code", skill=skill,
+                        include_joint=True, strong_fallback=True, verify_full_scope=True)
+            for enabled, revisions in ((skill.fingerprint, pins), (None, pins),
+                                       (skill.fingerprint, pins - {pin("rail")})):
+                shadow = []
+                arms = await replay_alias_routes(
+                    m, cohort, "delivery", enabled_sha256=enabled, authorized=revisions,
+                    shadow_actions=shadow, **args,
+                )
+                # A unique already-visible value has no learned route proposal.
+                assert shadow == [None] and arms[2] == arms[3]
+                assert arms[2].recovered and arms[2].searches == 1 and arms[2].scope_checks == 2
         # Fresh users/families: both approved route preferences must retain
         # counterevidence, not only the no-rule or revoked branches.
         for family, field, alias, expected_action in (
@@ -658,6 +674,18 @@ def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypa
         pins = frozenset(t.revision_sha256 for t in trials)
         skill = distill(tuple(trials), target_tool=native.SEGMENTED, authorized=pins)
         monkeypatch.setattr(native, "capture_native", observe)
+        from agent_memory.sqlite import SQLiteMemoryRepository
+
+        search = SQLiteMemoryRepository.search
+        requests = []
+
+        async def record(self, query, limit):
+            hits = await search(self, query, limit)
+            requests.append((query.text, query.token_budget, limit,
+                             tuple((item.id, item.score) for item in hits)))
+            return hits
+
+        monkeypatch.setattr(SQLiteMemoryRepository, "search", record)
         for family in ("luggage", "aquarium", "greenhouse", "exhibition"):
             scope = MemoryScope("fixture", user_id=family, session_id="one")
             cohort = Cohort(family, family, native.SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
@@ -682,5 +710,161 @@ def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypa
                     assert observed[id(learned)] == (set() if variant == "shift" else {"Emerald"})
                     expected = {"Emerald", "Amber"} if variant == "clash" else {"Emerald"}
                     assert observed[id(joint)] == expected
+                    for mode, enabled, revisions in (
+                        ("enabled", skill.fingerprint, pins), ("disabled", None, pins),
+                        ("withdrawn", skill.fingerprint, pins - {pin("loans")}),
+                    ):
+                        requests.clear()
+                        proposals = []
+                        ordered = await native.replay_alias_routes(
+                            memory, cohort, case, query=family, field="identifier", alias="code",
+                            skill=skill, enabled_sha256=enabled, authorized=revisions,
+                            include_joint=True, strong_fallback=True, verify_full_scope=True,
+                            learn_joint_order=True, shadow_actions=proposals,
+                        )
+                        candidate, checked = ordered[2:]
+                        assert proposals == (["alias"] if mode == "enabled" else [None])
+                        order = "code identifier" if mode == "enabled" else "identifier code"
+                        assert [r[0] for r in requests] == [
+                            family, "identifier", family, order,
+                            family, "code", family, "identifier code",
+                        ]
+                        # Check the actual SQLite hits and budget, not only text.
+                        assert requests[3][1:] == requests[7][1:]
+                        assert candidate == checked == joint and candidate.scope_checks == 0
+                        assert observed[id(candidate)] == observed[id(checked)] == expected
+                        print("JOINT_ORDER", case, mode, requests[3][0], candidate.recovered,
+                              candidate.searches, candidate.calls, candidate.wire_bytes)
 
+    asyncio.run(run())
+
+
+def test_complete_prefix_avoids_repeat_but_incomplete_scope_still_checks_both(tmp_path):
+    """No single-key hit or empty follow-up can certify field completeness."""
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        for family, field, alias, query, rows, complete, recovered in (
+            ("shipping", "dock", "gate", "gate number", ("gate = East",), True, True),
+            ("booking", "hotel", "property", "hotel name", ("hotel = June",), True, True),
+            ("duplicate", "dock", "gate", "gate dock", ("gate = East", "dock = East"), True, True),
+            ("shift", "dock", "gate", "dispatch", ("dock = Emerald",), False, True),
+            ("conflict", "dock", "gate", "gate number",
+             ("gate = East", "dock = Red"), False, False),
+            ("malformed", "dock", "gate", "gate dock",
+             ("gate = East", "dock = Red\nAdditional details"), False, False),
+            ("visible", "dock", "gate", "gate dock", ("gate = East", "dock = Red"), False, False),
+            ("unknown", "dock", "gate", "gate number", ("gate = East", "Notice"), False, False),
+        ):
+            scope = MemoryScope("fixture", user_id=family, session_id="one")
+            cohort = Cohort(family, family, SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+            async with AgentMemory.local(tmp_path / (family + ".db"), scope=scope) as memory:
+                for row in rows:
+                    await memory.remember(row)
+                args = dict(query=query, field=field, alias=alias, joint_lookup=True)
+                control = await capture_native(memory, cohort, family, **args)
+                trial = await capture_native(memory, cohort, family, verify_full_scope=True, **args)
+                assert trial.observation == control.observation and trial.trial is None
+                assert trial.recovered is recovered and trial.peak_bytes <= 256
+                assert trial.wire_bytes <= 512 and control.scope_checks == 0
+                if complete:
+                    assert (control.searches, trial.searches, trial.scope_checks) == (2, 1, 2)
+                    assert not control.recovered and trial.wire_bytes < control.wire_bytes
+                else:
+                    assert trial.searches == control.searches == 2
+                    assert trial.recovered == control.recovered
+                    assert trial.calls == control.calls and trial.wire_bytes == control.wire_bytes
+                print("SCOPE_ABLATION", family, (control.recovered, trial.recovered),
+                      (control.searches, trial.searches), (control.calls, trial.calls),
+                      (control.wire_bytes, trial.wire_bytes), trial.scope_checks)
+    asyncio.run(run())
+
+
+def test_complete_prefix_rechecked_at_delivery_and_opt_out(tmp_path, monkeypatch):
+    from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="late", session_id="one")
+        cohort = Cohort("late", "late", SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "late.db", scope=scope) as memory:
+            await memory.remember("gate = East")
+            args = dict(query="gate number", field="dock", alias="gate", joint_lookup=True)
+            with pytest.raises(ValueError, match="joint"):
+                await capture_native(memory, cohort, "late", query="dispatch", field="dock",
+                                     verify_full_scope=True)
+            guards = []
+            finalize = SQLiteResearchBackend.finalize
+
+            async def insert(self, contract, bundles, receipts, allowance):
+                guards.append(len(bundles))
+                if len(guards) == 2:
+                    await memory.remember("dock = Red")
+                return await finalize(self, contract, bundles, receipts, allowance)
+
+            monkeypatch.setattr(SQLiteResearchBackend, "finalize", insert)
+            with pytest.raises(ValueError, match="evidence_changed_before_delivery"):
+                await capture_native(memory, cohort, "late", verify_full_scope=True, **args)
+            assert guards == [1, 1]
+            fallback = await capture_native(memory, cohort, "late", verify_full_scope=False, **args)
+            assert not fallback.recovered and fallback.searches == 2 and fallback.scope_checks == 0
+    asyncio.run(run())
+
+
+def test_scope_check_includes_inherited_rows_and_refuses_other_source_kinds(tmp_path):
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        path = tmp_path / "scope-inventory.db"
+        scope = MemoryScope("fixture", user_id="buyer", session_id="one")
+        cohort = Cohort("buyer", "order", SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+        args = dict(query="gate number", field="dock", alias="gate", joint_lookup=True)
+        async with AgentMemory.local(path, scope=MemoryScope("fixture", user_id="other")) as other:
+            await other.remember("dock = Foreign")
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("gate = East")
+            initial = await capture_native(memory, cohort, "order", verify_full_scope=True, **args)
+            assert initial.recovered and initial.searches == 1
+            disabled = await capture_native(memory, cohort, "order", **args)
+            assert not disabled.recovered and disabled.searches == 2 and disabled.scope_checks == 0
+            async with AgentMemory.local(path, scope=MemoryScope("fixture")) as parent:
+                await parent.remember("dock = West")
+            current = await capture_native(memory, cohort, "order", verify_full_scope=True, **args)
+            assert not current.recovered and current.searches == 2 and current.scope_checks == 1
+
+        async with AgentMemory.local(tmp_path / "claim.db", scope=scope) as memory:
+            await memory.remember("gate = East", claims=(
+                {"key": "owner", "value": "Alice", "text": "Alice"},
+            ))
+            current = await capture_native(memory, cohort, "order", verify_full_scope=True, **args)
+            assert not current.recovered and current.searches == 2 and current.scope_checks == 1
+    asyncio.run(run())
+
+
+def test_ordered_joint_cannot_repeat_the_initial_query(tmp_path, monkeypatch):
+    from agent_memory.sqlite import SQLiteMemoryRepository
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="name", session_id="one")
+        cohort = Cohort("name", "name", SEGMENTED, datetime(2026, 3, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "order.db", scope=scope) as memory:
+            await memory.remember("code = East")
+            requests = []
+            search = SQLiteMemoryRepository.search
+
+            async def record(self, query, limit):
+                requests.append(query.text)
+                return await search(self, query, limit)
+
+            monkeypatch.setattr(SQLiteMemoryRepository, "search", record)
+            args = dict(field="identifier", alias="code", joint_lookup=True, joint_alias_first=True)
+            await capture_native(memory, cohort, "first", query="code identifier", **args)
+            assert requests == ["code identifier", "identifier code"]
+            with pytest.raises(ValueError, match="repeats"):
+                await capture_native(memory, cohort, "invalid", query="identifier code", **args)
+            assert len(requests) == 2
+            with pytest.raises(ValueError, match="joint"):
+                await capture_native(memory, cohort, "single", query="booking", field="identifier",
+                                     alias="code", joint_alias_first=True)
     asyncio.run(run())

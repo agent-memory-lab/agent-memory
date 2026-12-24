@@ -206,3 +206,15 @@ Python 3.13.5、SQLite 和隔离 PostgreSQL 16.2 下复查开放问题、注册�
 SQLite、隔离 PostgreSQL 16.2 的新反例在旧版均观测到两次解析。修复后运行 python -m pytest -q tests/test_v8_question_refresh.py tests/test_question_{delta,proof_reuse,runtime,model}_v7.py tests/test_architecture.py 共 353 项通过。随后补入输入版本变化必须拒绝、原输入仍能发布的断言，两库复验通过。
 
 对照 3836cfa6 和本版，在 test_registered_proof_reuse_scaled_real_census 的同一快照上临时加旧版 materialize，每次计时前回收垃圾，三种路径的执行顺序遍历全部 6 个排列。24 对新旧增量输出完全一致，20 对本版耗时较低。prepare 中位数按旧增量、本版增量、同快照全算排列，单位 ms。SQLite 4 组为 38.85、33.20、22.38，16 组为 145.57、129.34、86.88。PostgreSQL 4 组为 64.33、41.37、29.72，16 组为 131.08、125.88、71.55。全算对照不携带历史状态，仅发布正常增量结果。共享云环境的小样本仍有波动，本版增量仍慢于全算，不作为上线加速证据。后续拆解完整快照深复制和结构序列化开销。
+
+### 2026-12-24 · V8-07 / 03 · 同实例结构摘要
+
+在既有容量检查时使用已递归冻结的结构投影计算摘要，仅在当前实例及同一结构对象内复用。结构被替换时重算。未改变序列化格式、容量、快照或发布复核。反例重复核验的结构投影由三次减到一次。SQLite、隔离 PostgreSQL 16.2 运行 python -m pytest -o addopts= -q tests/test_v8_question_refresh.py tests/test_question_{model,delta,proof_reuse,runtime,snapshot_security}_v7.py tests/test_architecture.py，376 通过。撤回本次 question_model 优化可恢复逐次投影。
+
+在 test_registered_proof_reuse_scaled_real_census 上临时切换 1d23ccfa 及本版的 QuestionContent 构造与摘要方法，同快照各跑增量和全算，每组旋转顺序并逆序各四次，计时前回收垃圾。4 与 16 组合计 32 对新旧增量输出一致，26 对本版更快。依次为旧增量、新增量、同批新全算 prepare 中位数（ms）。SQLite 4 组 51.92/55.04/25.59（中位数退化），16 组 171.06/129.87/85.08。PostgreSQL 4 组 34.91/25.70/21.56，16 组 124.96/98.56/93.81。另 1 组 SQLite 14.63/12.26/9.35，PostgreSQL 17.79/12.45/9.71。以上非端到端，仍未超过全算。扩至 32 组且附带一条状态触发记录时，两库两版在首次构建均因 65 个候选超出 64 而报 project_candidate_capacity，不计入速度样本，不放宽容量。
+
+### 2026-12-24 · V8-20 / 04 · 受限迁移及完整范围复核
+
+显式启用 learn_joint_order 后，只能改变两个获批同义字段的联合补查顺序。禁用或撤销后恢复固定顺序，单路仍仅作负对照。冻结 4 个训练族，在 4 个新合成族共 16 个 SQLite 场景检查实际搜索请求、候选及评分。原单路 8/16，遗漏 4 个改名、误答 4 个冲突。受限提案、禁用、撤回及固定联合均为 12 次交付和 4 次正确拒答，每组 32 次搜索、108 次循环调用。现有搜索对两词顺序不敏感，相对固定联合无质量或调用净收益。
+
+独立选项 verify_full_scope 仅在小范围 SQLite 首轮完整、同值且无其它可见记录时省去重复搜索，交付前再次核对，迟到冲突须拒绝。8 个合成场景减少 3 个误拒，搜索 16→13，循环调用仍为 37，另有 8 次 SQL，属确定性改动。两个选项默认关闭，关闭即可回退。用固定开发样本补齐 smoke 后运行 python -m pytest -o addopts= -q experiments/public_longmemeval/tests，302 通过。实验字段封装按字节计，不能替代 256 Token Reader。独立业务迁移、时延与成本待验。

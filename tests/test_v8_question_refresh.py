@@ -389,3 +389,40 @@ def test_proof_reuse_parses_previous_content_once_per_prepare(store, monkeypatch
             await svc.queue.complete(lease)
 
     asyncio.run(run())
+
+
+def test_structure_digest_is_local_to_one_frozen_content(monkeypatch):
+    from test_question_model_v7 import certificate, content
+
+    from agent_memory.derived import question_model
+
+    payload = content(structure={"blocks": [{"text": "café", "ids": [4, 2]}]}).payload()
+    expected = digest(payload["structure"])
+    calls = []
+
+    def observe(value):
+        if value == payload["structure"]:
+            calls.append(value)
+        return digest(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(question_model, "digest", observe)
+        current = question_model.QuestionContent.from_payload(payload)
+        proof = certificate(content_revision_id=current.id)
+        proof.validate_content_binding(current)
+        assert current.structure_digest == expected and current.payload() == payload
+        assert len(calls) == 1
+
+    # A new wire snapshot must not inherit the old object's digest. Mutation of
+    # the caller's JSON must not change the snapshot already under validation.
+    payload["structure"]["blocks"][0]["ids"].reverse()
+    changed = question_model.QuestionContent.from_payload(payload)
+    assert changed.structure_digest == digest(payload["structure"]) != expected
+    proof.validate_content_binding(current)
+    with pytest.raises(DerivedError, match="question_certificate_content_mismatch"):
+        proof.validate_content_binding(changed)
+
+    # Even a forced attribute replacement cannot carry the old digest forward.
+    object.__setattr__(current, "structure", changed.structure)
+    with pytest.raises(DerivedError, match="question_certificate_content_mismatch"):
+        proof.validate_content_binding(current)
