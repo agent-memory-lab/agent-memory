@@ -255,3 +255,102 @@ def test_registered_proof_reuse_against_same_census_full_oracle(store, request):
             ))
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("risk_count", [4, 16])
+def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, risk_count):
+    """Paired operator measurements with independent real admitted risk groups.
+
+    Never publish the forced-full oracle. No timing threshold in CI: record
+    repeated paired measurements, and require semantic/safety equivalence.
+    """
+    import json
+    from dataclasses import replace
+    from statistics import median
+    from time import perf_counter_ns
+
+    from agent_memory.derived.question_model import QuestionContent, QuestionCertificate
+
+    subjects = tuple(f"risk-{i}" for i in range(risk_count))
+    monkeypatch.setattr(project, "AUTHORITY", replace(
+        project.AUTHORITY, subjects=project.AUTHORITY.subjects + subjects))
+    monkeypatch.setattr(project, "MEMBERSHIPS", project.MEMBERSHIPS + tuple(
+        project.ProjectMembership("bind-" + subject, "registry/1", "project-a", subject)
+        for subject in subjects))
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc = runtime(engine, scope, clock)
+            status = await project.stage(svc.admission, scope, identity="status",
+                                         predicate="project.status", value="active")
+            await project.qualify(svc.admission, *status)
+            for subject in subjects:
+                for predicate, value in (("risk.label", subject), ("risk.state", "open")):
+                    item = await project.stage(
+                        svc.admission, scope, identity=subject + "-" + predicate,
+                        subject=subject, membership="bind-" + subject,
+                        predicate=predicate, value=value,
+                    )
+                    await project.qualify(svc.admission, *item)
+            await register(svc, "risks")
+            initial = await fresh(svc, clock, "risks")
+            assert initial["answer_status"] == "resolved"
+            assert len(initial["result"]["rows"]) == risk_count
+
+            async with engine.repository.unit_of_work() as uow:
+                await svc.admission._save(uow, await uow.get_admission_record(scope, status[2]))
+            clock[0] += timedelta(microseconds=100)
+            await svc.request("project-a:risks", actor=ACTOR, dedupe_key="scaled-disjoint")
+            lease = await svc.queue.claim("scaled-pair", lease_seconds=30)
+            assert lease
+            snapshot = await svc.snapshot(lease.task)
+            control = {**snapshot, "delta_state": None, "previous_content": None,
+                       "generation_safe": False, "generation_until": None, "change_logs": {}}
+
+            elapsed = {"optimized": [], "full": []}
+            for repeat in range(6):
+                arms = (("optimized", snapshot), ("full", control))
+                if repeat % 2:
+                    arms = arms[::-1]
+                prepared = {}
+                for label, inputs in arms:
+                    start = perf_counter_ns()
+                    prepared[label] = svc.prepare(inputs)
+                    elapsed[label].append(perf_counter_ns() - start)
+                optimized, full = prepared["optimized"], prepared["full"]
+                a, b = [QuestionContent.from_payload(p["content"]) for p in (optimized, full)]
+                ac, bc = [QuestionCertificate.from_payload(p["certificate"]) for p in (optimized, full)]
+                ac.validate_content_binding(a)
+                bc.validate_content_binding(b)
+                assert a.value_digest == b.value_digest
+                assert a.structure_digest == b.structure_digest
+                assert ac.support_digest == bc.support_digest
+                assert ac.validation_manifest == bc.validation_manifest
+                assert ac.query_coverage == bc.query_coverage
+                assert ac.safety_fingerprint == bc.safety_fingerprint
+                assert ac.time_coverage.valid_until <= bc.time_coverage.valid_until
+                assert a.id == initial["content_revision_id"]
+                assert optimized["reused"] and not full["reused"]
+                assert optimized["trace"]["compute_mode"] == "proof_reuse"
+                assert full["trace"]["compute_mode"] == "full"
+                assert optimized["trace"]["groups_total"] == full["trace"]["groups_total"] == risk_count
+                assert optimized["trace"]["groups_evaluated"] == 0
+                assert full["trace"]["groups_evaluated"] == risk_count
+
+            await svc.publish(lease.task, snapshot, optimized)
+            await svc.queue.complete(lease)
+            current = await svc.read("project-a:risks", actor=ACTOR)
+            assert current["content_revision_id"] == initial["content_revision_id"]
+            assert current["certificate_revision_id"] != initial["certificate_revision_id"]
+            assert current["answer_status"] == "resolved"
+            assert current["model_calls"] == 0
+            request.node.user_properties.append(("registered_refresh_scale", json.dumps({
+                "groups": risk_count, "repeats": 6,
+                "optimized_groups": 0, "full_groups": risk_count,
+                "optimized_prepare_ns": elapsed["optimized"],
+                "full_prepare_ns": elapsed["full"],
+                "optimized_median_ns": median(elapsed["optimized"]),
+                "full_median_ns": median(elapsed["full"]),
+            }, sort_keys=True)))
+
+    asyncio.run(run())

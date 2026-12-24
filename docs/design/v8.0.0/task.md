@@ -180,3 +180,7 @@ strong_fallback 原先仅保护无规则、撤销和 stop；获批准的单字�
 ### 2026-12-24 · V8-20 · 受保护学习提案观测（待 CI）
 
 strong_fallback 之前实际未调用学习策略。本批在固定首轮 Observation 上调用 Skill.propose，经现有指纹、授权及训练暴露核验后仍独立执行同预算的确定性联合查询。可选宿主列表仅在配对前缀校验成功后记录动作或 None，不记录原文，不驱动执行。两独立冲突族核验实际提案 alias/canonical 及撤权后 None，保留共同反证和预算断言。复现 python -m pytest -q experiments/public_longmemeval/tests/test_v8_native_skill.py -k learned_field_route_vs_both_fixed_routes_and_drift 。此为观测闭环，不是迁移净收益、生产启用或新 QA；不使用答案标签、留出集、模型调用。回退本批实验、测试及台账指纹即可。
+
+### 2026-12-24 · V8-03/O17 · 注册问题语义组规模配对（待 CI）
+
+同清点配对的历史单语义组结果显示 prepare 开销反增，不能外推 P95。本批在双后端真实入库、审查与登记的 4/16 个独立风险组上，使用无关谓词更新触发 proof_reuse；交替执行 6 次同快照原分支和禁用优化的纯 full oracle，逐次核对值、结构、支持、验证清单、覆盖、当前安全指纹和有效期。仅真实快照的优化输出允许发布，保持内容版本并更新证书。记录逐次耗时和中位数到 JUnit，不设置不稳定的时间断言，不将 prepare 计为端到端或模型费用。复现 python -m pytest -q tests/test_v8_question_refresh.py -k registered_proof_reuse_scaled_real_census。限制：每档 6 次同快照算子观测，不是独立工作负载、P95 或已证明的规模转折点。未使用模型、开发答案或留出集，不改变生产代码。当前 SHA 待双后端 CI。
