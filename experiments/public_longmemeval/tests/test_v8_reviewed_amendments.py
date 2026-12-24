@@ -87,3 +87,50 @@ class Amendments(IsolatedAsyncioTestCase):
                           (first, overlap), (first, first)):
             with self.assertRaises(ValueError):
                 replace(a, fragments=fragments)
+
+    def compare(self, rows, start, *, fields=None):
+        return set(compile_premises(
+            self.bundle, scope=self.scope, fields=fields or (self.room,),
+            at=self.at, compare_from=start, reviews=tuple(rows),
+        )[0][0])
+
+    def test_compare_keeps_both_endpoints_and_counterevidence(self):
+        a, b, c, d = self.rows
+        early = self.at - timedelta(days=1)
+        prior = replace(a, claims=(Claim(self.room, end=self.at),))
+        current = replace(b, claims=(Claim(self.room, start=self.at),))
+        opposition = replace(d, claims=(Claim(self.room, start=early),),
+                             dependencies=(c.source,))
+        self.assertEqual(self.compare((prior, current, c, d), early), {a.source, b.source})
+        self.assertEqual(self.compare((prior, current, c, opposition), early),
+                         {r.source for r in self.rows})
+        # The second attribute has no evidence at the earlier endpoint.
+        new_cost = replace(c, claims=(Claim(self.cost, start=self.at),))
+        with self.assertRaisesRegex(ValueError, "missing reviewed"):
+            self.compare((prior, current, new_cost, d), early, fields=(self.room, self.cost))
+
+    def test_compare_rejects_undated_only_missing_and_reversed_times(self):
+        early = self.at - timedelta(hours=1)
+        with self.assertRaisesRegex(ValueError, "missing reviewed"):
+            self.compare(self.rows, early)
+        rows = list(self.rows)
+        rows[0] = replace(rows[0], claims=(Claim(self.room, end=self.at),))
+        with self.assertRaisesRegex(ValueError, "missing reviewed"):
+            self.compare(rows, early)
+        for bad in (self.at, self.at + timedelta(days=1), early.replace(tzinfo=None)):
+            with self.assertRaises(ValueError):
+                self.compare(rows, bad)
+
+    def test_compare_daylight_saving_fold_uses_actual_instants(self):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            zone = ZoneInfo("America/New_York")
+        except ZoneInfoNotFoundError:
+            self.skipTest("system time zone data unavailable")
+        early = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)
+        self.at = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+        a, b, c, d = self.rows
+        prior = replace(a, claims=(Claim(self.room, start=early, end=self.at),))
+        current = replace(b, claims=(Claim(self.room, start=self.at),))
+        self.assertEqual(self.compare((prior, current, c, d), early), {a.source, b.source})
+        self.assertEqual(self.selected(prior, current, c, d), {b.source})

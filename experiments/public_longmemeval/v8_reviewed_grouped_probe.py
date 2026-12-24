@@ -2,6 +2,7 @@
 import json
 import os
 from hashlib import sha256
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 from unittest import TestCase, main
@@ -68,8 +69,11 @@ class GroupedReviewed(fixtures.Amendments):
         key = (await self.m.remember(text)).event_id
         whole = SourceEvidence.from_quote(key, text)
         refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
-        review = Review(self.scope, whole, (Claim(self.room),), fragments=refs)
-        baseline = Review(self.scope, whole, (Claim(self.room),))
+        compare = when in ("compare_both", "compare_missing")
+        claims = ((Claim(self.room, end=self.at), Claim(self.room, start=self.at))
+                  if compare else (Claim(self.room),))
+        review = Review(self.scope, whole, claims, fragments=refs)
+        baseline = Review(self.scope, whole, claims)
         observed_date = None
         if bind_metadata:
             bundle = await self.m.recall(self.question)
@@ -157,7 +161,8 @@ class GroupedReviewed(fixtures.Amendments):
                 self.assertLessEqual(len(reply.split()), allowance.max_output_tokens)
                 self.assertGreater(measure_output(reply), allowance.max_output_tokens)
                 return ResearchModelReply(reply, input_tokens=measure(prompt))
-            reply = "2: East, except holidays."
+            reply = ("1,2: West to East, except holidays." if when == "compare_both"
+                     else "2: East, except holidays.")
             return ResearchModelReply(reply, input_tokens=measure(prompt),
                                       output_tokens=measure_output(reply))
 
@@ -177,6 +182,8 @@ class GroupedReviewed(fixtures.Amendments):
                                count_input=lambda b, args: measure(adapter.render(args[0])))
         reader = runtime.bind(route)
         kwargs = dict(fields=(self.room,), at=self.at, reader=reader)
+        if compare:
+            kwargs["compare_from"] = self.at - timedelta(days=1)
         old = await prepare_reviewed(self.m, self.question, reviews=(baseline,), **kwargs)
         self.assertEqual(old.status, "over_budget")
         preview = await prepare_reviewed(self.m, self.question, reviews=(review,), **kwargs)
@@ -189,6 +196,19 @@ class GroupedReviewed(fixtures.Amendments):
             self.m, self.question, reviews=(review,),
             budget=(preview.input_tokens - 1 if when == "budget" else
                     preview.input_tokens if when == "exact" else 256), **kwargs)
+        if compare:
+            self.assertEqual(result.model_calls, 1)
+            self.assertEqual(result.input_tokens, measure(sent[0]))
+            self.assertGreater(result.output_tokens, 0)
+            if when == "compare_both":
+                self.assertEqual(result.status, "proposed")
+                self.assertEqual(result.reader_citations, refs)
+                self.assertEqual(result.answer, "West to East, except holidays.")
+            else:
+                self.assertEqual(result.status, "abstained")
+                self.assertFalse(result.answer or result.reader_answer or result.answer_source
+                                 or result.citations or result.reader_citations)
+            return
         if when in ("normal", "exact"):
             self.assertEqual(result.status, "proposed")
             self.assertEqual(result.answer, "East, except holidays.")
@@ -212,6 +232,12 @@ class GroupedReviewed(fixtures.Amendments):
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
                   "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
         self.assertEqual(len(sent), result.model_calls)
+
+    async def test_compare_requires_each_reviewed_fragment(self):
+        await self.run_grouped("compare_missing", bind_metadata=True, chat=True)
+
+    async def test_compare_both_reviewed_fragments(self):
+        await self.run_grouped("compare_both", bind_metadata=True, chat=True)
 
     async def test_native_grouped_normal(self):
         await self.run_grouped("normal")

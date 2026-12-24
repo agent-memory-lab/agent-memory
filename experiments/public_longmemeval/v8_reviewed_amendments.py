@@ -6,7 +6,7 @@ business date does not authorize historical access or establish known time.
 This compiler neither infers truth nor grants read permission.
 """
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from agent_memory.domain import MemoryKind, MemoryScope
@@ -17,6 +17,8 @@ from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan, complete
 def _instant(t):
     if type(t) is not datetime or t.utcoffset() is None:
         raise ValueError("timezone required")
+    # Local wall-clock order can reverse during a daylight-saving fold.
+    return t.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +44,13 @@ class Claim:
         for t in (self.start, self.end):
             if t is not None:
                 _instant(t)
-        if self.start and self.end and self.start >= self.end:
+        if self.start and self.end and _instant(self.start) >= _instant(self.end):
             raise ValueError("empty validity interval")
 
     def active(self, at):
-        return (self.start is None or self.start <= at) and (self.end is None or at < self.end)
+        when = _instant(at)
+        return ((self.start is None or _instant(self.start) <= when)
+                and (self.end is None or when < _instant(self.end)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,10 +96,19 @@ def _whole_source(m):
                           SourceSpan(0, len(m.text)))
 
 
-def compile_premises(bundle, *, scope, fields, at, reviews):
-    """Bind one authorized pool. Keep all matching turns and transitive dependencies."""
+def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
+    """Bind reviewed evidence for one instant or two ordered business instants.
+
+    Comparison needs dated support per field at both endpoints. Keep undated
+    and intervening claims as context, including contradicting versions.
+    This binds inputs only, not the truth or direction of a Reader answer.
+    """
     require_validated_delivery(bundle)
-    _instant(at)
+    at = _instant(at)
+    if compare_from is not None:
+        compare_from = _instant(compare_from)
+        if compare_from >= at:
+            raise ValueError("comparison requires strictly ordered instants")
     if type(scope) is not MemoryScope:
         raise ValueError("wrong scope")
     if (type(fields) is not tuple or not 1 <= len(fields) <= 16
@@ -114,12 +127,19 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
             or any(not set(r.dependencies) <= set(whole) for r in reviews)):
         raise ValueError("missing, changed or duplicate evidence")
     keep, covered = set(whole) - set(index), set()
+    endpoints = (at,) if compare_from is None else (compare_from, at)
     for ref, review in index.items():
-        hits = {c.field for c in review.claims if c.field in fields and c.active(at)}
-        if hits:
-            covered.update(hits)
+        for claim in review.claims:
+            if claim.field not in fields:
+                continue
+            if ((claim.end is not None and _instant(claim.end) <= endpoints[0])
+                    or (claim.start is not None and _instant(claim.start) > at)):
+                continue
             keep.add(ref)
-    if covered != set(fields):
+            if compare_from is not None and claim.start is None and claim.end is None:
+                continue
+            covered.update((claim.field, t) for t in endpoints if claim.active(t))
+    if covered != {(field, t) for field in fields for t in endpoints}:
         raise ValueError("missing reviewed field")
     pending = list(keep)
     while pending:
@@ -143,7 +163,9 @@ def compile_premises(bundle, *, scope, fields, at, reviews):
     return ((selected,),)
 
 
-async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None, dialogue=None, auto_dialogue=False, speaker_local=False, budget=256):
+async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None,
+                    dialogue=None, auto_dialogue=False, speaker_local=False, budget=256,
+                    compare_from=None):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -153,6 +175,8 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         raise ValueError("bound counter and strict budget required")
     if (reviews is None) == (vocabulary is None):
         raise ValueError("choose either reviewed or explicit-change mode")
+    if compare_from is not None and reviews is None:
+        raise ValueError("comparison requires host-reviewed business times")
     memory._require_initialized()
     if budget > reader.exact_input_budget:
         raise ValueError("budget exceeds reader reservation")
@@ -179,7 +203,8 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
     if vocabulary is not None:
         from .v8_explicit_changes import infer_changes
         reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue)
-    premises = compile_premises(snap, scope=query.scope, fields=fields, at=at, reviews=reviews)
+    premises = compile_premises(snap, scope=query.scope, fields=fields, at=at,
+                                reviews=reviews, compare_from=compare_from)
     if auto_dialogue:
         original_guard = guard
 
@@ -227,5 +252,12 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
             return fresh
         return await guard(request, original)
 
-    return await reader.read_evidence(query, snap, premises, guard=current_pool, item_limit=8,
-                                      search_limit=1024, input_budget=budget)
+    result = await reader.read_evidence(query, snap, premises, guard=current_pool, item_limit=8,
+                                        search_limit=1024, input_budget=budget)
+    if (review.get("compare_from") is not None and result.status in ("proposed", "answered")
+            and set(result.reader_citations) != set(result.citations)):
+        # All reviewed fragments in this single alternative are mandatory.
+        # Discard an incomplete proposal but preserve the invocation receipt.
+        return replace(result, status="abstained", answer=None, citations=(), reader_answer=None,
+                       answer_source=None, reader_citations=())
+    return result
