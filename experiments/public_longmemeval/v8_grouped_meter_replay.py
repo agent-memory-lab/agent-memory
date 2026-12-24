@@ -1,11 +1,12 @@
 """Frozen development packet metering, with a bounded joint-selection ablation.
 
-Compare the same coordinates under three renderers, then try the existing exact
+Compare the same coordinates under four renderers, then try the existing exact
 selector for blocked mandatory plans with the same required source set.
 No generation or gold. Structural fit is not semantic sufficiency.
 """
 import asyncio
 from collections import Counter
+from datetime import datetime
 import json
 from hashlib import sha256
 from pathlib import Path
@@ -47,6 +48,49 @@ def original_spans(raw, query, source, ids):
         spans.append([key, a, b])
     return spans
 
+
+
+def minute_stamp(value):
+    """Preserve the complete instant. Shorten only canonical UTC whole minutes."""
+    if type(value) is not str:
+        raise ValueError("invalid observation time")
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() is None or stamp.isoformat() != value:
+        raise ValueError("noncanonical observation time")
+    if not value.endswith(":00+00:00"):
+        return value
+    short = value[:-9] + "Z"
+    if datetime.fromisoformat(short).isoformat() != value:
+        raise ValueError("time round-trip failed")
+    return short
+
+
+def minute_packet(render, question, date, spans, live):
+    """Keep each original citation, full text slice, speaker and observation time.
+
+    Only the timestamp serialization changes for whole turns. For mid-turn
+    spans transmit the role separately, never infer it from the excerpt.
+    """
+    if not 1 <= len(spans) <= 8:
+        raise ValueError("invalid frozen span count")
+    evidence, seen = [], set()
+    cutoff = datetime.fromisoformat(minute_stamp(date))
+    for key, a, b in spans:
+        if key in seen or key not in live:
+            raise ValueError("unexpected source")
+        src = live[key]
+        when = minute_stamp(src.date)
+        if (datetime.fromisoformat(when) > cutoff or src.role not in ("user", "assistant")
+                or not src.text.startswith(src.role + ": ") or type(a) is not int
+                or type(b) is not int or not 0 <= a < b <= len(src.text)):
+            raise ValueError("invalid frozen evidence")
+        seen.add(key)
+        text = src.text[a:b]
+        row = [len(evidence) + 1, when]
+        if a or not text.startswith(src.role + ": "):
+            row.append(src.role)
+        evidence.append([*row, text])
+    return render(question, minute_stamp(date), evidence)
 
 
 def compact_chat(raw):
@@ -104,8 +148,12 @@ def compact_metrics(query, record, ids, spans, source, bundle, trace, kind, coun
         return count(compact_chat(raw))
 
     q, date = query["question"], query["question_date"]
+    from .v8_native_e5_causal_qa import render
+    minute = count(minute_packet(render, q, date, spans, live))
+    if type(minute) is not int or minute <= 0:
+        raise ValueError("invalid minute packet count")
     compact = build_packet(q, date, refs, refs, live, complete)
-    result = {"compact": compact.tokens, "compact_status": compact.status,
+    result = {"minute": minute, "compact": compact.tokens, "compact_status": compact.status,
               "joint_status": "not_attempted", "joint_tokens": None, "joint_spans": None}
     if kind != "mandatory_over_budget" or trace.get("branch") != "mandatory_update":
         return result
@@ -189,6 +237,7 @@ def summarize(rows):
     measured = [r for r in rows if r["old"] is not None and r["grouped"] is not None]
     differences = [r["grouped"] - r["old"] for r in measured]
     compact = [r for r in measured if r.get("compact") is not None]
+    minute = [r for r in measured if r.get("minute") is not None]
     blocked = [r for r in rows if r["plan"] == "mandatory_over_budget"]
     return {"cases": len(rows), "measured": len(measured),
             "plans": dict(Counter(r["plan"] for r in rows)),
@@ -199,6 +248,11 @@ def summarize(rows):
             "median_delta": median(differences) if differences else None,
             "old_tokens": sum(r["old"] for r in measured),
             "grouped_tokens": sum(r["grouped"] for r in measured),
+            "minute_measured": len(minute),
+            "minute_tokens": sum(r["minute"] for r in minute),
+            "minute_fits": sum(r["minute"] <= 256 for r in minute),
+            "minute_recovered_fit": sum(r["old"] > 256 >= r["minute"] for r in minute),
+            "minute_lost_fit": sum(r["minute"] > 256 >= r["old"] for r in minute),
             "compact_measured": len(compact),
             "compact_fits": sum(r["compact"] <= 256 for r in compact),
             "compact_recovered_fit": sum(r["old"] > 256 >= r["compact"] for r in compact),
@@ -232,7 +286,7 @@ async def main(prepared, candidate_file, digest, tokenizer_file):
             if arm == "no_memory":
                 n = count(causal.render(query["question"], query["question_date"], [],
                                         no_memory=True))
-                item = {"plan": "no_memory_control", "old": n, "grouped": n, "compact": n, "joint_status": "not_attempted"}
+                item = {"plan": "no_memory_control", "old": n, "grouped": n, "minute": n, "compact": n, "joint_status": "not_attempted"}
             else:
                 item = await pair(query, record, candidate["arms"]["8"][arm], count)
             rows[arm].append(item)

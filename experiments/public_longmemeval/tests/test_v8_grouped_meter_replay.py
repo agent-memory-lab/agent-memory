@@ -3,11 +3,48 @@ import unittest
 from types import SimpleNamespace
 
 from experiments.public_longmemeval.v8_grouped_meter_replay import (
-    choose_observed_plan, compact_chat, same_required_sources, summarize,
+    choose_observed_plan, compact_chat, minute_packet, minute_stamp, same_required_sources, summarize,
 )
 
 
 class PairedMeter(unittest.TestCase):
+    def test_utc_minute_round_trip_without_rounding(self):
+        self.assertEqual(minute_stamp("2026-12-01T09:05:00+00:00"), "2026-12-01T09:05Z")
+        for stamp in ("2026-12-01T09:05:07+00:00", "2026-12-01T09:05:00.000001+00:00",
+                      "2026-12-01T09:05:00+08:00"):
+            self.assertEqual(minute_stamp(stamp), stamp)
+        for value in (True, "2026-12-01", "2026-12-01T09:05", "2026-12-01T09:05Z"):
+            with self.assertRaises(ValueError):
+                minute_stamp(value)
+
+    def test_same_text_distinct_speaker_and_time_keep_ordinals(self):
+        date = "2026-12-01T10:00:00+00:00"
+        old = "2026-12-01T09:59:00+00:00"
+        live = {"b": SimpleNamespace(role="assistant", text="assistant: user: 东", date=date),
+                "a": SimpleNamespace(role="user", text="user: 东", date=old)}
+        render = lambda *args: args
+        spans = [("b", 11, 18), ("a", 0, 7)]
+        self.assertEqual(minute_packet(render, "Q", date, spans, live),
+                         ("Q", "2026-12-01T10:00Z", [
+                             [1, "2026-12-01T10:00Z", "assistant", "user: 东"],
+                             [2, "2026-12-01T09:59Z", "user: 东"]]))
+        for bad in ([], [spans[0], spans[0]], [("a", False, 7)], [("a", 0, 8)]):
+            with self.assertRaises(ValueError):
+                minute_packet(render, "Q", date, bad, live)
+        with self.assertRaises(ValueError):
+            minute_packet(render, "Q", old, spans, live)
+        live["b"].role = "user"
+        with self.assertRaises(ValueError):
+            minute_packet(render, "Q", date, spans, live)
+
+    def test_minute_crossover_includes_regressions_but_not_unmeasured(self):
+        rows = [{"plan": "mandatory_over_budget", "old": 257, "grouped": 270, "minute": 256},
+                {"plan": "selected", "old": 256, "grouped": 270, "minute": 257},
+                {"plan": "unmeasured", "old": None, "grouped": None}]
+        result = summarize(rows)
+        self.assertEqual((result["minute_measured"], result["minute_tokens"]), (2, 513))
+        self.assertEqual((result["minute_recovered_fit"], result["minute_lost_fit"]), (1, 1))
+
     def test_selected_packet_is_not_last_attempt(self):
         packet = SimpleNamespace(citations=(1,), prompt="chosen", input_tokens=200)
         self.assertEqual(choose_observed_plan(packet, {}, {"chosen": 200, "last": 400}),
