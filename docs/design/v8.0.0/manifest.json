@@ -183,7 +183,10 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
+    "experiments/public_longmemeval/v8_grouped_meter_replay.py": "ebfeb9e1f6a82a0b097036d7ed2bd78d4fcc9187",
+    "experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py": "c64d29144df5c14bf2f0fe92cae6826d4d6a0683",
+    ".github/workflows/v8-grouped-meter-replay.yml": "0e3cd3b41578ca208b06a681357f3fce42e32449"
   },
   "sha256": "347141e21a6c0d544f0227b898a5ff999349b2379c4bb27977152221b20943f6",
   "document_hashes": {
@@ -224,7 +227,7 @@
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
-    "docs/design/v8.0.0/task.md": "b89c5ba6ad1afea3d7eea8eeca5e12f09e223fe2b967c0818067588db1568b90",
+    "docs/design/v8.0.0/task.md": "882c40b959c9a73b79b6d82d537763833c208dcd7f8d07e775322ce7cd5ffac6",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
