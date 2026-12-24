@@ -636,6 +636,7 @@ def test_native_batch_partial_reason_never_becomes_a_learning_trial(
 
 def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypatch):
     """Four synthetic families with paired variants, not independent QA trials."""
+    from dataclasses import replace
     from experiments.public_longmemeval import v8_native_skill as native
 
     # A False recovery flag alone cannot distinguish a conflict from no evidence.
@@ -716,10 +717,12 @@ def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypa
                     ):
                         requests.clear()
                         proposals = []
+                        # Learning and withdrawal must guard both arms even
+                        # when the optional fixed-order switch is omitted.
                         ordered = await native.replay_alias_routes(
                             memory, cohort, case, query=family, field="identifier", alias="code",
                             skill=skill, enabled_sha256=enabled, authorized=revisions,
-                            include_joint=True, strong_fallback=True, verify_full_scope=True,
+                            include_joint=True, strong_fallback=True,
                             learn_joint_order=True, shadow_actions=proposals,
                         )
                         candidate, checked = ordered[2:]
@@ -731,7 +734,9 @@ def test_frozen_alias_route_misses_shift_and_accepts_conflict(tmp_path, monkeypa
                         ]
                         # Check the actual SQLite hits and budget, not only text.
                         assert requests[3][1:] == requests[7][1:]
-                        assert candidate == checked == joint and candidate.scope_checks == 0
+                        assert candidate == checked
+                        assert candidate.scope_checks == (0 if variant == "clash" else 2)
+                        assert candidate == replace(joint, scope_checks=candidate.scope_checks)
                         assert observed[id(candidate)] == observed[id(checked)] == expected
                         print("JOINT_ORDER", case, mode, requests[3][0], candidate.recovered,
                               candidate.searches, candidate.calls, candidate.wire_bytes)
@@ -867,4 +872,102 @@ def test_ordered_joint_cannot_repeat_the_initial_query(tmp_path, monkeypatch):
             with pytest.raises(ValueError, match="joint"):
                 await capture_native(memory, cohort, "single", query="booking", field="identifier",
                                      alias="code", joint_alias_first=True)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("alias_first", [False, True])
+def test_joint_scope_rejects_conflict_below_top_k(tmp_path, alias_first):
+    """Both orderings can miss the very same counterclaim at the search limit."""
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="warehouse", session_id="one")
+        cohort = Cohort("warehouse", "shipment", SEGMENTED, datetime(2026, 5, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "crowded.db", scope=scope) as memory:
+            await memory.remember("dispatch briefing.")
+            await memory.remember("gate = Blue with older restriction and longer explanatory text")
+            for i in range(6):
+                await memory.remember("gate = Coral" + " " * i)
+            args = dict(query="dispatch", field="dock", alias="gate", joint_lookup=True,
+                        joint_alias_first=alias_first)
+            control = await capture_native(memory, cohort, "crowded", **args)
+            trial = await capture_native(memory, cohort, "crowded", verify_full_scope=True, **args)
+            assert control.recovered and not trial.recovered
+            assert trial.searches == control.searches == 2 and trial.scope_checks == 1
+            assert trial.wire_bytes == control.wire_bytes and trial.trial is None
+
+    asyncio.run(run())
+
+
+def test_followup_scope_is_rechecked_before_delivery(tmp_path, monkeypatch):
+    from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="transfer", session_id="one")
+        cohort = Cohort("transfer", "carriage", SEGMENTED, datetime(2026, 5, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "changed.db", scope=scope) as memory:
+            await memory.remember("dispatch briefing.")
+            await memory.remember("gate = Coral")
+            guards = []
+            finalize = SQLiteResearchBackend.finalize
+
+            async def insert(self, contract, bundles, receipts, allowance):
+                guards.append(len(bundles))
+                if guards == [1, 2, 2]:
+                    await memory.remember("dock = Blue")
+                return await finalize(self, contract, bundles, receipts, allowance)
+
+            monkeypatch.setattr(SQLiteResearchBackend, "finalize", insert)
+            with pytest.raises(ValueError, match="evidence_changed_before_delivery"):
+                await capture_native(memory, cohort, "late", query="dispatch", field="dock",
+                                     alias="gate", joint_lookup=True, verify_full_scope=True)
+            assert guards == [1, 2, 2]
+
+    asyncio.run(run())
+
+
+def test_followup_duplicate_consensus_requires_same_origin_and_no_hidden_change(tmp_path):
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="inventory", session_id="one")
+        cohort = Cohort("inventory", "load", SEGMENTED, datetime(2026, 5, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "repeats.db", scope=scope) as memory:
+            await memory.remember("dispatch briefing.")
+            for i in range(9):
+                await memory.remember("gate = Coral" + " " * i)
+            args = dict(query="dispatch", field="dock", alias="gate", joint_lookup=True,
+                        verify_full_scope=True)
+            first = await capture_native(memory, cohort, "repeats", **args)
+            assert first.recovered and first.searches == 2 and first.scope_checks == 2
+            # The same text in an inherited, unrepresented partition cannot
+            # be certified as a local duplicate by a text comparison alone.
+            async with AgentMemory.local(tmp_path / "repeats.db", scope=MemoryScope("fixture")) as parent:
+                for i in range(5):
+                    await parent.remember("gate = Coral", metadata={"review": str(i)})
+            changed = await capture_native(memory, cohort, "repeats", **args)
+            assert not changed.recovered
+
+    asyncio.run(run())
+
+
+def test_followup_consensus_inventory_is_bounded(tmp_path):
+    from experiments.public_longmemeval.v8_native_skill import SEGMENTED
+
+    async def run():
+        scope = MemoryScope("fixture", user_id="inventory", session_id="one")
+        cohort = Cohort("inventory", "load", SEGMENTED, datetime(2026, 5, 1, tzinfo=UTC))
+        async with AgentMemory.local(tmp_path / "bounded.db", scope=scope) as memory:
+            await memory.remember("dispatch briefing.")
+            for i in range(31):
+                await memory.remember("gate = Coral" + " " * i)
+            args = dict(query="dispatch", field="dock", alias="gate", joint_lookup=True,
+                        verify_full_scope=True)
+            at_limit = await capture_native(memory, cohort, "full", **args)
+            assert at_limit.recovered
+            await memory.remember("gate = Coral")
+            over_limit = await capture_native(memory, cohort, "over", **args)
+            assert not over_limit.recovered and over_limit.scope_checks == 1
+
     asyncio.run(run())

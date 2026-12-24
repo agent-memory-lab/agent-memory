@@ -84,27 +84,47 @@ class NativeTrace:
     scope_checks: int = 0  # additional SQLite statements, not free searches
 
 
-def _covers_scope(db, repository, scope, items):
+def _covers_scope(db, repository, scope, items, *, followup=False):
     """Only whole, already guarded events in a small, event-only SQLite scope.
 
     Check the source tables rather than the lexical matches. Unseen events
-    (including inherited ones) and any other candidate kind preclude a shortcut.
-    Do not fetch additional text or expose the IDs of undisclosed records.
+    (including inherited ones) and other kinds preclude a first-turn shortcut.
+    At follow-up only, an omitted assignment can be a duplicate of a checked
+    one in the same partition with the same provenance and policy. This is
+    current single-field agreement, never a count or historical claim.
+    Do not return additional text or IDs of undisclosed records.
     """
     keys = visible_partitions(scope)
     where, params = repository._visible_scope_clause(scope)
     placeholders = ",".join("(?)" for _ in keys)
     ids = tuple(i.id for i in items)
     marks = ",".join("?" for _ in ids)
+    assignments = tuple(i.id for i in items if followup and "=" in i.text)
+    duplicate = ""
+    if assignments:
+        # Bound the extra equality work to a small closed collection. A
+        # larger inventory cannot establish agreement in this experiment.
+        known = ",".join("?" for _ in assignments)
+        duplicate = (
+            f" AND NOT EXISTS (SELECT 1 FROM events AS k WHERE k.id IN ({known}) "
+            "AND k.partition_key=e.partition_key AND k.archived_at IS NULL "
+            "AND k.event_type=e.event_type AND k.metadata_json=e.metadata_json "
+            "AND k.actor=e.actor AND k.source_uri IS e.source_uri "
+            "AND k.sensitivity=e.sensitivity AND k.retention_class=e.retention_class "
+            "AND k.schema_version=e.schema_version "
+            "AND trim(k.content, ' ')=trim(e.content, ' ') COLLATE BINARY)"
+        )
     return not db.execute(
         f"WITH visible(k) AS (VALUES {placeholders}) "
-        "SELECT EXISTS(SELECT 1 FROM events WHERE partition_key IN visible "
-        f"AND archived_at IS NULL AND id NOT IN ({marks})) "
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM events WHERE partition_key IN visible "
+        "AND archived_at IS NULL LIMIT 1 OFFSET 32) THEN 1 ELSE "
+        "EXISTS(SELECT 1 FROM events AS e WHERE e.partition_key IN visible "
+        f"AND e.archived_at IS NULL AND e.id NOT IN ({marks}){duplicate}) "
         "OR EXISTS(SELECT 1 FROM claims WHERE partition_key IN visible) "
         "OR EXISTS(SELECT 1 FROM claim_versions WHERE partition_key IN visible) "
         "OR EXISTS(SELECT 1 FROM admission_records WHERE partition_key IN visible) "
-        f"OR EXISTS(SELECT 1 FROM artifacts WHERE {where})",
-        (*keys, *ids, *params),
+        f"OR EXISTS(SELECT 1 FROM artifacts WHERE {where}) END",
+        (*keys, *ids, *assignments, *params),
     ).fetchone()[0]
 
 
@@ -113,22 +133,24 @@ class _CaptureBackend(SQLiteResearchBackend):
 
     def _check_snapshot(self, connection, contract, bundles, receipts):
         checked = super()._check_snapshot(connection, contract, bundles, receipts)
-        if (self.scope_values is None or len(bundles) != 1 or self.truncated or self.incomplete):
+        if (self.scope_values is None or not bundles or self.truncated or self.incomplete):
             return checked
         # Inside both the input and final guard transactions. A late insert
         # must invalidate delivery even if the originally cited row is intact.
-        bundle = checked.bundles[0]
-        items = bundle.relevant_memories
+        items = tuple({i.id: i for b in checked.bundles for i in b.relevant_memories}.values())
         values = self.scope_values(evidence_records(checked.bundles))
-        # A parser may skip a malformed or multiline counterclaim. Require
-        # every row to have contributed to the same single-field value.
+        # First-turn shortcuts still require every row to assert the value.
+        # After the joint lookup, allow single-line briefing notes without
+        # assignments. All assignments must parse, agree and be in the union.
+        expected = len(items) if len(bundles) == 1 else sum("=" in i.text for i in items)
         complete = False
-        if (len(values) == 1 and len(next(iter(values.values()))) == len(items)
-                and not bundle.episodes and not bundle.procedures
+        if (len(values) == 1 and len(next(iter(values.values()))) == expected
+                and not any(b.episodes or b.procedures for b in checked.bundles)
                 and all(i.kind == MemoryKind.EVENT and i.text.splitlines() == [i.text]
                         for i in items)):
             self.scope_checks += 1
-            complete = _covers_scope(connection, self.repository, contract.query.scope, items)
+            complete = _covers_scope(connection, self.repository, contract.query.scope, items,
+                                     followup=len(bundles) > 1)
         if self.complete and not complete:
             return replace(checked, bundles=())
         self.complete = complete
@@ -207,7 +229,10 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     A bounded retrieval cannot certify global absence of conflicting rows.
     Optional verify_full_scope is a deterministic ablation, never training.
     It can omit a duplicate joint search only after the SQLite input guard
-    confirms a single value across every live source. Recheck at delivery.
+    confirms a single value across every live source. After two searches,
+    require the guarded union to cover the scope too (at most 32 live events,
+    allowing matching assignment copies with identical provenance). Top-k agreement alone
+    cannot exclude an omitted counterclaim. Recheck at delivery.
     joint_alias_first changes only the search word order, never the schema,
     action set, number of queries, or shared byte budget.
     """
@@ -283,7 +308,7 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
             first = Observation(cohort, case_id, prefix, state, choices, baseline)
         # A first-round match alone must not conceal a visible counterclaim.
         # No progress on recheck remains an abstention, never a stale answer.
-        if joint_lookup and len(backend.bundles) == 1 and not backend.complete:
+        if joint_lookup and (len(backend.bundles) == 1 or verify_full_scope) and not backend.complete:
             return ReaderAssessment(gaps=(EvidenceGap("field"),))
         if len(values) == 1:
             keys = next(iter(values.values()))
@@ -404,8 +429,9 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     of the first query falls back to the canonical-first joint control.
     An optional host-owned list records only the proposed action (or None)
     after a successful paired replay. It does not certify the executed order.
-    Optional verify_full_scope runs the same deterministic scope checks in
+    A learned ordering always runs the same deterministic scope checks in
     both joint arms, including when the proposal is disabled or withdrawn.
+    The fixed-order ablation can also request them with verify_full_scope.
     The original unguarded comparison remains diagnostic-only.
     This is still an offline experiment, not a production policy.
     """
@@ -421,7 +447,8 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
             or any(c.tool_version != NATIVE for c in skill.exposures)):
         raise ValueError("native to segmented comparison required")
     options = dict(query=query, field=field, alias=alias)
-    joint_options = dict(options, joint_lookup=True, verify_full_scope=verify_full_scope)
+    joint_options = dict(options, joint_lookup=True,
+                         verify_full_scope=verify_full_scope or learn_joint_order)
     canonical = await capture_native(memory, cohort, case_id, **options)
     if strong_fallback:
         proposal = skill.propose(canonical.observation, enabled_sha256=enabled_sha256,
