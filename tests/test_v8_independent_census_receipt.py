@@ -1091,7 +1091,9 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
     async def test_postgres_authority_tcp_relay_cut_restore_fails_closed(self):
         # Exercise the actual TCP path to the isolated PG service, not a
         # mocked psycopg error. The relay never inspects credentials or SQL.
-        # Include a silent startup stall; not an established-query deadline or HA drill.
+        # Include a silent startup stall and a lost actual COMMIT reply.
+        # Neither is an established-query blackhole deadline or HA drill.
+        from contextlib import contextmanager
         from select import select
         from socket import create_connection
         from socketserver import BaseRequestHandler, ThreadingTCPServer
@@ -1109,6 +1111,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         reachable.set()
         silent = Event()
         startup_seen, peer_closed, watchdog = Event(), Event(), Event()
+        drop_commit_reply, commit_reply_seen = Event(), Event()
 
         class Handler(BaseRequestHandler):
             def handle(self):
@@ -1141,6 +1144,11 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                             for source in ready:
                                 data = source.recv(65536)
                                 if not data or not reachable.is_set():
+                                    return
+                                if source is server and drop_commit_reply.is_set():
+                                    # Armed only after append SQL completes. Drop opaque
+                                    # server bytes and close both sockets before ACK.
+                                    commit_reply_seen.set()
                                     return
                                 destination = server if source is self.request else self.request
                                 destination.sendall(data)
@@ -1204,9 +1212,37 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 with closing(sqlite3.connect(inbox._paths[0])) as db:
                     self.assertEqual(db.execute(
                         "SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
-                self.assertEqual(await inbox.accept(*self.args), "accepted")
-                self.assertEqual((await inbox.read(*self.args)).count, 1)
+                transaction = runtime._transaction
+                append = runtime.append
+
+                @contextmanager
+                def lose_commit_reply():
+                    with transaction() as db:
+                        yield db
+                        # All INSERT/UPDATE responses have arrived. Allow the
+                        # real transaction manager to send COMMIT, but do not
+                        # deliver the next server response to this connection.
+                        drop_commit_reply.set()
+
+                def append_with_lost_reply(*args):
+                    try:
+                        with patch.object(runtime, "_transaction", lose_commit_reply):
+                            return append(*args)
+                    finally:
+                        drop_commit_reply.clear()
+
+                with patch.object(runtime, "append", append_with_lost_reply):
+                    with self.assertRaises(PermissionError):
+                        await inbox.accept(*self.args)
+                self.assertTrue(commit_reply_seen.wait(2))
+                # Independent authenticated direct read must prove that the
+                # actual append committed, not merely that the relay cut TCP.
                 head = admin.read(inbox._store_binding, None)[0]
+                self.assertEqual(head[0], 1)
+                self.assertEqual(inbox.audit_recovery(), 1)
+                self.assertEqual(await inbox.accept(*self.args), "already_accepted")
+                self.assertEqual((await inbox.read(*self.args)).count, 1)
+                self.assertEqual(admin.read(inbox._store_binding, None)[0], head)
                 await expect_startup_timeout(lambda: inbox.read(*self.args))
                 await expect_startup_timeout(audit)
                 self.assertEqual(admin.read(inbox._store_binding, None)[0], head)
@@ -1248,6 +1284,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 with self.assertRaises((PermissionError, ValueError)):
                     await fresh.read(*self.args)
             finally:
+                drop_commit_reply.clear()
                 silent.clear()
                 reachable.clear()
                 relay.shutdown()

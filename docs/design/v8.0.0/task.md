@@ -152,3 +152,7 @@
 ### 2026-12-24 · V8-18/01I · TCP 可达但 PostgreSQL 启动静默（待 CI）
 
 沿用 #78 已有真实 PostgreSQL relay 隔离测试，追加初次 accept、既有 read、audit 三个静默启动场景：本地 TCP 正常 accept，但不向服务端转发或返回任何协议字节；实际 libpq connect_timeout 终止连接，测试要求客户端先关闭且八秒应急 watchdog 未触发。初次受理仍无本地回执且独立直连权威头为零；恢复正常转发后受理，再静默时拒绝读取/审计，恢复后同权威头和回执，原三文件回退、断线、幂等与撤权断言保留。仅隔离 fixture 内操作，不改生产网络/权限、不改适配器默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed。新增分支尚未实测；仅验证连接启动 deadline，不代表已认证连接 SQL/COMMIT 阶段的黑洞、端到端网络期限、TLS 独立认证或 HA 故障域。后两种仍依赖宿主明确期限、独立权威部署与验收。回退本批测试和台账指纹即可。
+
+### 2026-12-24 · V8-18/01I · 实际 PostgreSQL COMMIT 回包丢失（待 CI）
+
+复用 #78 透明 TCP relay，在 append 的原生 INSERT/UPDATE 完成并返回后才为该连接标记下一段服务端响应丢弃；真实事务管理器继续发送 COMMIT，relay 不解析、不记录协议或密码，收到服务端字节即关闭两端。要求接收方失败、独立直连权威读证明提交头已推进恰好一次，显式 audit 恢复、相同业务键幂等重试、读回和实时撤权仍符合合同。保留启动静默、断线和三文件回退测试。该反例与模拟 append 后丢 ACK 区分，实际 PG 待 CI，不能提前计为通过。适配器源码明确 connect_timeout/statement_timeout/lock_timeout 不保证已认证连接黑洞下的端到端网络期限；宿主 deadline、TLS 及 HA 独立故障域仍未验，不以 relay 主动断开冒充。复现 `python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed`。只改隔离测试、台账和 manifest，不改生产路径或权限。
