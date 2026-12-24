@@ -167,3 +167,5 @@ python -W error -m unittest experiments.public_longmemeval.tests.test_v8_{locked
 ### 2026-12-24 · V8-26 · 已审核补充区间的序号保护原型（待 CI）
 
 现有按来源分组的紧凑包在补充早期来源的非连续区间时，会重新分配后续来源引用号。新增 opt-in append_reviewed：只接收当前可复算的规范原包及宿主审核的完整补充区间组；原包所有引用及原文行不变，新组单独追加（允许重复来源元数据），跨组重叠拒绝。严格按最终完整输入计量，超限不输出部分包；快照或原包计量漂移拒绝。不自动发现证据、不代替权限与 Reader 前后校验、不启用默认路径。新增四个回归：回访早期来源不改旧编号、256/257 边界全有或全无、过期原包及重叠拒绝、计量中快照变化拒绝。复现 `python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_fragment_packet`。本提交尚未取得执行结果；真实四路、部署分词、独立 QA 和补查净收益待验证。回退本提交即可；未使用标签或留出集。
+
+2026-12-25 · V8-26/03 多波保序追加实验：原 append_reviewed 只能复算规范初始包，对回访早期来源的第二次追加会错误重组。新增可选 prior_batch_sizes（宿主保存每波片段数），按每波重建并逐字比较既有包，拒绝无效分波、跨波重叠、来源变化及计量期间快照漂移；总片段仍限16、最终完整输入 cap<=256，超限不输出部分包。默认单波调用兼容。不授予权限，不自动发现证据，不接入默认真实检索路径。基于 b262d5e5 固定两个文件 Git blob，隔离 Python 3.13.5 基线12/12、新版16/16（新增4，含256/257合成计量边界），命令 python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_fragment_packet。实际Reader分词、缺口授权执行器、真实QA、跨库集成及CI待验；未使用标签、留出集或付费推理。回退本提交。

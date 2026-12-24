@@ -169,14 +169,21 @@ def _render_packet(question, date, groups, live, count, cap):
 
 
 
-def append_reviewed(question, date, base, additions, live, count, *, cap=256):
-    """One-shot opt-in append of an entire host-reviewed fragment bundle.
+def append_reviewed(question, date, base, additions, live, count, *, cap=256,
+                    prior_batch_sizes=None):
+    """Opt-in append of an entire host-reviewed fragment bundle.
 
     A canonical covered base retains every citation handle and exact row.
     The added groups can revisit earlier sources without renumbering them.
     Repeated source metadata is deliberately retained; meter the final wire.
+    For subsequent waves the host supplies the exact prior batch sizes (in
+    fragment counts). Replay each batch rather than regrouping across waves.
     No discovery, semantic approval or authority is inferred from this packet.
     """
+    if type(cap) is not int or not 1 <= cap <= 256:
+        raise ValueError("invalid cap")
+    if not isinstance(question, str) or not question or not isinstance(date, str) or not date:
+        raise ValueError("invalid question/date")
     if (type(base) is not Packet or base.status != "covered" or not base.citations
             or any(type(c) is not Citation for c in base.citations)
             or type(additions) is not tuple or not additions
@@ -184,12 +191,25 @@ def append_reviewed(question, date, base, additions, live, count, *, cap=256):
         raise ValueError("invalid reviewed append")
     inventory = tuple(live.items())
     old = tuple(c.fragment for c in base.citations)
-    if build_packet(question, date, old, old, live, count, cap=cap) != base:
+    if prior_batch_sizes is None:
+        prior_batch_sizes = (len(old),)
+    if (type(prior_batch_sizes) is not tuple or not 1 <= len(prior_batch_sizes) <= 16
+            or any(type(n) is not int or n <= 0 for n in prior_batch_sizes)
+            or sum(prior_batch_sizes) != len(old)):
+        raise ValueError("invalid prior batch sizes")
+    for ref in old:
+        _checked(ref, live)
+    _groups(old)  # Reject duplicates or overlap across every prior wave.
+    groups, offset = [], 0
+    for n in prior_batch_sizes:
+        groups.extend(_groups(old[offset:offset + n]))
+        offset += n
+    if _render_packet(question, date, groups, live, count, cap) != base:
         raise ValueError("base packet drift")
     for ref in additions:
         _checked(ref, live)
-    _groups((*old, *additions))  # Reject overlap across both batches.
-    result = _render_packet(question, date, (*_groups(old), *_groups(additions)),
+    _groups((*old, *additions))  # Reject overlap across every wave.
+    result = _render_packet(question, date, (*groups, *_groups(additions)),
                             live, count, cap)
     if tuple(live.items()) != inventory:
         raise ValueError("append snapshot drift")

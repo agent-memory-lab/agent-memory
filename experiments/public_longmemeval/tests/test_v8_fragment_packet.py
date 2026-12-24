@@ -136,3 +136,61 @@ class FragmentPacket(TestCase):
         with self.assertRaisesRegex(ValueError, "snapshot drift"):
             append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
                             self.live, meter)
+
+    def multiwave_fixture(self):
+        self.live["b"] = Source("r2", "2026-06-02", "assistant", "Except weekends.")
+        self.live["c"] = Source("r3", "2026-06-03", "user", "Only in summer.")
+        other = Fragment("b", "r2", 0, len(self.live["b"].text))
+        last = Fragment("c", "r3", 0, len(self.live["c"].text))
+        base = self.packet((self.old, other), (self.old, other), count=lambda _: 200)
+        first = append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
+                                self.live, lambda _: 200)
+        return first, last
+
+    def test_multiwave_preserves_all_previous_rows_and_handles(self):
+        first, last = self.multiwave_fixture()
+        result = append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                                 self.live, lambda _: 200, prior_batch_sizes=(2, 1))
+        self.assertEqual(result.status, "covered")
+        self.assertEqual(result.citations[:3], first.citations)
+        self.assertEqual(json.loads(result.prompt)["e"][:3], json.loads(first.prompt)["e"])
+        self.assertEqual(resolve_citations(result, [4], self.live), (last,))
+
+    def test_multiwave_rejects_bad_batch_sizes_and_regrouping(self):
+        first, last = self.multiwave_fixture()
+        for sizes in ((), (3, 0), (True, 2), (2,), [2, 1]):
+            with self.subTest(sizes=sizes), self.assertRaisesRegex(ValueError, "invalid prior batch sizes"):
+                append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                                self.live, lambda _: 200, prior_batch_sizes=sizes)
+        with self.assertRaisesRegex(ValueError, "base packet drift"):
+            append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                            self.live, lambda _: 200, prior_batch_sizes=(3,))
+
+    def test_multiwave_rechecks_old_snapshot_and_overlap(self):
+        first, last = self.multiwave_fixture()
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            append_reviewed("When Atlas?", "2026-07-01", first, (self.new,),
+                            self.live, lambda _: 200, prior_batch_sizes=(2, 1))
+        self.live["b"] = replace(self.live["b"], text="Except holidays.")
+        with self.assertRaisesRegex(ValueError, "base packet drift"):
+            append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                            self.live, lambda _: 200, prior_batch_sizes=(2, 1))
+
+    def test_multiwave_budget_and_snapshot_changes_are_atomic(self):
+        first, last = self.multiwave_fixture()
+        for n in (256, 257):
+            result = append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                                     self.live, lambda wire: n if "Only in summer" in wire else 200,
+                                     prior_batch_sizes=(2, 1))
+            self.assertEqual(result.status, "covered" if n == 256 else "over_budget")
+            self.assertEqual(bool(result.citations), n == 256)
+            self.assertEqual(result.prompt is not None, n == 256)
+
+        def meter(wire):
+            if "Only in summer" in wire:
+                self.live["b"] = replace(self.live["b"], revision="r4")
+            return 200
+
+        with self.assertRaisesRegex(ValueError, "snapshot drift"):
+            append_reviewed("When Atlas?", "2026-07-01", first, (last,),
+                            self.live, meter, prior_batch_sizes=(2, 1))
