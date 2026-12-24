@@ -104,6 +104,7 @@ def materialize(contract, snapshot):
     manifest = input_manifest(snapshot["proof"], census.snapshot.id)
     generation_manifest = manifest
     generation_proof = deepcopy(snapshot["proof"])
+    old_content = None
     if trace["compute_mode"] == "delta":
         old_content = QuestionContent.from_payload(snapshot["previous_content"])
         header = snapshot["expected_head"]
@@ -186,7 +187,8 @@ def materialize(contract, snapshot):
     if prior and snapshot.get("generation_safe") and reason in {
         None, "time_transition", "coverage_recheck"
     }:
-        old = QuestionContent.from_payload(prior)
+        # This owned snapshot is unchanged since the delta manifest was built.
+        old = old_content if old_content is not None else QuestionContent.from_payload(prior)
         if (
             old.instance == content.instance
             and content.answer_status in {
@@ -234,8 +236,9 @@ def materialize(contract, snapshot):
         True if publication else None,
     )
     support_ids = {span["source_event_id"] for span in support_spans}
+    content_id = content.id
     certificate = QuestionCertificate(
-        content.id,
+        content_id,
         instance.id,
         instance.definition.scope,
         instance.definition.semantic_fingerprint,
@@ -259,7 +262,7 @@ def materialize(contract, snapshot):
     certificate.validate_content_binding(content)
     payload = {
         "content": content.payload(),
-        "content_id": content.id,
+        "content_id": content_id,
         "certificate": certificate.payload(),
         "certificate_id": certificate.id,
         "next_transition_at": until.isoformat(),

@@ -354,3 +354,38 @@ def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, 
             }, sort_keys=True)))
 
     asyncio.run(run())
+
+
+def test_proof_reuse_parses_previous_content_once_per_prepare(store, monkeypatch):
+    """Recheck the current input on every call, even for an unchanged snapshot."""
+    from agent_memory.derived.question_model import QuestionContent
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, _, _ = await setup(engine, scope, clock)
+            await grant(svc, 1)
+            _, lease, snapshot, baseline = await lease_snapshot(svc, clock, dedupe="parse-once")
+            assert baseline["trace"]["compute_mode"] == "proof_reuse"
+            parse = QuestionContent.from_payload
+            parsed = []
+
+            def observe(payload):
+                parsed.append(payload)
+                return parse(payload)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(QuestionContent, "from_payload", staticmethod(observe))
+                for _ in range(2):
+                    parsed.clear()
+                    assert svc.prepare(snapshot) == baseline
+                    assert len(parsed) == 1 and parsed[0] == snapshot["previous_content"]
+            changed = {**snapshot, "previous_content": {
+                **snapshot["previous_content"], "schema": "question-content/unsupported"
+            }}
+            with pytest.raises(DerivedError, match="unsupported_question_contract"):
+                svc.prepare(changed)
+            assert svc.prepare(snapshot) == baseline
+            await svc.publish(lease.task, snapshot, baseline)
+            await svc.queue.complete(lease)
+
+    asyncio.run(run())
