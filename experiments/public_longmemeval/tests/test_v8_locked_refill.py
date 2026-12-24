@@ -132,3 +132,20 @@ class LockedRefill(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interval"):
             observed_refs(query, self.live, shrunk, trace,
                           {required.prompt: 200, shrunk.prompt: 189}, mandatory_raw=required.prompt)
+
+    def test_text_cost_diagnosis_cannot_authorize_a_shortened_packet(self):
+        seen = []
+
+        def text_cost(value):
+            seen.append(value)
+            return 7
+
+        denied = self.plan(lambda p: 257, count_text=text_cost)
+        self.assertEqual(seen, ["Except Friday.\nuser: Atlas room changed."])
+        self.assertEqual((denied.tokens, denied.blocked_text_tokens), (257, 7))
+        self.assertEqual((denied.status, denied.prompt, denied.refs), ("over_budget", None, ()))
+        with self.assertRaises(ValueError):
+            self.plan(lambda p: 257, count_text=lambda text: True)
+        accepted = self.plan(lambda p: 256, count_text=text_cost)
+        self.assertIsNone(accepted.blocked_text_tokens)
+        self.assertEqual(len(seen), 1)

@@ -17,6 +17,7 @@ class Plan:
     tokens: int
     refs: tuple[Fragment, ...] = ()
     prompt: str | None = None
+    blocked_text_tokens: int | None = None
 
 
 def _basic(value):
@@ -31,7 +32,7 @@ def _basic(value):
 
 
 def locked_refill(question, date, required, live, render, count, *, cap=256,
-                  refill=True, novel_only=False):
+                  refill=True, novel_only=False, count_text=None):
     """Keep every original interval; at most one relevant whole turn may follow.
 
     With novel_only, an addition has to match a previously uncovered query anchor.
@@ -62,7 +63,12 @@ def locked_refill(question, date, required, live, render, count, *, cap=256,
 
     base = measure(required)
     if base.tokens > cap:
-        return Plan("over_budget", base.tokens)
+        # Diagnostic only. This is not a prompt or a tokenizer-independent
+        # lower bound. Never expose fragments or use this count to admit a plan.
+        text_tokens = count_text("\n".join(excerpts)) if count_text is not None else None
+        if count_text is not None and (type(text_tokens) is not int or text_tokens < 1):
+            raise ValueError("invalid text token count")
+        return Plan("over_budget", base.tokens, blocked_text_tokens=text_tokens)
     chosen = base
     if refill and len(required) < len(live):
         keys = {ref.source for ref in required}
@@ -132,7 +138,7 @@ def observed_refs(query, live, packet, trace, attempts, *, mandatory_raw=None):
     return refs
 
 
-def reprice_native(question, date, bundle, live, render, count, *, novel_only=False):
+def reprice_native(question, date, bundle, live, render, count, *, novel_only=False, count_text=None):
     """Replay #71's selection once. Measure the same locked attempt with and without refill."""
     from .v8_grouped_meter_replay import original_spans
     from agent_memory.retrieval.premise_discovery import ranked_evidence
@@ -171,5 +177,5 @@ def reprice_native(question, date, bundle, live, render, count, *, novel_only=Fa
     if not required:
         return None, None
     return tuple(locked_refill(question, date, required, live, render, count, refill=refill,
-                               novel_only=novel_only)
+                               novel_only=novel_only, count_text=count_text)
                  for refill in (False, True))

@@ -127,3 +127,9 @@
 补齐一个反例。即使最终所选片段与引文相符且保留所有更正，仍可能丢失原强制组中的主证据，或把必选原文截短。诊断在 #71 计量回调中捕获实际强制组包，要求选中的同版本证据逐项覆盖原始区间，拒绝同 Token 数替换、漏引和截短，允许扩展成整轮。回退当前诊断改动不影响默认策略。
 
 新增反例先失败。复跑上一条专项及关联回归 135 通过，强化等长反例后 python -W error -m unittest experiments.public_longmemeval.tests.test_v8_locked_refill 共 9 通过。重跑固定 BM25 50 题，补充组坐标摘要、可发送计划和输入总量均与上一条相同。26 个超限计划中只将原文区间用换行拼接仍有 13 个超过 256 Token。在保持相同系统提示和问题、仅以空日期和编号原文对做临时成本拆分时仍有 21 个超限。拆分仅用于判断开销，未删除实际发送计划的时间或说话人。下一步在绑定阶段识别最小事实和依赖，不能在组包末端丢弃已要求的证据。
+
+### 2026-12-24 · V8-26 · 超限归因复现
+
+将只计原文的诊断接到 v8_locked_probe。仅针对已被完整模板拦截的计划，独立计算锁定区间换行拼接后的 Token 数，不允许以此缩短、发送或改变计划。只输出汇总数量。可选回调默认关闭，回退不影响选证。补登此前 5 个片段实验测试文件的 Git blob。
+
+按前述固定版本重跑 50 题 BM25，固定与补充两组各有 26 个超限，其中 13 个只计原文即超限，锁定补充坐标摘要和 5138 个可用输入 Token 不变。执行 python -m pytest -o addopts= -q experiments/public_longmemeval/tests/test_v8_{locked_refill,compact_selection,fragment_packet,grouped_meter_replay,windowed_fragment_packet,fragment_obligations_probe,fragment_transport_probe}.py tests/test_architecture.py，153 通过。单独编码原文受分词边界影响，不是理论下界。

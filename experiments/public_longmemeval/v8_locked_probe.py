@@ -56,7 +56,7 @@ async def run(prepared, tokenizer, *, novel_only=False):
                                              limits=CANDIDATE_LIMITS) as memory:
                     pair = reprice_native(question, query["question_date"],
                                           await memory.recall(question), {k: live[k] for k in ids},
-                                          causal.render, count, novel_only=novel_only)
+                                          causal.render, count, novel_only=novel_only, count_text=count)
         row = {"case_id": case}
         for name, plan in zip(("fixed", "refill"), pair, strict=True):
             if plan is None:
@@ -65,6 +65,11 @@ async def run(prepared, tokenizer, *, novel_only=False):
             totals[name + "_" + plan.status] += 1
             if plan.status == "fit":
                 totals[name + "_eligible_tokens"] += plan.tokens
+            elif plan.status == "over_budget":
+                if plan.prompt or plan.refs or plan.blocked_text_tokens is None:
+                    raise ValueError("invalid blocked plan")
+                if plan.blocked_text_tokens > 256:
+                    totals[name + "_text_alone_over_budget"] += 1
             row[name] = (plan.tokens, [(f.source, f.start, f.end) for f in plan.refs])
         if pair[0] and pair[1].refs[:len(pair[0].refs)] != pair[0].refs:
             raise ValueError("refill displaced a locked interval")
