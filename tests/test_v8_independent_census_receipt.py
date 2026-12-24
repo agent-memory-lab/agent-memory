@@ -738,6 +738,84 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             recovery_authority_id="independent-host",
             recovery_authority=_TestReceiptAuthority(self.home / "authority.db"))
 
+    async def test_cutover_rejects_stale_source_authority_before_export(self):
+        receiver = self._external_inbox()
+        receiver.provision_new()
+        self._backup("authority.db", "before-accept")
+        self.assertEqual(await receiver.accept(*self.args), "accepted")
+        self._backup("authority.db", "after-accept")
+
+        # Even a fresh operator process can see that the active receiver
+        # acknowledged a request missing on the proposed source primary.
+        self._backup("before-accept", "authority.db")
+        with self.assertRaises(PermissionError):
+            self._external_inbox().cutover_checkpoint()
+        self._backup("after-accept", "authority.db")
+        self.assertEqual(receiver.cutover_checkpoint(), self._external_inbox().cutover_checkpoint())
+        self.assertEqual(await receiver.accept(*self.args), "already_accepted")
+
+    async def test_cutover_rejects_source_history_mismatch_at_equal_head(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        await inbox.accept(*self.args)
+        entry, = inbox._snapshot().entries
+        changed = "f" * 64 if entry.proof != "f" * 64 else "e" * 64
+        with closing(sqlite3.connect(self.home / "authority.db")) as db, db:
+            db.execute("UPDATE log SET proof=?", (changed,))
+        with self.assertRaises(PermissionError):
+            inbox.cutover_checkpoint()
+
+    async def test_cutover_export_requires_intact_local_pins(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        await inbox.accept(*self.args)
+        with closing(sqlite3.connect(inbox._paths[1])) as db, db:
+            db.execute("DELETE FROM census_receiver_pins")
+        with self.assertRaises(PermissionError):
+            inbox.cutover_checkpoint()
+        with closing(sqlite3.connect(inbox._paths[1])) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM census_receiver_pins").fetchone(), (0,))
+
+    async def test_cutover_observer_remembers_the_exported_receiver_head(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        paths = (*inbox._paths, self.home / "authority.db")
+        for i, path in enumerate(paths):
+            self._backup(path, f"old-{i}")
+        await self._external_inbox().accept(*self.args)
+        inbox.cutover_checkpoint()
+        for i, path in enumerate(paths):
+            self._backup(f"old-{i}", path)
+        with self.assertRaises(PermissionError):
+            inbox.cutover_checkpoint()
+
+    async def test_cutover_keeps_authority_only_suffix_after_lost_ack(self):
+        receiver = self._external_inbox()
+        receiver.provision_new()
+        self._backup("authority.db", "old")
+        authority = receiver._recovery_authority
+        append = authority.append
+
+        def lost_ack(*args):
+            append(*args)
+            raise PermissionError("lost authority acknowledgement")
+
+        with patch.object(authority, "append", lost_ack):
+            with self.assertRaises(PermissionError):
+                await receiver.accept(*self.args)
+        current = receiver.cutover_checkpoint()
+        self._backup("authority.db", "current")
+        # No local receipt yet. Only the previous export observed this suffix.
+        self._backup("old", "authority.db")
+        with self.assertRaises(PermissionError):
+            receiver.cutover_checkpoint()
+        with self.assertRaises(PermissionError):
+            await receiver.accept(*self.args)
+        self._backup("current", "authority.db")
+        self.assertEqual(receiver.audit_recovery(), 1)
+        self.assertEqual(receiver.cutover_checkpoint(), current)
+        self.assertEqual(await receiver.accept(*self.args), "already_accepted")
+
     async def test_cutover_checks_host_checkpoint_even_when_all_backups_agree(self):
         from functools import partial
 
@@ -798,6 +876,8 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await inbox.accept(*self.args)
         self.assertEqual(inbox._read_authority()[0][0], 1)
+        # A durable authority-only suffix must be pinned without local replay.
+        checkpoint = inbox.cutover_checkpoint()
         with closing(sqlite3.connect(inbox._paths[0])) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
         with closing(sqlite3.connect(inbox._paths[1])) as db, db:
@@ -806,6 +886,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await fresh.accept(*self.args)
         self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(fresh.cutover_checkpoint(), checkpoint)
         self.assertEqual(await fresh.accept(*self.args), "already_accepted")
 
     async def test_external_replay_verifies_written_proofs_before_commit(self):
@@ -948,18 +1029,23 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
 
         from functools import partial
 
-        def receiver(factory=ExternallyAnchoredCensusReceiptInbox):
+        def receiver(factory=ExternallyAnchoredCensusReceiptInbox, *, primary=authority):
             return factory(
                 self.home / "pg-receiver.db",
                 checkpoint_path=self.home / "pg-checkpoint.db",
                 anchor_path=self.home / "host" / "pg-anchor.db",
                 authority_id="trusted-sender", scope=self.scope, recipient=ROUTE.recipient,
                 generation="pg-generation-1", live_read=self.sender.read,
-                recovery_authority_id="independent-pg-host", recovery_authority=authority)
+                recovery_authority_id="independent-pg-host", recovery_authority=primary)
 
         inbox = receiver()
         inbox.provision_new()
         empty = inbox.cutover_checkpoint()
+        # Model a separately restored initial backup with the very same
+        # binding and genesis. Never modify the active primary to simulate lag.
+        lagging = self._postgres_receipt_authority()
+        lagging.initialize(inbox._store_binding, inbox._snapshot().genesis)
+        self.assertEqual(receiver(primary=lagging).cutover_checkpoint(), empty)
         for i, path in enumerate(inbox._paths):
             self._backup(path, f"pg-before-{i}")
         append = authority.append
@@ -972,8 +1058,11 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 await inbox.accept(*self.args)
         self.assertEqual(inbox._read_authority()[0][0], 1)
-        self.assertEqual(receiver().audit_recovery(), 1)
         current = inbox.cutover_checkpoint()
+        self.assertEqual(receiver().audit_recovery(), 1)
+        self.assertEqual(inbox.cutover_checkpoint(), current)
+        with self.assertRaises(PermissionError):
+            receiver(primary=lagging).cutover_checkpoint()
         for i, path in enumerate(inbox._paths):
             self._backup(f"pg-before-{i}", path)
         fresh = receiver()

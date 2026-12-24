@@ -168,3 +168,9 @@ test_external_replay_verifies_written_proofs_before_commit 在旧代码上失败
 在宿主停止写入后调用 cutover_checkpoint()，由宿主在恢复域之外可信保管与具体接收库、初始记录和全部有序回执绑定的检查点。核实新端点并隔离旧写入端后，以 open_after_cutover(path, checkpoint=..., ...) 打开已有接收库。外部记录与预定切换点必须完全一致，再执行原事务中的前缀核对、补写和最终代次复核。旧备份或更新代次不符都拒绝；保留旧入口用于未切换权威的常规恢复。失败时保持停写，核实目标备份与切换点后再试，不用待恢复库自行生成基准。该检查不负责自动选主、停写或分布式复制。
 
 Python 3.13.5、SQLite、隔离 PG16.2 下 python -m pytest tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py 共 186 通过。追加真实 PG 回执丢失后的切换断言，-k 'cutover_checks or lost_ack_rollback_replay_and_revocation' 两项通过。另以两个本机隔离 PG16.2 实例做一次 pg_dump -Fc 和 pg_restore --single-transaction 的专用测试 schema 切换，恢复三份旧 SQLite 副本，旧检查点拒绝、最新检查点重放、重试 already_accepted、撤权后拒读均符合预期。未做跨主机生产故障切换。原策略与普通恢复路径不变。
+
+### 2026-12-24 · V8-18 / 01I · 导出前确认权威没有回滚
+
+修复 5 个失败反例。导出前在只读事务中核验接收库与独立见证、权威历史前缀和最终代次。允许权威已提交、本地尚未确认。实例保留前一次导出的长度与摘要，阻止仅存在于权威端的回执在后续导出中消失。仍需由宿主停写、隔离旧主并在恢复域外可信保管检查点，新进程不能依赖内存中的上次导出状态。若需撤回，停止计划切换并先核实独立历史。
+
+SQLite、隔离 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py，第一批 190 通过。补齐导出后仅权威回滚的反例后，test_v8_independent_census_receipt.py -k 'cutover or external_commit_local_failure or lost_ack_rollback_replay_and_revocation' 共 8 通过，含 PG 独立模式对照。另在临时线程中推进 SQLite 权威并验证拒绝切换、重导、幂等与撤权。跨主机演练待验证。

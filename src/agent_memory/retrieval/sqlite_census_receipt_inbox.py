@@ -364,6 +364,7 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
                for name in ("initialize", "read", "append", "snapshot")):
             raise ValueError("external_receipt_authority_required")
         self._recovery_authority = recovery_authority
+        self._exported_prefix = None
         self._store_binding = digest(("census-receiver-store/5-external", self._store_binding,
                                       recovery_authority_id))
 
@@ -387,6 +388,13 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
                 raise PermissionError("census_receipt_unavailable")
             nonces.add(entry.nonce)
             keys.add(entry.request_key)
+        # A durable append with a lost acknowledgement need not be in any
+        # local store yet. This instance must still respect its previous export.
+        if self._exported_prefix is not None:
+            size, expected = self._exported_prefix
+            prefix = ReceiptAuthoritySnapshot(snapshot.genesis, snapshot.entries[:size])
+            if len(snapshot.entries) < size or self._checkpoint(prefix) != expected:
+                raise PermissionError("census_receipt_unavailable")
         return snapshot
 
     def _verify_prefix(self, db, stamp, snapshot):
@@ -439,13 +447,25 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
     def cutover_checkpoint(self) -> str:
         """Pin the ordered authority history once the host has stopped writers.
 
+        Check the source before designating its history as the recovery
+        baseline. A lost acknowledgement may leave the authority ahead of
+        the receiver. Never pin an authority behind or divergent from it.
         Keep the result independently of both stores. It neither authenticates
         an authority endpoint nor fences writers on the old primary.
         """
-        snapshot = self._snapshot()
-        if self._read_authority() != (_snapshot_head(snapshot, len(snapshot.entries)), None):
-            raise PermissionError("census_receipt_unavailable")
-        return self._checkpoint(snapshot)
+        with self._connect_existing("ro") as db:
+            db.execute("BEGIN")
+            self._startup_verified = False
+            stamp = self._verify_store(db)
+            self._audit_snapshot(db, stamp[0])
+            snapshot = self._snapshot()
+            self._verify_prefix(db, stamp, snapshot)
+            checkpoint = self._checkpoint(snapshot)
+            if self._read_authority() != (_snapshot_head(snapshot, len(snapshot.entries)), None):
+                raise PermissionError("census_receipt_unavailable")
+            self._last_commit = stamp
+            self._exported_prefix = len(snapshot.entries), checkpoint
+            return checkpoint
 
     @classmethod
     def open_after_cutover(cls, path, *, checkpoint: str, **kwargs):
