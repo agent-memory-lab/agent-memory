@@ -18,14 +18,15 @@ from agent_memory.retrieval.sqlite_proof_refresh import SQLiteProofWatch
 from agent_memory.retrieval.requirement_graph import EvidenceRequirementGraph
 
 
-def _fixture(memory, scope, *, rounds=2, after_read=None):
-    contract = QueryContract(
-        MemoryQuery(scope, "Cobalt rehearsal", limit=8, token_budget=512,
-                    include_current_state=False),
-        (EvidenceRequirement("event", "Cobalt rehearsal"),
-         EvidenceRequirement("date", "day", kind="temporal", precision="day")),
-        limits=ResearchLimits(max_rounds=rounds, max_calls=5, max_model_calls=0),
-    )
+def _fixture(memory, scope, *, rounds=2, after_read=None, contract=None):
+    if contract is None:
+        contract = QueryContract(
+            MemoryQuery(scope, "Cobalt rehearsal", limit=8, token_budget=512,
+                        include_current_state=False),
+            (EvidenceRequirement("event", "Cobalt rehearsal"),
+             EvidenceRequirement("date", "day", kind="temporal", precision="day")),
+            limits=ResearchLimits(max_rounds=rounds, max_calls=5, max_model_calls=0),
+        )
     graph = EvidenceRequirementGraph.for_contract(contract, (("date", ("event",)),))
     seen = []
 
@@ -403,8 +404,13 @@ def test_paired_watch_vs_full_requery_cost_and_counterevidence(tmp_path):
         async with AgentMemory.local(path, scope=scope) as memory:
             original = await memory.remember("Cobalt rehearsal 2026-02-15")
             baseline_loop, contract, baseline_seen = _fixture(memory, scope)
-            watched_loop, watched_contract, watched_seen = _fixture(memory, scope)
+            # MemoryQuery creates a random request_id. Freeze the same contract
+            # for both arms; each loop still creates independent attempt/call IDs.
+            watched_loop, watched_contract, watched_seen = _fixture(
+                memory, scope, contract=contract,
+            )
             assert contract.fingerprint == watched_contract.fingerprint
+            assert baseline_loop is not watched_loop and baseline_seen is not watched_seen
             baseline = OpenProofRefresh(contract)
             watch = await SQLiteProofWatch.open(watched_loop, watched_contract)
             repository = watched_loop.backend.repository
