@@ -1,10 +1,10 @@
 """Score only frozen development coordinates, in a separate process after selection."""
 
+import json
+import sys
 from collections import Counter
 from hashlib import sha256
-import json
 from pathlib import Path
-import sys
 
 from .public_retrieval import DATASET_SHA256, sha, stable
 from .v8_candidate_depth import labelled_turn_ids
@@ -64,10 +64,10 @@ def score(path, expected, corpus):
           answerable=answerable, annotations=annotations, arms=totals, reader_model_calls=0)))
 
 
-def _aggregate(checked, corpus):
+def _aggregate(checked, corpus, *, modes=MODES):
     if sha(corpus) != DATASET_SHA256:
         raise ValueError("dataset mismatch")
-    totals = {a: {m: Counter() for m in MODES} for a in next(iter(checked.values()))}
+    totals = {a: {m: Counter() for m in modes} for a in next(iter(checked.values()))}
     answerable = annotations = 0
     details = []
     for raw in json.loads(Path(corpus).read_bytes()):
@@ -83,7 +83,7 @@ def _aggregate(checked, corpus):
         annotations += len(gold)
         for arm, measurements in case.items():
             changes = []
-            for mode, (tokens, sources, whole) in zip(MODES, measurements, strict=True):
+            for mode, (tokens, sources, whole) in zip(modes, measurements, strict=True):
                 fit = tokens is not None and tokens <= 256
                 complete = bool(gold) and gold <= whole
                 totals[arm][mode].update(

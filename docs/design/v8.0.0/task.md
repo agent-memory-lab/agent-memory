@@ -141,3 +141,13 @@
 新一轮要检验来源锁定后补充是否实际增加完整标注轮次。复用原有只读工作流，一个候选池内对照原生、分钟、可逆择短、锁定补充。旧运行已清理候选，重建后有序 Top-8 SHA256 必须与 51571886015 相同。强制包与实际送入 Reader 的编号、原文区间和时间绑定。无标签选择进程只将计数和坐标写入 runner 的私有临时路径，冻结摘要后另一个进程才取得原始公开数据，仅匹配固定 50 个开发 ID 的标注轮，非开发题不参与计分。按 44 题、79 轮核验分母。超限不计交付，不推断语义支持、回答或拒答。输出匿名计数，无生成和预测上传，结束清除临时文件。未改变默认路径。回退本次工作流、计分模块和可选冻结参数可恢复原计量。
 
 复现见 v8-grouped-meter-replay.yml。固定 #71 428cac4f、#79 41871cf6、ee526a6e 的 Python 3.13 环境，python -W error -m unittest experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,grouped_meter_replay} 共 24 通过。当前分支相关八个实验文件与架构共 157 通过。云端单臂用新增 pair 计量及独立计分函数复核 BM25，四方案依次可发 20/22/23/23，完整标注轮 7/7/7/9，整题齐 3/3/3/4，完整输入合计 4360/4510/4610/5138。新四路与独立语义 QA 待验证。
+
+### 2026-12-24 · V8-26 · 自述范围与提示压缩分离验证
+
+[四路 51581243056](https://github.com/agent-memory-lab/agent-memory/actions/runs/51581243056) 冻结后独立计分，200 行旧列一致。旧版、分钟、择短、锁定补充在三路有计划的 149 项中分别 55、67、71、71 可发。补充比择短多用 769 个可发输入 Token，仅 BM25 4082a1f9 多一题标注整轮齐全。原 20 题仅 22e829d1 的 E5 进入预算且标注触及 0。
+
+另做 BM25 开发集离线反事实。建议中的否定触发了更正保护。只在主机预先指定本人陈述为来源域、原尝试超限时枚举至多 256 个组合，保留每个原用户片段并可扩为整轮，显式更正整轮保留。外部强制锁不可删除，遇到必要助手证据或显式助手更正退出。按查询覆盖、完整主证、完整输入开销择优。仅作为独立候选，不能把原生已锁定输出降格，不能用英语词面判断代替主机授权或语义审查。
+
+按 v8-grouped-meter-replay 的三个固定版本准备 native-work，叠加本分支 v8_firsthand_*.py 和 v8_locked_score.py。用 python -W error -m experiments.public_longmemeval.v8_firsthand_probe PREPARED TOKENIZER PRIVATE，另进程 python -W error -m experiments.public_longmemeval.v8_firsthand_score PRIVATE SHA256 DATASET。只输出脱敏计数，私有坐标在计分后清理。两次实现的 50 条坐标文件逐字节一致，SHA256 cafc35fc91c2299e8dcca366557c0e6f7dd61e4c09cd914a54315e04611718f3。锁定补充对照与四路 BM25 50/50 一致。原提示、仅自述、仅短提示、两者同时，预算内 23/35/24/37 题，标注原文整轮 9/18/9/18（共 79），整题齐全 4/6/5/7（共 44）。原 20 题仅自述可装 11，整题新增 004dd310、07a48927。短提示会令 0f520805 丢一轮，不提升默认。无生成、无留出，语义充分、拒答、独立效果均未验。
+
+python -W error -m unittest experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,firsthand_plan,grouped_meter_replay} 32 项通过，新增模块及修改文件 ruff 通过。回退只需停用独立探针，原路径默认不变。
