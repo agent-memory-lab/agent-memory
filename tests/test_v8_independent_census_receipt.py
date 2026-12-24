@@ -1087,3 +1087,114 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         await self.sender.set_route(ROUTE, allowed=False)
         with self.assertRaises((PermissionError, ValueError)):
             await fresh.read(*self.args)
+
+    async def test_postgres_authority_tcp_relay_cut_restore_fails_closed(self):
+        # Exercise the actual TCP path to the isolated PG service, not a
+        # mocked psycopg error. The relay never inspects credentials or SQL.
+        # This is a connection cut, not a silent packet blackhole or HA drill.
+        from select import select
+        from socket import create_connection
+        from socketserver import BaseRequestHandler, ThreadingTCPServer
+        from threading import Event, Thread
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        from agent_memory_postgres.receipt_authority import PostgresReceiptAuthority
+
+        admin = self._postgres_receipt_authority()
+        info = conninfo_to_dict(admin._dsn)
+        host = info.get("hostaddr") or info.get("host")
+        self.assertTrue(host and "," not in host and not host.startswith("/"))
+        port = int(info.get("port") or 5432)
+        reachable = Event()
+        reachable.set()
+
+        class Handler(BaseRequestHandler):
+            def handle(self):
+                if not reachable.is_set():
+                    return
+                try:
+                    with create_connection((host, port), timeout=2) as server:
+                        self.request.settimeout(2)
+                        while reachable.is_set():
+                            ready, _, _ = select((self.request, server), (), (), 0.05)
+                            for source in ready:
+                                data = source.recv(65536)
+                                if not data or not reachable.is_set():
+                                    return
+                                destination = server if source is self.request else self.request
+                                destination.sendall(data)
+                except OSError:
+                    # A cut or reset closes only this fixture's TCP stream.
+                    return
+
+        class Relay(ThreadingTCPServer):
+            daemon_threads = True
+
+        with Relay(("127.0.0.1", 0), Handler) as relay:
+            worker = Thread(target=relay.serve_forever,
+                            kwargs={"poll_interval": 0.05}, daemon=True)
+            worker.start()
+            try:
+                # Keep the original host for certificate checks. Route every
+                # connection to the relay through its explicit local hostaddr.
+                dsn = make_conninfo(admin._dsn, hostaddr="127.0.0.1",
+                                    port=str(relay.server_address[1]))
+                runtime = PostgresReceiptAuthority(dsn, schema=admin._schema,
+                                                   timeout_seconds=2)
+
+                def receiver():
+                    return ExternallyAnchoredCensusReceiptInbox(
+                        self.home / "pg-relay-receiver.db",
+                        checkpoint_path=self.home / "pg-relay-checkpoint.db",
+                        anchor_path=self.home / "host" / "pg-relay-anchor.db",
+                        authority_id="trusted-sender", scope=self.scope,
+                        recipient=ROUTE.recipient, generation="pg-relay-generation-1",
+                        live_read=self.sender.read, recovery_authority_id="independent-pg-host",
+                        recovery_authority=runtime)
+
+                inbox = receiver()
+                inbox.provision_new()
+                for i, path in enumerate(inbox._paths):
+                    self._backup(path, f"pg-relay-before-{i}")
+                self.assertEqual(await inbox.accept(*self.args), "accepted")
+                self.assertEqual((await inbox.read(*self.args)).count, 1)
+                head = admin.read(inbox._store_binding, None)[0]
+                self.assertEqual(head[0], 1)
+
+                # Only the receiver's connection path is severed. The direct
+                # admin path proves the authority is still reachable and intact.
+                reachable.clear()
+                for operation in (inbox.accept, inbox.read):
+                    with self.assertRaises(PermissionError):
+                        await operation(*self.args)
+                with self.assertRaises(PermissionError):
+                    inbox.audit_recovery()
+                self.assertEqual(admin.read(inbox._store_binding, None)[0], head)
+
+                # Restore all three local files while the authority is cut.
+                for i, path in enumerate(inbox._paths):
+                    self._backup(f"pg-relay-before-{i}", path)
+                fresh = receiver()
+                for operation in (fresh.accept, fresh.read):
+                    with self.assertRaises(PermissionError):
+                        await operation(*self.args)
+                with self.assertRaises(PermissionError):
+                    fresh.audit_recovery()
+                with closing(sqlite3.connect(fresh._paths[0])) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
+                self.assertEqual(admin.read(fresh._store_binding, None)[0], head)
+
+                # Reopen the same endpoint, explicitly audit and replay the
+                # authenticated suffix, without inserting a second receipt.
+                reachable.set()
+                self.assertEqual(fresh.audit_recovery(), 1)
+                self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+                self.assertEqual((await fresh.read(*self.args)).count, 1)
+                self.assertEqual(admin.read(fresh._store_binding, None)[0], head)
+                await self.sender.set_route(ROUTE, allowed=False)
+                with self.assertRaises((PermissionError, ValueError)):
+                    await fresh.read(*self.args)
+            finally:
+                reachable.clear()
+                relay.shutdown()
+                worker.join(timeout=3)

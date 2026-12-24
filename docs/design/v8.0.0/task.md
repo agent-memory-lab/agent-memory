@@ -144,3 +144,7 @@
 ### 2026-12-24 · V8-18/01I · 独立认证运行角色与恢复权限边界（待 CI）
 
 复用真实 PostgreSQL authority adapter 和本批原生接收路径；在明确的测试库隔离 schema 内创建唯一临时 LOGIN 角色及运行时随机密码，安装者完成 genesis，接收者仅授予 schema USAGE、head SELECT 与 sequence/nonce 列 UPDATE、append-only log SELECT/INSERT。验证真实运行连接的 current_user、正常接收/幂等、七项未授权 SQL（log DELETE/TRUNCATE/UPDATE、head binding UPDATE/INSERT、DROP、schema CREATE），意外授权的测试事务亦回滚；错误密码的接收/读取均拒绝。只回退三个本地文件，运行角色执行 audit/replay，复核实时撤权。临时角色和 schema 清理，不提交密码、不改生产权限、不启用默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_authenticated_runtime_role_and_restore；尚未执行，须真实 PG CI，非独立生产主机、TLS 身份、网络分区或故障切换验收。回退本批测试和台账指纹即可。
+
+### 2026-12-24 · V8-18 / 01I · 实际 TCP 路径中断与恢复（待 CI）
+
+在 #78 当前独立认证双库回归基础上，新增真实 PostgreSQL 的测试专用透明 TCP relay：正常通过转发路径接受和读取，切断接收方连接路径而不停止共享 PG，直连管理路径核验权威头仍完整；中断期间拒绝 accept/read/audit，三份本地 SQLite 回退后仍拒绝且不补写本地回执；恢复同一转发端点后显式审计、幂等重放并验证实时撤权。隔离测试数据库，保留原始 host 供证书检查，不读取或记录协议内容、不改变任何生产网络或权限。仅验证真实连接断开，不代表无响应网络分区、TLS 独立认证、独立生产故障域或 HA 切换验收。云端独立 echo relay 的连通/切断/恢复冒烟 3/3；本提交真实 PG 专项及完整 CI 待运行。复现 `python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed`。默认策略不变，回退本批测试、台账和 manifest。
