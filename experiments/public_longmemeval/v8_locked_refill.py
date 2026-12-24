@@ -88,7 +88,7 @@ def locked_refill(question, date, required, live, render, count, *, cap=256,
     return chosen
 
 
-def observed_refs(query, live, packet, trace, attempts):
+def observed_refs(query, live, packet, trace, attempts, *, mandatory_raw=None):
     """Convert a complete native attempt, rejecting missing or substituted inputs."""
     import json
     from .v8_grouped_meter_replay import choose_observed_plan, original_spans
@@ -96,17 +96,37 @@ def observed_refs(query, live, packet, trace, attempts):
     kind, raw, _ = choose_observed_plan(packet, trace, attempts)
     if raw is None:
         return ()
-    spans = original_spans(raw, query, live, live)
-    rows = json.loads(raw)["evidence"]
-    if any(row["revision"] != live[row["id"]].revision for row in rows):
-        raise ValueError("observed revision drift")
-    refs = tuple(Fragment(k, live[k].revision, a, b) for k, a, b in spans)
+
+    def decode(wire):
+        spans = original_spans(wire, query, live, live)
+        rows = json.loads(wire)["evidence"]
+        if any(row["revision"] != live[row["id"]].revision for row in rows):
+            raise ValueError("observed revision drift")
+        if len({k for k, _, _ in spans}) != len(spans):
+            raise ValueError("duplicate observed source")
+        return tuple(Fragment(k, live[k].revision, a, b) for k, a, b in spans)
+
+    refs = decode(raw)
+    mandatory = set(trace.get("mandatory_ids", ()))
     if kind == "mandatory_over_budget":
-        if {r.source for r in refs} != set(trace.get("mandatory_ids", ())):
+        if ({r.source for r in refs} != mandatory
+                or (mandatory_raw is not None and raw != mandatory_raw)):
             raise ValueError("incomplete mandatory attempt")
-    elif refs != tuple(Fragment(c.source_id, c.revision, c.span.start, c.span.end)
-                       for c in packet.citations):
-        raise ValueError("observed citation drift")
+    else:
+        if refs != tuple(Fragment(c.source_id, c.revision, c.span.start, c.span.end)
+                         for c in packet.citations):
+            raise ValueError("observed citation drift")
+        if mandatory:
+            if (trace.get("mandatory_status") != "covered" or mandatory_raw not in attempts
+                    or attempts[mandatory_raw] != trace.get("mandatory_tokens")):
+                raise ValueError("missing mandatory attempt")
+            required = decode(mandatory_raw)
+            chosen = {r.source: r for r in refs}
+            if {r.source for r in required} != mandatory or not mandatory <= chosen.keys():
+                raise ValueError("missing mandatory source")
+            if any(chosen[r.source].start > r.start or chosen[r.source].end < r.end
+                   for r in required):
+                raise ValueError("mandatory interval shrank")
     if not set(trace.get("update_ids", ())) <= {r.source for r in refs}:
         raise ValueError("missing update source")
     return refs
@@ -126,7 +146,16 @@ def reprice_native(question, date, bundle, live, render, count, *, novel_only=Fa
     attempts, trace = {}, {}
     query = {"question": question}
 
+    mandatory_raw = None
+
     def measure(raw):
+        nonlocal mandatory_raw
+        # #71 announces the whole mandatory group before packing it. Capture
+        # its wire here, never infer its identity from an equal token count.
+        if trace.get("mandatory_ids") and trace.get("mandatory_status") is None:
+            if mandatory_raw is not None and raw != mandatory_raw:
+                raise ValueError("ambiguous mandatory attempt")
+            mandatory_raw = raw
         spans = original_spans(raw, query, live, live)
         rows = [[i, live[k].date, live[k].text[a:b]]
                 for i, (k, a, b) in enumerate(spans, 1)]
@@ -138,7 +167,7 @@ def reprice_native(question, date, bundle, live, render, count, *, novel_only=Fa
 
     packet = ranked_evidence(question, bundle, count_input=measure,
                              input_budget=256, item_limit=8, diagnostics=trace)
-    required = observed_refs(query, live, packet, trace, attempts)
+    required = observed_refs(query, live, packet, trace, attempts, mandatory_raw=mandatory_raw)
     if not required:
         return None, None
     return tuple(locked_refill(question, date, required, live, render, count, refill=refill,

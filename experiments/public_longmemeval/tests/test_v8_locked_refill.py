@@ -98,3 +98,37 @@ class LockedRefill(unittest.TestCase):
         self.assertEqual(self.plan(lambda p: 235, novel_only=True).refs, self.refs)
         self.live["c"] = replace(self.live["c"], text="user: Atlas fee.")
         self.assertEqual(len(self.plan(lambda p: 235, novel_only=True).refs), 3)
+
+    def test_selected_cannot_lose_its_anchor_or_shrink_a_required_interval(self):
+        from types import SimpleNamespace
+        from experiments.public_longmemeval.v8_locked_refill import observed_refs
+
+        query = {"question": "Atlas room?"}
+
+        def packet(refs, n):
+            rows = [dict(id=r.source, start=r.start, end=r.end, revision=r.revision,
+                         text=self.live[r.source].text[r.start:r.end]) for r in refs]
+            citations = tuple(SimpleNamespace(source_id=r.source, revision=r.revision, span=r)
+                              for r in refs)
+            return SimpleNamespace(citations=citations, input_tokens=n,
+                                   prompt=json.dumps({**query, "evidence": rows}))
+
+        required = packet(self.refs, 200)
+        trace = dict(mandatory_status="covered", mandatory_tokens=200,
+                     mandatory_ids=["a", "b"], update_ids=["b"])
+        # A token-count tie must not make a different packet interchangeable.
+        missing = packet(self.refs[:1], 200)
+        attempts = {required.prompt: 200, missing.prompt: 200}
+        with self.assertRaisesRegex(ValueError, "missing mandatory attempt"):
+            observed_refs(query, self.live, missing, trace, attempts)
+        with self.assertRaisesRegex(ValueError, "missing mandatory source"):
+            observed_refs(query, self.live, missing, trace, attempts, mandatory_raw=required.prompt)
+        expanded = (replace(self.refs[0], start=0), self.refs[1])
+        selected = packet(expanded, 205)
+        attempts = {required.prompt: 200, selected.prompt: 205}
+        self.assertEqual(observed_refs(query, self.live, selected, trace, attempts,
+                                       mandatory_raw=required.prompt), expanded)
+        shrunk = packet((self.refs[0], replace(self.refs[1], end=16)), 189)
+        with self.assertRaisesRegex(ValueError, "interval"):
+            observed_refs(query, self.live, shrunk, trace,
+                          {required.prompt: 200, shrunk.prompt: 189}, mandatory_raw=required.prompt)
