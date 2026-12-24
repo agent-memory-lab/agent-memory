@@ -426,3 +426,56 @@ def test_structure_digest_is_local_to_one_frozen_content(monkeypatch):
     object.__setattr__(current, "structure", changed.structure)
     with pytest.raises(DerivedError, match="question_certificate_content_mismatch"):
         proof.validate_content_binding(current)
+
+
+def test_proof_renewal_owns_one_canonical_body_and_checks_each_attempt(store, monkeypatch):
+    from agent_memory.derived.question_model import QuestionContent
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, _, _ = await setup(engine, scope, clock)
+            await grant(svc, 1)
+            _, lease, snapshot, baseline = await lease_snapshot(svc, clock, dedupe="one-body")
+            assert baseline["reused"]
+            calls = []
+            validate = QuestionContent.__post_init__
+
+            def record(self):
+                calls.append(self)
+                validate(self)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(QuestionContent, "__post_init__", record)
+                prepared = svc.prepare(snapshot)
+                assert prepared == baseline
+                assert len(calls) == 1
+
+            prepared["content"]["structure"]["result"]["rows"].clear()
+            prepared["delta_state"]["rows"].clear()
+            prepared["generation_proof"]["sources"].clear()
+            assert svc.prepare(snapshot) == baseline
+            with pytest.raises(DerivedError, match="derived_output_invalid"):
+                await svc.publish(lease.task, snapshot, prepared)
+            await svc.publish(lease.task, snapshot, baseline)
+            await svc.queue.complete(lease)
+    asyncio.run(run())
+
+
+def test_proof_wire_comparison_and_snapshot_alias_isolation():
+    from agent_memory.derived.question_materialize import _same_wire
+    from agent_memory.derived.question_service import _own_snapshot
+
+    nested = [{"item": -0.0}]
+    assert _same_wire(nested, [{"item": -0.0}])
+    for other in (0.0, 0, False, "0"):
+        assert not _same_wire(nested, [{"item": other}])
+    assert not _same_wire(nested, tuple(nested))
+    assert not _same_wire([True], [1])
+    original = {"first": nested, "second": nested, "opaque": (nested,)}
+    copied = _own_snapshot(original, {})
+    assert copied == original
+    assert copied["first"] is copied["second"] is copied["opaque"][0]
+    copied["first"][0]["item"] = 3
+    assert nested[0]["item"] == 0.0
+    nested.clear()
+    assert copied["second"] == [{"item": 3}]

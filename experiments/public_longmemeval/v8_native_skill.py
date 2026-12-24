@@ -89,7 +89,7 @@ def _covers_scope(db, repository, scope, items, *, followup=False):
 
     Check the source tables rather than the lexical matches. Unseen events
     (including inherited ones) and other kinds preclude a first-turn shortcut.
-    At follow-up only, an omitted assignment can be a duplicate of a checked
+    After both keys are searched, an omitted assignment can duplicate a checked
     one in the same partition with the same provenance and policy. This is
     current single-field agreement, never a count or historical claim.
     Do not return additional text or IDs of undisclosed records.
@@ -139,10 +139,11 @@ class _CaptureBackend(SQLiteResearchBackend):
         # must invalidate delivery even if the originally cited row is intact.
         items = tuple({i.id: i for b in checked.bundles for i in b.relevant_memories}.values())
         values = self.scope_values(evidence_records(checked.bundles))
-        # First-turn shortcuts still require every row to assert the value.
-        # After the joint lookup, allow single-line briefing notes without
-        # assignments. All assignments must parse, agree and be in the union.
-        expected = len(items) if len(bundles) == 1 else sum("=" in i.text for i in items)
+        # A plain prefix must consist entirely of assignments. Once both
+        # keys have been searched (possibly up front), use the same strict
+        # follow-up guard regardless of when the joint action was taken.
+        joint = self.expanded or len(bundles) > 1
+        expected = sum("=" in i.text for i in items) if joint else len(items)
         complete = False
         if (len(values) == 1 and len(next(iter(values.values()))) == expected
                 and not any(b.episodes or b.procedures for b in checked.bundles)
@@ -150,7 +151,7 @@ class _CaptureBackend(SQLiteResearchBackend):
                         for i in items)):
             self.scope_checks += 1
             complete = _covers_scope(connection, self.repository, contract.query.scope, items,
-                                     followup=len(bundles) > 1)
+                                     followup=joint)
         if self.complete and not complete:
             return replace(checked, bundles=())
         self.complete = complete
@@ -218,7 +219,8 @@ def _field_context(scope, field, alias, values, *, truncated, incomplete):
 
 async def capture_native(memory, cohort, case_id, *, query, field, training_revision=None,
                          one_shot=False, alias=None, prefer_alias=False, joint_lookup=False,
-                         verify_full_scope=False, joint_alias_first=False):
+                         verify_full_scope=False, joint_alias_first=False, expand_query=False,
+                         recheck_query=False):
     """Freeze the stop-after-one baseline before observing follow-up outcomes.
 
     A missing training pin selects evaluation only. Interrupted runs are not
@@ -227,14 +229,17 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     the learned route with one joint lexical follow-up. A single visible
     spelling in round one cannot establish that the other is consistent.
     A bounded retrieval cannot certify global absence of conflicting rows.
-    Optional verify_full_scope is a deterministic ablation, never training.
+    Optional verify_full_scope guards each action independently of the policy.
     It can omit a duplicate joint search only after the SQLite input guard
     confirms a single value across every live source. After two searches,
     require the guarded union to cover the scope too (at most 32 live events,
     allowing matching assignment copies with identical provenance). Top-k agreement alone
     cannot exclude an omitted counterclaim. Recheck at delivery.
     joint_alias_first changes only the search word order, never the schema,
-    action set, number of queries, or shared byte budget.
+    action set, number of queries, or shared byte budget. An opt-in
+    expand_query appends both approved keys to the original request and
+    requires a complete scope check at input and delivery. A recheck_query
+    control uses the original query rather than the keys for the second pass.
     """
     if type(cohort) is not Cohort or memory.scope.user_id != cohort.user_id:
         raise ValueError("cohort does not own the memory scope")
@@ -260,8 +265,13 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         _hash(training_revision, "approved training revision")
     segmented = cohort.tool_version == SEGMENTED
     if (type(verify_full_scope) is not bool
-            or (verify_full_scope and not (segmented and joint_lookup))):
-        raise ValueError("verified scope requires segmented joint lookup")
+            or (verify_full_scope and not (cohort.tool_version in (FRAMED, SEGMENTED)
+                                           and joint_lookup))):
+        raise ValueError("verified scope requires protected joint lookup")
+    if type(expand_query) is not bool or (expand_query and not verify_full_scope):
+        raise ValueError("expansion requires verified joint lookup")
+    if type(recheck_query) is not bool or (recheck_query and not expand_query):
+        raise ValueError("query recheck requires expansion")
     if (type(joint_alias_first) is not bool
             or (joint_alias_first and not (segmented and joint_lookup))):
         raise ValueError("ordered fields require segmented joint lookup")
@@ -275,6 +285,9 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
         reverse = f"{alias} {field}"
         if joint_alias_first and reverse.casefold().split() != initial:
             lookup = reverse
+        if expand_query:
+            _text(query, "original query")
+            query, lookup = f"{query} {lookup}", query if recheck_query else lookup
     contract = QueryContract(
         MemoryQuery(memory.scope, query, limit=4, token_budget=512 if segmented else 256,
                     include_current_state=False),
@@ -340,6 +353,7 @@ async def capture_native(memory, cohort, case_id, *, query, field, training_revi
     backend = _CaptureBackend.from_memory(memory, reader_budget=budget)
     backend.scope_values = visible_values if verify_full_scope else None
     backend.complete, backend.scope_checks = False, 0
+    backend.expanded = expand_query
     backend.framed, backend.serialize = framed, serialize
     backend.segmented, backend.segments = segmented, 0
     backend.raw = lambda items: _wire(query, schema, items, framed=False)
@@ -474,3 +488,50 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
             shadow_actions.append(proposal)
         return canonical, alternate, learned, joint
     return canonical, alternate, learned
+
+
+def _timing_observation(memory, cohort, case_id, query, field, alias, action):
+    """Decide before any search. Bind the approved schema, never a result."""
+    scope = memory.scope
+    prefix = _digest(("joint-prefix/1", scope, query, field, alias))
+    state = _digest(("joint-timing/1", scope.tenant_id, scope.namespace,
+                     scope.workspace_id, scope.agent_id, field, alias))
+    return Observation(cohort, case_id, prefix, state, ("defer", "expand"), action)
+
+
+async def timing_trial(memory, cohort, case_id, *, query, field, alias, revision):
+    """Pair real guarded FRAMED calls on a host-frozen, consented snapshot.
+
+    Partial input aborts the trial. Lost support or lack of strict search,
+    runtime-call and byte savings veto the action. No answer labels enter distillation.
+    """
+    if type(cohort) is not Cohort or cohort.tool_version != FRAMED:
+        raise ValueError("framed source required")
+    _hash(revision, "training revision")
+    obs = _timing_observation(memory, cohort, case_id, query, field, alias, "expand")
+    opts = dict(query=query, field=field, alias=alias, joint_lookup=True, verify_full_scope=True)
+    late = await capture_native(memory, cohort, case_id, **opts)
+    early = await capture_native(memory, cohort, case_id, expand_query=True, recheck_query=True,
+                                 **opts)
+    if early.truncated or late.truncated:
+        raise ValueError("partial timing trial")
+    saved = (early.recovered and late.recovered and early.searches < late.searches
+             and early.calls < late.calls and early.wire_bytes < late.wire_bytes
+             and early.scope_checks <= late.scope_checks)
+    return Trial(obs, revision, saved, _digest(("joint-timing/1", late, early)))
+
+
+async def transfer_timing(memory, cohort, case_id, *, query, field, alias,
+                          skill, enabled_sha256, authorized):
+    """Execute one protected action. Unknown or withdrawn rules use deferred joint lookup."""
+    from .v8_skill_replay import Skill
+    if (type(cohort) is not Cohort or cohort.tool_version != SEGMENTED or type(skill) is not Skill
+            or skill.target_tool != SEGMENTED or not skill.exposures
+            or any(c.tool_version != FRAMED for c in skill.exposures)):
+        raise ValueError("framed to segmented timing transfer required")
+    obs = _timing_observation(memory, cohort, case_id, query, field, alias, "defer")
+    action = skill.choose(obs, enabled_sha256=enabled_sha256, authorized=authorized)
+    result = await capture_native(memory, cohort, case_id, query=query, field=field, alias=alias,
+                                  joint_lookup=True, verify_full_scope=True,
+                                  expand_query=action == "expand", recheck_query=action == "expand")
+    return action, result

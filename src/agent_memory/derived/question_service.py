@@ -48,6 +48,32 @@ def _fail(code):
     raise DerivedError(code)
 
 
+def _own_snapshot(value, memo):
+    """Deep-copy the wire tree, retaining aliases and exact Python types.
+
+    Only exact immutable primitives are shared. Use the regular deep-copy
+    protocol (and the same per-call memo) for the typed census and extensions.
+    A JSON round trip here could silently coerce invalid keys, enums or tuples.
+    """
+    kind = type(value)
+    if value is None or kind in (str, int, float, bool):
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if kind is dict:
+        result = memo[key] = {}
+        for name, child in value.items():
+            result[name if type(name) is str else deepcopy(name, memo)] = _own_snapshot(child, memo)
+        return result
+    if kind is list:
+        result = memo[key] = []
+        for child in value:
+            result.append(_own_snapshot(child, memo))
+        return result
+    return deepcopy(value, memo)
+
+
 def _seal(value):
     value["sha256"] = digest(value)
     return value
@@ -937,7 +963,7 @@ class QuestionService:
         return frozen
 
     def prepare(self, snapshot):
-        snapshot = deepcopy(snapshot)
+        snapshot = _own_snapshot(snapshot, {})
         return materialize(self.admission.contract, snapshot)
 
     async def publish(self, task, snapshot, prepared):

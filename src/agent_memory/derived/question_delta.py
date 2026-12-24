@@ -341,7 +341,7 @@ def _metadata(contract, census, question, rows, overdue):
     return result
 
 
-def evaluate(contract, snapshot):
+def evaluate(contract, snapshot, *, _owned=False):
     census, question, overdue = (
         snapshot["census"].snapshot,
         snapshot["question"],
@@ -396,7 +396,9 @@ def evaluate(contract, snapshot):
         mode = "full"
     else:
         _validate_values(contract, census)
-        rows = deepcopy(old["rows"])
+        # Materialization owns a deep copy. Replace complete rows there, but
+        # preserve input/output isolation for standalone evaluator callers.
+        rows = dict(old["rows"]) if _owned else deepcopy(old["rows"])
         changed = {
             key
             for key in set(old["signatures"]) | set(signatures)
