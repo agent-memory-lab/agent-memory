@@ -134,3 +134,32 @@ class Amendments(IsolatedAsyncioTestCase):
         current = replace(b, claims=(Claim(self.room, start=self.at),))
         self.assertEqual(self.compare((prior, current, c, d), early), {a.source, b.source})
         self.assertEqual(self.selected(prior, current, c, d), {b.source})
+
+    def test_field_fragments_keep_same_field_history_and_shared_qualification(self):
+        a, b, c, d = self.rows
+        one, two, three = (replace(a.source, span=SourceSpan(i, i+4)) for i in (0, 5, 10))
+        old = Claim(self.room, end=self.at, fragments=(one,))
+        current = Claim(self.room, start=self.at, fragments=(two,))
+        price = Claim(self.cost, fragments=(two, three))
+        reviewed = replace(a, claims=(old, current, price), fragments=(one, two, three))
+        # The historical correction and shared qualifier stay. The unrelated
+        # cost fragment can be omitted only with a complete review.
+        self.assertEqual(self.selected(reviewed,b,c,d), {one,two,b.source})
+        self.assertEqual(self.selected(reviewed,replace(b,dependencies=(a.source,)),c,d),
+                         {one,two,three,b.source})
+        self.assertEqual(self.selected(reviewed,b,c), {r.source for r in self.rows})
+        self.assertEqual(self.compare((reviewed,b,c,d), self.at - timedelta(days=1),
+                                      fields=(self.room,)), {one,two,b.source})
+
+    def test_field_fragments_require_exact_review_inventory(self):
+        a, b, _, _ = self.rows
+        first, last = (replace(a.source, span=SourceSpan(i, i+4)) for i in (0, 5))
+        good = Claim(self.room, fragments=(first,))
+        for claims in ((good,), (good, Claim(self.cost)),
+                       (good, Claim(self.cost, fragments=(last, b.source)))):
+            with self.assertRaises(ValueError):
+                replace(a, claims=claims, fragments=(first, last))
+        with self.assertRaises(ValueError):
+            Claim(self.room, fragments=(first, first))
+        with self.assertRaises(ValueError):
+            replace(a, claims=(good,))

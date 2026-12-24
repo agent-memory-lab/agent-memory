@@ -37,10 +37,17 @@ class Claim:
     field: Field
     start: datetime | None = None
     end: datetime | None = None
+    # Optional host binding. Include all qualifiers, prior versions,
+    # counterclaims and shared context necessary to read this claim.
+    fragments: tuple[SourceEvidence, ...] = ()
 
     def __post_init__(self):
         if type(self.field) is not Field:
             raise ValueError("typed field required")
+        if (type(self.fragments) is not tuple or len(self.fragments) > 16
+                or any(type(f) is not SourceEvidence for f in self.fragments)
+                or len(set(self.fragments)) != len(self.fragments)):
+            raise ValueError("invalid claim fragments")
         for t in (self.start, self.end):
             if t is not None:
                 _instant(t)
@@ -85,6 +92,24 @@ class Review:
                 raise ValueError("overlapping reviewed fragments")
         if not self.claims:
             raise ValueError("omit incomplete reviews, do not assert irrelevance")
+        if self.field_bound:
+            if (not all(c.fragments for c in self.claims)
+                    or {f for c in self.claims for f in c.fragments} != set(self.fragments)):
+                raise ValueError("claim bindings must cover the entire reviewed inventory")
+
+    @property
+    def field_bound(self):
+        return any(c.fragments for c in self.claims)
+
+    def _required(self, fields, *, dependency):
+        # Source-level dependencies have no field boundary. Do not narrow
+        # those turns. Shared fragments are emitted once in inventory order.
+        if dependency or not self.field_bound:
+            return self.fragments or (self.source,)
+        # Retain all versions of the requested fields in this source,
+        # even when just one claim overlaps the requested interval.
+        needed = {f for c in self.claims if c.field in fields for f in c.fragments}
+        return tuple(f for f in self.fragments if f in needed)
 
 
 def _whole_source(m):
@@ -156,8 +181,9 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
     # In that case preserve all original whole turns, not even reviewed slices.
     if len(index) != len(whole):
         return ((tuple(whole),),)
+    dependencies = {dep for ref in keep for dep in index[ref].dependencies}
     selected = tuple(fragment for ref in whole if ref in keep
-                     for fragment in (index[ref].fragments or (ref,)))
+                     for fragment in index[ref]._required(fields, dependency=ref in dependencies))
     if not 1 <= len(selected) <= 16:
         raise ValueError("reviewed fragment inventory exceeds premise limit")
     return ((selected,),)
@@ -234,7 +260,11 @@ async def prepare_reviewed(memory, question, *, reader, budget=256, **review):
 
 
 async def answer_reviewed(memory, question, *, reader, budget=256, **review):
-    """Opt-in #71 native current-query Reader. No packet reuse."""
+    """Opt-in #71 native current-query Reader. No packet reuse.
+
+    Comparisons and packets containing field-bound reviews require citation
+    of every retained interval, including the relevant qualifications.
+    """
     query, snap, guard, premises, window = await _reviewed(memory, question, reader=reader, budget=budget, **review)
     if getattr(memory, "_recall_pipeline", None) is not None:
         raise ValueError("requires native candidate refresh")
@@ -254,7 +284,12 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
 
     result = await reader.read_evidence(query, snap, premises, guard=current_pool, item_limit=8,
                                         search_limit=1024, input_budget=budget)
-    if (review.get("compare_from") is not None and result.status in ("proposed", "answered")
+    explicit = review.get("reviews") or ()
+    packet_sources = {ref.source_id for ref in result.citations}
+    strict = review.get("compare_from") is not None or any(
+        r.field_bound and r.source.source_id in packet_sources for r in explicit
+    )
+    if (strict and result.status in ("proposed", "answered")
             and set(result.reader_citations) != set(result.citations)):
         # All reviewed fragments in this single alternative are mandatory.
         # Discard an incomplete proposal but preserve the invocation receipt.

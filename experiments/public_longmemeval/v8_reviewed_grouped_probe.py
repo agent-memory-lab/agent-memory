@@ -14,7 +14,7 @@ from agent_memory.retrieval.evidence_research_reader import (
     GroupedGenerativeEvidenceReader, ResearchModelReply,
 )
 from .tests import test_v8_reviewed_amendments as fixtures
-from .v8_reviewed_amendments import Claim, Review, answer_reviewed, prepare_reviewed
+from .v8_reviewed_amendments import Claim, Field, Review, answer_reviewed, prepare_reviewed
 from .v8_source_bound_reader import (
     QwenChatSourceBoundGroupedReader, SourceBoundGroupedReader, SourceMeta,
     checked_deployment_ids, render_frozen_grouped,
@@ -65,7 +65,12 @@ class GroupedReviewed(fixtures.Amendments):
         await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
         before = "Atlas meeting room West."
         after = "Atlas meeting room changed to East, except holidays."
-        text = ("user: " if bind_metadata else "") + before + " Archived notes." * 120 + " " + after
+        bound = when in ("field_both", "field_missing", "field_budget")
+        notes = " ".join(["Archived notes."] * 120)
+        price = "Atlas meeting cost changed to 80. " + notes
+        other = "Vega meeting room changed to South."
+        middle = price + " " + other if bound else notes
+        text = ("user: " if bind_metadata else "") + " ".join((before, middle, after))
         key = (await self.m.remember(text)).event_id
         whole = SourceEvidence.from_quote(key, text)
         refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
@@ -74,6 +79,21 @@ class GroupedReviewed(fixtures.Amendments):
                   if compare else (Claim(self.room),))
         review = Review(self.scope, whole, claims, fragments=refs)
         baseline = Review(self.scope, whole, claims)
+        if bound:
+            cost, foreign = (SourceEvidence.from_quote(key, text, part) for part in (price, other))
+            inventory = (refs[0], cost, foreign, refs[1])
+            fields = (self.room, self.cost, Field("Vega", "room"), self.room)
+            baseline = Review(self.scope, whole, tuple(Claim(f) for f in fields), fragments=inventory)
+            review = Review(self.scope, whole, tuple(
+                Claim(f, fragments=(ref,)) for f, ref in zip(fields, inventory, strict=True)
+            ), fragments=inventory)
+        extra = ()
+        if when == "irrelevant":
+            note = "Atlas meeting cost remains open."
+            note_id = (await self.m.remember(note)).event_id
+            ref = SourceEvidence.from_quote(note_id, note)
+            extra = (Review(self.scope, ref, (Claim(self.cost, fragments=(ref,)),),
+                            fragments=(ref,)),)
         observed_date = None
         if bind_metadata:
             bundle = await self.m.recall(self.question)
@@ -161,7 +181,7 @@ class GroupedReviewed(fixtures.Amendments):
                 self.assertLessEqual(len(reply.split()), allowance.max_output_tokens)
                 self.assertGreater(measure_output(reply), allowance.max_output_tokens)
                 return ResearchModelReply(reply, input_tokens=measure(prompt))
-            reply = ("1,2: West to East, except holidays." if when == "compare_both"
+            reply = ("1,2: West to East, except holidays." if when in ("compare_both", "field_both")
                      else "2: East, except holidays.")
             return ResearchModelReply(reply, input_tokens=measure(prompt),
                                       output_tokens=measure_output(reply))
@@ -178,29 +198,39 @@ class GroupedReviewed(fixtures.Amendments):
                                count_mode="exact")
         route = RouteRequest(task="reader", endpoint="local", authorized_ids={"grouped"},
                              input_tokens=256, output_tokens=48, min_count_mode="exact")
-        runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize,
-                               count_input=lambda b, args: measure(adapter.render(args[0])))
+        sizes = []
+
+        def count_input(_binding, args):
+            sizes.append(measure(adapter.render(args[0])))
+            return sizes[-1]
+
+        runtime = ModelRuntime(ModelRouter([binding]), authorize=authorize, count_input=count_input)
         reader = runtime.bind(route)
         kwargs = dict(fields=(self.room,), at=self.at, reader=reader)
         if compare:
             kwargs["compare_from"] = self.at - timedelta(days=1)
-        old = await prepare_reviewed(self.m, self.question, reviews=(baseline,), **kwargs)
+        old = await prepare_reviewed(self.m, self.question, reviews=(baseline, *extra), **kwargs)
         self.assertEqual(old.status, "over_budget")
-        preview = await prepare_reviewed(self.m, self.question, reviews=(review,), **kwargs)
+        baseline_size = sizes[-1]
+        preview = await prepare_reviewed(self.m, self.question, reviews=(review, *extra), **kwargs)
         self.assertEqual(preview.status, "covered")
         self.assertEqual(preview.citations, refs)
         self.assertLessEqual(preview.input_tokens, 256)
         self.assertFalse(sent or runtime.receipts)
+        if bound and tokenizer_path:
+            print("FIELD_GROUPED_CHAT", when, "all", baseline_size,
+                  "bound", preview.input_tokens, flush=True)
 
+        too_small = when in ("budget", "field_budget")
         result = await answer_reviewed(
-            self.m, self.question, reviews=(review,),
-            budget=(preview.input_tokens - 1 if when == "budget" else
+            self.m, self.question, reviews=(review, *extra),
+            budget=(preview.input_tokens - 1 if too_small else
                     preview.input_tokens if when == "exact" else 256), **kwargs)
-        if compare:
+        if compare or (bound and not too_small):
             self.assertEqual(result.model_calls, 1)
             self.assertEqual(result.input_tokens, measure(sent[0]))
             self.assertGreater(result.output_tokens, 0)
-            if when == "compare_both":
+            if when in ("compare_both", "field_both"):
                 self.assertEqual(result.status, "proposed")
                 self.assertEqual(result.reader_citations, refs)
                 self.assertEqual(result.answer, "West to East, except holidays.")
@@ -209,7 +239,7 @@ class GroupedReviewed(fixtures.Amendments):
                 self.assertFalse(result.answer or result.reader_answer or result.answer_source
                                  or result.citations or result.reader_citations)
             return
-        if when in ("normal", "exact"):
+        if when in ("normal", "exact", "irrelevant"):
             self.assertEqual(result.status, "proposed")
             self.assertEqual(result.answer, "East, except holidays.")
             self.assertEqual(result.citations, refs)
@@ -218,7 +248,8 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertEqual(result.input_tokens, result.counted_input)
         else:
             self.assertEqual(result.status, {
-                "budget": "over_budget", "output_budget": "abstained",
+                "budget": "over_budget", "field_budget": "over_budget",
+                "output_budget": "abstained",
                 "grant": "delivery_changed", "transport": "delivery_changed",
             }[when])
             self.assertFalse(result.answer or result.citations or result.reader_citations)
@@ -227,11 +258,23 @@ class GroupedReviewed(fixtures.Amendments):
             self.assertEqual(len(audit), 1)
             self.assertEqual(audit[0]["reason"], "rendered_count_over_budget")
             self.assertGreater(audit[0]["rendered_tokens"], 48)
-        self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport", "output_budget")))
+        self.assertEqual(result.model_calls, int(when in ("normal", "exact", "transport", "output_budget", "irrelevant")))
         if tokenizer_path:
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
                   "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
         self.assertEqual(len(sent), result.model_calls)
+
+    async def test_field_bound_outside_packet_does_not_change_citation_policy(self):
+        await self.run_grouped("irrelevant", bind_metadata=True, chat=True)
+
+    async def test_field_bound_correction_omits_disjoint_amendments(self):
+        await self.run_grouped("field_both", bind_metadata=True, chat=True)
+
+    async def test_field_bound_correction_cannot_drop_an_interval_to_fit(self):
+        await self.run_grouped("field_budget", bind_metadata=True, chat=True)
+
+    async def test_field_bound_correction_requires_complete_citations(self):
+        await self.run_grouped("field_missing", bind_metadata=True, chat=True)
 
     async def test_compare_requires_each_reviewed_fragment(self):
         await self.run_grouped("compare_missing", bind_metadata=True, chat=True)
