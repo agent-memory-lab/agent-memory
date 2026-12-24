@@ -8,6 +8,7 @@ on:
       - experiments/public_longmemeval/v8_reviewed_grouped_probe.py
       - experiments/public_longmemeval/v8_source_bound_reader.py
       - experiments/public_longmemeval/tests/test_v8_reviewed_amendments.py
+      - experiments/public_longmemeval/tests/test_v8_reviewed_research_loop.py
 permissions:
   contents: read
 jobs:
@@ -44,3 +45,15 @@ jobs:
           curl --fail --location --retry 2 --max-time 120 --max-filesize 15000000 https://huggingface.co/Qwen/Qwen3.5-9B/resolve/3770784d47152821ff8b46455b3abc794854235b/tokenizer.json -o "$V8_QWEN_TOKENIZER"
           echo "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  $V8_QWEN_TOKENIZER" | sha256sum -c -
           python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fe30e3d087e596de6916814ef8e377ba699c0a36
+          path: research-work
+          persist-credentials: false
+      - name: Verify the reviewed compiler in the actual native research loop
+        env:
+          PYTHONPATH: research-work/src:src
+        run: |
+          set -euo pipefail
+          test "$(git -C research-work rev-parse HEAD)" = fe30e3d087e596de6916814ef8e377ba699c0a36
+          python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_research_loop
