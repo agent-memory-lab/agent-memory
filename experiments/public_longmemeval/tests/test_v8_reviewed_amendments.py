@@ -163,3 +163,43 @@ class Amendments(IsolatedAsyncioTestCase):
             Claim(self.room, fragments=(first, first))
         with self.assertRaises(ValueError):
             replace(a, claims=(good,))
+
+    def test_pinned_counterclaim_cannot_be_filtered_and_brings_predecessor(self):
+        a, b, c, d = self.rows
+        c = replace(c, dependencies=(d.source,))
+
+        def select(required):
+            return compile_premises(
+                self.bundle, scope=self.scope, fields=(self.room,), at=self.at,
+                reviews=(a, b, c, d), required=required,
+            )[0][0]
+
+        self.assertEqual(set(select((c.source,))), {a.source, b.source, c.source, d.source})
+        for bad in ([c.source], (c.source, c.source), (replace(c.source, revision="0"*64),),
+                    (replace(c.source, source_chars=c.source.source_chars+1),)):
+            with self.assertRaisesRegex(ValueError, "required"):
+                select(bad)
+
+    def test_locked_slice_preserves_sibling_qualifier_and_omits_unrelated_field(self):
+        a, b, c, d = self.rows
+        first, condition, unrelated = (
+            replace(c.source, span=SourceSpan(left, right))
+            for left, right in ((0, 5), (6, 10), (11, 16))
+        )
+        review = replace(
+            c, claims=(Claim(self.cost, fragments=(first, condition)),
+                       Claim(Field("Vega", "other"), fragments=(unrelated,))),
+            fragments=(first, condition, unrelated),
+        )
+
+        def select(lock):
+            return set(compile_premises(
+                self.bundle, scope=self.scope, fields=(self.room,), at=self.at,
+                reviews=(a, b, review, d), required=(lock,),
+            )[0][0])
+
+        self.assertEqual(select(first), {a.source, b.source, first, condition})
+        # A lock spanning an unreviewed gap cannot be approximated with excerpts.
+        gap = replace(c.source, span=SourceSpan(3, 8))
+        self.assertEqual(select(gap), {a.source, b.source, c.source})
+        self.assertEqual(select(c.source), {a.source, b.source, c.source})

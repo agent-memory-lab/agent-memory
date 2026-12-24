@@ -121,7 +121,7 @@ def _whole_source(m):
                           SourceSpan(0, len(m.text)))
 
 
-def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
+def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, required=()):
     """Bind reviewed evidence for one instant or two ordered business instants.
 
     Comparison needs dated support per field at both endpoints. Keep undated
@@ -151,7 +151,29 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
     if (len(index) != len(reviews) or not set(index) <= set(whole)
             or any(not set(r.dependencies) <= set(whole) for r in reviews)):
         raise ValueError("missing, changed or duplicate evidence")
-    keep, covered = set(whole) - set(index), set()
+    # Additional host locks are request-local obligations, independent of
+    # field ranking. A partial review cannot weaken them, even on fallback.
+    if (type(required) is not tuple or len(required) > 16
+            or any(type(r) is not SourceEvidence for r in required)
+            or len(set(required)) != len(required)):
+        raise ValueError("invalid required intervals")
+    by_id = {r.source_id: r for r in whole}
+    protect, locked_fields = set(), {}
+    for lock in required:
+        source = by_id.get(lock.source_id)
+        if (source is None or lock.revision != source.revision
+                or lock.source_chars != source.source_chars or not source.span.contains(lock.span)):
+            raise ValueError("missing or stale required interval")
+        review = index.get(source)
+        if not review or lock == source or lock not in review.fragments:
+            # Unknown gaps and whole-source locks require the whole source.
+            protect.add(source)
+            continue
+        # Preserve sibling qualifiers and alternate versions in this review.
+        extra = locked_fields.setdefault(source, set())
+        extra.update(c.field for c in review.claims if lock in c.fragments)
+    keep = (set(whole) - set(index)) | protect | set(locked_fields)
+    covered = set()
     endpoints = (at,) if compare_from is None else (compare_from, at)
     for ref, review in index.items():
         for claim in review.claims:
@@ -182,8 +204,16 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
     if len(index) != len(whole):
         return ((tuple(whole),),)
     dependencies = {dep for ref in keep for dep in index[ref].dependencies}
-    selected = tuple(fragment for ref in whole if ref in keep
-                     for fragment in index[ref]._required(fields, dependency=ref in dependencies))
+    def intervals(ref):
+        if ref in protect:
+            return (ref,)
+        wanted = set(fields).union(locked_fields.get(ref, ()))
+        return index[ref]._required(wanted, dependency=ref in dependencies)
+
+    selected = tuple(fragment for ref in whole if ref in keep for fragment in intervals(ref))
+    if any(not any(ref.source_id == lock.source_id and ref.span.contains(lock.span)
+                   for ref in selected) for lock in required):
+        raise ValueError("required interval omitted")
     if not 1 <= len(selected) <= 16:
         raise ValueError("reviewed fragment inventory exceeds premise limit")
     return ((selected,),)
@@ -191,7 +221,8 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
 
 async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None,
                     dialogue=None, auto_dialogue=False, speaker_local=False, budget=256,
-                    compare_from=None, independent_lines=False, chinese_values=()):
+                    compare_from=None, independent_lines=False, chinese_values=(),
+                    required=()):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -234,7 +265,7 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue,
                                 independent_lines=independent_lines, chinese_values=chinese_values)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at,
-                                reviews=reviews, compare_from=compare_from)
+                                reviews=reviews, compare_from=compare_from, required=required)
     if auto_dialogue:
         original_guard = guard
 
@@ -290,7 +321,9 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
                                         search_limit=1024, input_budget=budget)
     explicit = review.get("reviews") or ()
     packet_sources = {ref.source_id for ref in result.citations}
-    strict = review.get("independent_lines") or review.get("compare_from") is not None or any(
+    strict = bool(review.get("required")) or review.get("independent_lines") or (
+        review.get("compare_from") is not None
+    ) or any(
         r.field_bound and r.source.source_id in packet_sources for r in explicit
     )
     if (strict and result.status in ("proposed", "answered")

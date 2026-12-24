@@ -65,7 +65,7 @@ class GroupedReviewed(fixtures.Amendments):
         await self.m.forget(memory_ids=tuple(r.source.source_id for r in self.rows), erase=True)
         before = "Atlas meeting room West."
         after = "Atlas meeting room changed to East, except holidays."
-        bound = when in ("field_both", "field_missing", "field_budget")
+        bound = when in ("field_both", "field_missing", "field_budget", "locked_cost")
         notes = " ".join(["Archived notes."] * 120)
         price = "Atlas meeting cost changed to 80. " + notes
         other = "Vega meeting room changed to South."
@@ -236,8 +236,12 @@ class GroupedReviewed(fixtures.Amendments):
                           independent_lines=True)
         else:
             kwargs["reviews"] = (review, *extra)
+        if when == "locked_cost":
+            kwargs["required"] = (cost,)
+        if when == "locked_predecessor":
+            kwargs["required"] = (refs[0],)
         preview = await prepare_reviewed(self.m, self.question, **kwargs)
-        if when == "records_unknown":
+        if when in ("records_unknown", "locked_cost"):
             result = await answer_reviewed(self.m, self.question, **kwargs)
             self.assertEqual(preview.status, "over_budget")
             self.assertEqual(result.status, "over_budget")
@@ -256,7 +260,7 @@ class GroupedReviewed(fixtures.Amendments):
             self.m, self.question,
             budget=(preview.input_tokens - 1 if too_small else
                     preview.input_tokens if when == "exact" else 256), **kwargs)
-        if records or compare or (bound and not too_small):
+        if records or compare or (bound and not too_small) or when == "locked_predecessor":
             self.assertEqual(result.model_calls, 1)
             self.assertEqual(result.input_tokens, measure(sent[0]))
             self.assertGreater(result.output_tokens, 0)
@@ -293,6 +297,12 @@ class GroupedReviewed(fixtures.Amendments):
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
                   "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
         self.assertEqual(len(sent), result.model_calls)
+
+    async def test_host_lock_blocks_oversized_disjoint_field_before_dispatch(self):
+        await self.run_grouped("locked_cost", bind_metadata=True, chat=True)
+
+    async def test_host_lock_cannot_be_omitted_from_reader_citations(self):
+        await self.run_grouped("locked_predecessor", bind_metadata=True, chat=True)
 
     async def test_record_lines_automatic_binding(self):
         await self.run_grouped("records_both", bind_metadata=True, chat=True)
