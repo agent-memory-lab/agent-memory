@@ -8,14 +8,15 @@ from agent_memory import AgentMemory, MemoryScope
 from agent_memory.domain import MemoryQuery
 from agent_memory.retrieval.evidence_research import (
     EvidenceGap, EvidenceRequirement, EvidenceResearchLoop, EvidenceUse,
-    QueryContract, ReaderAssessment, ResearchLimits,
+    QueryContract, ReaderAssessment, ResearchLimits, FinalizedEvidence, evidence_records,
 )
 from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
 from agent_memory.retrieval.packing import token_estimate
 
 
 @pytest.mark.parametrize('erase_after_second_read', [False, True])
-def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_read):
+@pytest.mark.parametrize('guarded_host_reader', [False, True])
+def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_read, guarded_host_reader):
     async def run():
         scope = MemoryScope('v8-budgeted-wave', session_id='one')
         async with AgentMemory.local(tmp_path / 'native.db', scope=scope) as memory:
@@ -31,7 +32,7 @@ def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_
             backend = SQLiteResearchBackend.from_memory(memory)
             search = backend.search
             finalize = backend.finalize
-            searches, guards, readers = [], [], []
+            searches, guards, readers, checked_inputs = [], [], [], []
 
             async def observe_search(c, requirement, route, allowance):
                 searches.append((c.query.token_budget, c.query.limit, c.fingerprint))
@@ -39,13 +40,23 @@ def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_
 
             async def observe_finalize(c, bundles, receipts, allowance):
                 guards.append(c.fingerprint)
-                return await finalize(c, bundles, receipts, allowance)
+                checked = await finalize(c, bundles, receipts, allowance)
+                checked_inputs.append(checked)
+                return checked
 
             backend.search = observe_search
             backend.finalize = observe_finalize
 
-            async def reader(c, records, allowance):
+            async def reader(c, records, allowance, *, finalized_evidence=None):
                 readers.append(c.fingerprint)
+                if guarded_host_reader:
+                    assert type(finalized_evidence) is FinalizedEvidence
+                    assert finalized_evidence is not checked_inputs[-1]
+                    assert finalized_evidence == checked_inputs[-1]
+                    assert evidence_records(finalized_evidence.bundles) == records
+                    assert not finalized_evidence.valid_receipts
+                else:
+                    assert finalized_evidence is None
                 supports, gaps = [], []
                 for name, text in [('briefing','Deployment briefing'),('owner','Mei')]:
                     keys = tuple(r.key for r in records if text in r.text)
@@ -57,12 +68,21 @@ def test_budgeted_wave_real_native_and_final_guard(tmp_path, erase_after_second_
                     await memory.forget(memory_ids=(second.event_id,), erase=True)
                 return ReaderAssessment('Mei.' if not gaps else '', tuple(supports), tuple(gaps))
 
+            if guarded_host_reader:
+                with pytest.raises(ValueError, match='requires_zero_model'):
+                    EvidenceResearchLoop(backend, reader, reader_accepts_finalized_evidence=True)
+                with pytest.raises(ValueError, match='requires_input_guard'):
+                    EvidenceResearchLoop(object(), reader, reader_model_calls=0,
+                                         reader_accepts_finalized_evidence=True)
             result = await EvidenceResearchLoop(
                 backend, reader, reserve_research_budget=True,
+                reader_model_calls=0 if guarded_host_reader else 1,
+                reader_accepts_finalized_evidence=guarded_host_reader,
             ).answer(contract)
             assert searches[0][:2] == (128, 2)
             assert len(searches) == 2, 'native fixture must exercise the second wave'
             assert all(fp == contract.fingerprint for fp in guards + readers)
+            assert len(readers) == 2 and len(guards) == 3
             assert result.model_calls == 0
             if erase_after_second_read:
                 assert result.status == 'partial'

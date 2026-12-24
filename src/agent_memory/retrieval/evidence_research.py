@@ -345,6 +345,11 @@ class EvidenceResearchLoop:
     deterministic reader that enforces the zero-model CallAllowance. This is
     not a sandbox or a token/currency waiver. Planner and retrieval model
     reservations, input/final guards and transport limits remain binding.
+    Opt-in reader_accepts_finalized_evidence is for a trusted zero-model host
+    adapter only. It receives a detached, request-local FinalizedEvidence via
+    a keyword argument after the same native input guard. It is not a reusable
+    authorization, model payload or proof-replay input. The final guard remains
+    mandatory. No extra search or guard call is introduced.
     For compiled calendar joins, a separate day_join_verifier can bind the
     operands and check the proposed result against the host's own witnesses.
     """
@@ -365,6 +370,7 @@ class EvidenceResearchLoop:
         proof_context_sha256=None,
         day_join_verifier=None,
         identity_reader=None,
+        reader_accepts_finalized_evidence=False,
     ):
         # A wrapped resolver must explicitly identify the independent review.
         # Never let a missing binding downgrade a reviewed query to plain recall.
@@ -402,6 +408,13 @@ class EvidenceResearchLoop:
         if (reader_model_calls == 0
                 and getattr(backend, "guard_reader_input", False) is not True):
             raise ValueError("deterministic_reader_requires_input_guard")
+        if type(reader_accepts_finalized_evidence) is not bool:
+            raise ValueError("invalid_reader_finalized_evidence_option")
+        if reader_accepts_finalized_evidence and (
+            reader_model_calls != 0 or proof_context_sha256 is not None
+        ):
+            raise ValueError("finalized_evidence_reader_requires_zero_model_without_proof_replay")
+        self._reader_accepts_finalized_evidence = reader_accepts_finalized_evidence
         self._reader_model_calls = reader_model_calls
         self.reserve_research_budget = reserve_research_budget
         self.allow_unavailable_route_fallback = allow_unavailable_route_fallback
@@ -693,7 +706,7 @@ class EvidenceResearchLoop:
                         continue
                     raise _Stop("no_new_evidence")
                 await session.record("evidence", "acquired", records)
-                await self._guard_model_input(
+                checked_input = await self._guard_model_input(
                     session, "reader", records, bundles, receipts,
                     finalize=final_guard, guard_options=guard_options,
                     required=reader_model_calls == 0,
@@ -721,10 +734,15 @@ class EvidenceResearchLoop:
                     binding = (graph.fingerprint, proof_context, reader_input_digests[0])
                     assessment = _temporal_support.lookup(reader, binding)
                 if assessment is None:
+                    reader_kwargs = {}
+                    if self._reader_accepts_finalized_evidence:
+                        if type(checked_input) is not FinalizedEvidence:
+                            raise _Stop("finalized_evidence_reader_requires_input_guard")
+                        reader_kwargs["finalized_evidence"] = deepcopy(checked_input)
                     assessment = await session.call(
                         "reader",
                         lambda a, records=records: reader(
-                            deepcopy(contract), deepcopy(records), a
+                            deepcopy(contract), deepcopy(records), a, **reader_kwargs
                         ),
                         inputs=_reader_inputs(contract, records),
                         output=contract.limits.reader_output_tokens,
@@ -940,6 +958,7 @@ class EvidenceResearchLoop:
         if (evidence_records(checked.bundles) != records
                 or checked.valid_receipts != tuple(receipts)):
             raise _Stop("evidence_changed_before_" + stage)
+        return checked
 
     async def _resolve_temporal(self, session, requirements, records, support):
         contract = session.contract
