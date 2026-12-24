@@ -151,3 +151,9 @@
 按 v8-grouped-meter-replay 的三个固定版本准备 native-work，叠加本分支 v8_firsthand_*.py 和 v8_locked_score.py。用 python -W error -m experiments.public_longmemeval.v8_firsthand_probe PREPARED TOKENIZER PRIVATE，另进程 python -W error -m experiments.public_longmemeval.v8_firsthand_score PRIVATE SHA256 DATASET。只输出脱敏计数，私有坐标在计分后清理。两次实现的 50 条坐标文件逐字节一致，SHA256 cafc35fc91c2299e8dcca366557c0e6f7dd61e4c09cd914a54315e04611718f3。锁定补充对照与四路 BM25 50/50 一致。原提示、仅自述、仅短提示、两者同时，预算内 23/35/24/37 题，标注原文整轮 9/18/9/18（共 79），整题齐全 4/6/5/7（共 44）。原 20 题仅自述可装 11，整题新增 004dd310、07a48927。短提示会令 0f520805 丢一轮，不提升默认。无生成、无留出，语义充分、拒答、独立效果均未验。
 
 python -W error -m unittest experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,firsthand_plan,grouped_meter_replay} 32 项通过，新增模块及修改文件 ruff 通过。回退只需停用独立探针，原路径默认不变。
+
+### 2026-12-24 · V8-26 · 压缩后锁住已选来源与序号
+
+上一组短提示在 0f520805 用不同来源替换了已交付标注轮。增加 v8_firsthand_probe 的 --guarded 对照，复用已授权域内的原有区间，压缩后只允许保持原前缀并追加。若候选发生冲突，严格按原顺序和坐标重新渲染两种模板，取不超限且更短的原文方案。独立评分器拒绝任何已交付区间被移动或缩短。只适用于同一请求的同一来源快照，不能放松宿主锁。
+
+仍按上一节命令，探针加 --guarded，其余路径不变，冻结 SHA256 febb00335d352452dfc61784337e53d5ab4d4c29ae71f4cdfdc22a7354be3d4f。50 题原四种配置逐题坐标、计量完全复现。无保护组合→有保护组合，可发 37→37，输入合计 8362→8183，标注触及 25→25，原文整轮 18→20，整题齐全 7→7。0f520805 和 0fddb9ec 各恢复一整轮，04b4e918 少触及一条标注来源，保留原完整区间。原 20 题有保护时 12 可发，12 轮触及、9 整轮、2 整题，共 2659 Token，仍有 8 题拦截。这仅是固定 BM25 的离线开发验证，不能与三路正式计量混合。完整性和成本有所改善，真实 QA、拒答、引用未验。聚焦 unittest 34 项与新增文件 ruff 通过。省略选项即可回退，默认不改变。

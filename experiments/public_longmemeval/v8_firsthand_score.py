@@ -13,9 +13,9 @@ from .v8_preflight import PROTOCOL_DIR, verify_protocol
 MODES = ("fixed", "personal", "short", "both")
 
 
-def inspect(row):
+def inspect(row, modes=MODES):
     measurements = []
-    for name in MODES:
+    for name in modes:
         proposal = row[name]
         spans = proposal["coords"]
         n = proposal["tokens"]
@@ -45,6 +45,14 @@ def inspect(row):
             treatment
         ]:
             raise ValueError("replaced a feasible or absent attempt")
+    if "guarded" in modes:
+        before, after = row["personal"], row["guarded"]
+        if after["coords"][: len(before["coords"])] != before["coords"]:
+            raise ValueError("moved admitted interval")
+        if not before["fit"] and any(
+            after[k] != row["both"][k] for k in ("coords", "tokens", "fit")
+        ):
+            raise ValueError("unexpected fallback")
     return measurements
 
 
@@ -61,8 +69,11 @@ def score(path, expected, corpus):
         or {r["case_id"] for r in rows} != set(json.loads(cohort.read_bytes()))
     ):
         raise ValueError("development cohort drift")
-    counts = {r["case_id"]: {"bm25": inspect(r)} for r in rows}
-    totals, details, _, _ = _aggregate(counts, corpus, modes=MODES)
+    modes = MODES + ("guarded",) if "guarded" in rows[0] else MODES
+    if any(("guarded" in r) != ("guarded" in modes) for r in rows):
+        raise ValueError("mixed protocol")
+    counts = {r["case_id"]: {"bm25": inspect(r, modes)} for r in rows}
+    totals, details, _, _ = _aggregate(counts, corpus, modes=modes)
     for row in details:
         print("COUNTS", json.dumps(row))
     print("SUMMARY", json.dumps(totals))

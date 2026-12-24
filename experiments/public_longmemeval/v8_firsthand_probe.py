@@ -23,8 +23,26 @@ SHORT = (
 )
 
 
-def variants(query, live, refs, render, shorter, count):
-    result = {}
+def preserve_intervals(query, live, base, candidate, shorter, count):
+    """Retry a short template without ever displacing an admitted ordinal.
+
+    The pre-lock domain must already have been chosen. A fresh optional
+    selection cannot move an existing citation. Reprice the same evidence
+    when the proposed additions compete. Never truncate a source.
+    """
+    if not base.refs:
+        return candidate
+    retained = candidate.refs[: len(base.refs)] == base.refs
+    if retained and len(candidate.refs) > len(base.refs):
+        return candidate
+    compact = locked_refill(
+        query["question"], query["question_date"], base.refs, live, shorter, count, refill=False
+    )
+    return compact if compact.refs and compact.tokens < base.tokens else base
+
+
+def variants(query, live, refs, render, shorter, count, *, guarded=False):
+    result, plans = {}, {}
     for name, use, template in (
         ("fixed", False, render),
         ("personal", True, render),
@@ -38,6 +56,7 @@ def variants(query, live, refs, render, shorter, count):
         before = locked_refill(*args)
         prop = firsthand_plan(*args, personal=True) if use and not before.refs else None
         value = prop or before
+        plans[name] = value
         if value.prompt:
             if not (count(value.prompt) == value.tokens <= 256 and value.refs):
                 raise ValueError("full input drift")
@@ -49,10 +68,20 @@ def variants(query, live, refs, render, shorter, count):
             fit=value.prompt is not None,
             changed=bool(prop),
         )
+    if guarded:
+        if not refs:
+            result["guarded"] = result["personal"]
+        else:
+            v = preserve_intervals(query, live, plans["personal"], plans["both"], shorter, count)
+            result["guarded"] = dict(
+                coords=[[x.source, x.start, x.end, len(live[x.source].text)] for x in v.refs],
+                tokens=v.tokens,
+                fit=v.prompt is not None,
+            )
     return result
 
 
-async def replay(prepared, tokenizer, output):
+async def replay(prepared, tokenizer, output, guarded=False):
     from tokenizers import Tokenizer
 
     from . import v8_native_e5_causal_qa as causal
@@ -94,7 +123,9 @@ async def replay(prepared, tokenizer, output):
                         text,
                     )
         refs = tuple(Fragment(k, live[k].revision, a, b) for k, a, b, _ in locked.get("fixed", ()))
-        row = variants(query, {k: live[k] for k in ids}, refs, causal.render, shorter, count)
+        row = variants(
+            query, {k: live[k] for k in ids}, refs, causal.render, shorter, count, guarded=guarded
+        )
         base = row["fixed"]
         if refs and (
             base["tokens"] != locked["costs"][-1]
@@ -114,4 +145,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("prepared", "tokenizer", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--guarded", action="store_true")
     asyncio.run(replay(**vars(parser.parse_args())))

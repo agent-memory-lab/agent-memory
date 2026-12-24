@@ -100,3 +100,31 @@ class FirsthandPlanTest(unittest.TestCase):
         row["personal"]["tokens"] = 257
         with self.assertRaisesRegex(ValueError, "budget"):
             inspect(row)
+
+    def test_rebudget_keeps_original_ordinals_and_counts_exact_chat(self):
+        from experiments.public_longmemeval.v8_firsthand_probe import preserve_intervals
+        from experiments.public_longmemeval.v8_locked_refill import Plan
+
+        query = dict(question="How much did I pay?", question_date=self.date)
+        before = Plan("fit", 240, (self.a, self.c), "original")
+        swap = Plan("fit", 221, (self.a, self.b), "swap")
+        append = Plan("fit", 256, (self.a, self.c, self.b), "append")
+
+        def protect(candidate, cost):
+            return preserve_intervals(
+                query, self.live, before, candidate, lambda *args: json.dumps(args), lambda _: cost
+            )
+
+        self.assertEqual(protect(swap, 230).refs, before.refs)
+        self.assertIn("except tax", protect(swap, 230).prompt)
+        self.assertEqual(protect(swap, 257), before)
+        self.assertEqual(protect(append, 222), append)
+
+    def test_independent_score_rejects_changed_original_ordinal(self):
+        from experiments.public_longmemeval.v8_firsthand_score import MODES, inspect
+
+        modes = (*MODES, "guarded")
+        row = {m: dict(coords=[["a", 0, 3, 4]], tokens=256, fit=True) for m in modes}
+        row["guarded"]["coords"][0][1] = 1
+        with self.assertRaisesRegex(ValueError, "moved"):
+            inspect(row, modes)
