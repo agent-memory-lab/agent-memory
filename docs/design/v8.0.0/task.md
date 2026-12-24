@@ -148,3 +148,7 @@
 ### 2026-12-24 · V8-18 / 01I · 实际 TCP 路径中断与恢复（待 CI）
 
 在 #78 当前独立认证双库回归基础上，新增真实 PostgreSQL 的测试专用透明 TCP relay：正常通过转发路径接受和读取，切断接收方连接路径而不停止共享 PG，直连管理路径核验权威头仍完整；中断期间拒绝 accept/read/audit，三份本地 SQLite 回退后仍拒绝且不补写本地回执；恢复同一转发端点后显式审计、幂等重放并验证实时撤权。隔离测试数据库，保留原始 host 供证书检查，不读取或记录协议内容、不改变任何生产网络或权限。仅验证真实连接断开，不代表无响应网络分区、TLS 独立认证、独立生产故障域或 HA 切换验收。云端独立 echo relay 的连通/切断/恢复冒烟 3/3；本提交真实 PG 专项及完整 CI 待运行。复现 `python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed`。默认策略不变，回退本批测试、台账和 manifest。
+
+### 2026-12-24 · V8-18/01I · TCP 可达但 PostgreSQL 启动静默（待 CI）
+
+沿用 #78 已有真实 PostgreSQL relay 隔离测试，追加初次 accept、既有 read、audit 三个静默启动场景：本地 TCP 正常 accept，但不向服务端转发或返回任何协议字节；实际 libpq connect_timeout 终止连接，测试要求客户端先关闭且八秒应急 watchdog 未触发。初次受理仍无本地回执且独立直连权威头为零；恢复正常转发后受理，再静默时拒绝读取/审计，恢复后同权威头和回执，原三文件回退、断线、幂等与撤权断言保留。仅隔离 fixture 内操作，不改生产网络/权限、不改适配器默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed。新增分支尚未实测；仅验证连接启动 deadline，不代表已认证连接 SQL/COMMIT 阶段的黑洞、端到端网络期限、TLS 独立认证或 HA 故障域。后两种仍依赖宿主明确期限、独立权威部署与验收。回退本批测试和台账指纹即可。

@@ -1091,11 +1091,12 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
     async def test_postgres_authority_tcp_relay_cut_restore_fails_closed(self):
         # Exercise the actual TCP path to the isolated PG service, not a
         # mocked psycopg error. The relay never inspects credentials or SQL.
-        # This is a connection cut, not a silent packet blackhole or HA drill.
+        # Include a silent startup stall; not an established-query deadline or HA drill.
         from select import select
         from socket import create_connection
         from socketserver import BaseRequestHandler, ThreadingTCPServer
         from threading import Event, Thread
+        from time import monotonic
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
         from agent_memory_postgres.receipt_authority import PostgresReceiptAuthority
 
@@ -1106,10 +1107,31 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         port = int(info.get("port") or 5432)
         reachable = Event()
         reachable.set()
+        silent = Event()
+        startup_seen, peer_closed, watchdog = Event(), Event(), Event()
 
         class Handler(BaseRequestHandler):
             def handle(self):
                 if not reachable.is_set():
+                    return
+                if silent.is_set():
+                    # Accept TCP but deliberately return no PostgreSQL startup
+                    # bytes. Never forward, parse or record the client's bytes.
+                    startup_seen.set()
+                    deadline = monotonic() + 8
+                    try:
+                        while silent.is_set():
+                            if monotonic() >= deadline:
+                                watchdog.set()
+                                return
+                            ready, _, _ = select((self.request,), (), (), 0.05)
+                            if ready and not self.request.recv(65536):
+                                peer_closed.set()
+                                return
+                    except ConnectionResetError:
+                        peer_closed.set()
+                    except OSError:
+                        return
                     return
                 try:
                     with create_connection((host, port), timeout=2) as server:
@@ -1155,9 +1177,40 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 inbox.provision_new()
                 for i, path in enumerate(inbox._paths):
                     self._backup(path, f"pg-relay-before-{i}")
+                async def expect_startup_timeout(operation):
+                    startup_seen.clear()
+                    peer_closed.clear()
+                    watchdog.clear()
+                    silent.set()
+                    try:
+                        with self.assertRaises(PermissionError):
+                            await operation()
+                        self.assertTrue(startup_seen.wait(2))
+                        self.assertTrue(peer_closed.wait(2))
+                        # The client, not the fixture's emergency watchdog,
+                        # must terminate a silently stalled startup.
+                        self.assertFalse(watchdog.is_set())
+                    finally:
+                        silent.clear()
+
+                async def audit():
+                    return inbox.audit_recovery()
+
+                # A reachable TCP endpoint that never replies to startup
+                # cannot grant or create a receipt. The direct authority
+                # remains available throughout.
+                await expect_startup_timeout(lambda: inbox.accept(*self.args))
+                self.assertEqual(admin.read(inbox._store_binding, None)[0][0], 0)
+                with closing(sqlite3.connect(inbox._paths[0])) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
                 self.assertEqual(await inbox.accept(*self.args), "accepted")
                 self.assertEqual((await inbox.read(*self.args)).count, 1)
                 head = admin.read(inbox._store_binding, None)[0]
+                await expect_startup_timeout(lambda: inbox.read(*self.args))
+                await expect_startup_timeout(audit)
+                self.assertEqual(admin.read(inbox._store_binding, None)[0], head)
+                self.assertEqual((await inbox.read(*self.args)).count, 1)
                 self.assertEqual(head[0], 1)
 
                 # Only the receiver's connection path is severed. The direct
@@ -1195,6 +1248,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 with self.assertRaises((PermissionError, ValueError)):
                     await fresh.read(*self.args)
             finally:
+                silent.clear()
                 reachable.clear()
                 relay.shutdown()
                 worker.join(timeout=3)
