@@ -6,10 +6,9 @@ from hashlib import sha256
 from agent_memory import AgentMemory
 from agent_memory.sqlite import SQLiteMemoryRepository
 from experiments.public_longmemeval import v8_native_skill as native
+from experiments.public_longmemeval.tests.test_v8_joint_timing import fixture, trial_family
 from experiments.public_longmemeval.v8_density_skill import density_action, paired_density_trial
 from experiments.public_longmemeval.v8_skill_replay import distill
-
-from .test_v8_joint_timing import fixture, trial_family
 
 IDS, LOC = ("identifier", "code"), ("location", "site")
 

@@ -98,37 +98,54 @@ def _same_dependencies(snapshot, state, scope):
 
 def _same_wire(left, right):
     """Exact comparison against an already validated JSON tree (1 != True)."""
-    if type(left) is not type(right):
+    if left is right:
+        return True
+    kind = type(left)
+    if kind is not type(right):
         return False
-    if type(left) is float:
+    if kind is float:
         return left.hex() == right.hex()
-    if type(left) is dict:
-        return len(left) == len(right) and all(
-            type(k) is str and k in left and _same_wire(left[k], v) for k, v in right.items()
-        )
-    if type(left) is list:
-        return len(left) == len(right) and all(
-            _same_wire(a, b) for a, b in zip(left, right, strict=True)
-        )
+    if kind is dict:
+        if len(left) != len(right):
+            return False
+        for key, child in right.items():
+            if type(key) is not str or key not in left:
+                return False
+            item = left[key]
+            if item is not child and not _same_wire(item, child):
+                return False
+        return True
+    if kind is list:
+        if len(left) != len(right):
+            return False
+        for a, b in zip(left, right, strict=True):
+            if a is not b and not _same_wire(a, b):
+                return False
+        return True
     return left == right
 
 
-def materialize(contract, snapshot):
+def materialize(contract, snapshot, *, _previous=None):
     """Pure oracle consumes an owned full census; service gates persistence/delivery."""
-    instance = QuestionInstance.from_payload(snapshot["instance"])
     census = snapshot["census"]
     result, delta_state, trace = evaluate(contract, snapshot, _owned=True)
+    old_content = None
+    if trace["compute_mode"] == "delta":
+        old_content = _previous or QuestionContent.from_payload(snapshot["previous_content"])
+    if old_content and _same_wire(snapshot["previous_content"]["instance"], snapshot["instance"]):
+        instance = old_content.instance
+    else:
+        instance = QuestionInstance.from_payload(snapshot["instance"])
     manifest = input_manifest(snapshot["proof"], census.snapshot.id)
     generation_manifest = manifest
     generation_proof = dict(snapshot["proof"])
-    old_content = None
-    if trace["compute_mode"] == "delta":
-        old_content = QuestionContent.from_payload(snapshot["previous_content"])
+    if old_content:
+        old_id = old_content.id
         header = snapshot["expected_head"]
         references = {(r.kind, r.id, r.revision): r for r in old_content.generation_manifest.inputs}
         references.update({(r.kind, r.id, r.revision): r for r in manifest.inputs})
         for kind, key, sha in (
-            ("derived_content", old_content.id, header["content_sha256"]),
+            ("derived_content", old_id, header["content_sha256"]),
             (
                 "derived_certificate",
                 header["head"]["certificate_revision_id"],
@@ -196,7 +213,7 @@ def materialize(contract, snapshot):
     if prior and snapshot.get("generation_safe") and reason in {
         None, "time_transition", "coverage_recheck"
     }:
-        old = old_content if old_content is not None else QuestionContent.from_payload(prior)
+        old = old_content or _previous or QuestionContent.from_payload(prior)
     eligible = (
         old is not None
         and old.instance == instance
@@ -210,7 +227,7 @@ def materialize(contract, snapshot):
     if (
         eligible
         and old.renderer_version == ALGORITHM
-        and _same_wire(prior["instance"], snapshot["instance"])
+        and (old.instance is instance or _same_wire(prior["instance"], snapshot["instance"]))
         and _same_wire(prior["value"], value)
         and _same_wire(prior["structure"], structure)
     ):
@@ -265,7 +282,7 @@ def materialize(contract, snapshot):
         True if publication else None,
     )
     support_ids = {span["source_event_id"] for span in support_spans}
-    content_id = content.id
+    content_id = old_id if content is old_content else content.id
     certificate = QuestionCertificate(
         content_id,
         instance.id,
@@ -289,8 +306,9 @@ def materialize(contract, snapshot):
         at,
     )
     certificate.validate_content_binding(content)
+    body = prior if content is _previous else content.payload()
     payload = {
-        "content": content.payload(),
+        "content": body,
         "content_id": content_id,
         "certificate": certificate.payload(),
         "certificate_id": certificate.id,

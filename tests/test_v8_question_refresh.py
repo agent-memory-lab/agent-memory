@@ -479,3 +479,84 @@ def test_proof_wire_comparison_and_snapshot_alias_isolation():
     assert nested[0]["item"] == 0.0
     nested.clear()
     assert copied["second"] == [{"item": 3}]
+
+
+def test_decoded_structure_keeps_strict_wire_checks_and_isolation():
+    from test_question_model_v7 import content
+
+    from agent_memory.derived.question_model import QuestionContent
+
+    wire = content(structure={"notes": ["café", 0.0]}).payload()
+    baseline = QuestionContent.from_payload(wire)
+    wire["structure"]["notes"] = ["cafe\u0301", -0.0]
+    decoded = QuestionContent.from_payload(wire)
+    assert decoded.id == baseline.id
+    assert decoded.payload() == baseline.payload()
+    wire["structure"]["notes"].clear()
+    decoded.payload()["structure"]["notes"].clear()
+    assert decoded.payload() == baseline.payload()
+
+    for invalid in ((1,), {1: "stringified key"}, float("nan"), 2**63, "x" * 65537):
+        wire["structure"]["notes"] = [invalid]
+        with pytest.raises(DerivedError):
+            QuestionContent.from_payload(wire)
+
+
+def test_prior_content_and_delta_aliases_do_not_escape_prepare(store):
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, _, _ = await setup(engine, scope, clock)
+            await grant(svc, 1)
+            _, lease, snapshot, baseline = await lease_snapshot(svc, clock, dedupe="alias")
+            rows = snapshot["previous_content"]["structure"]["result"]["rows"]
+            for row in rows:
+                assert snapshot["delta_state"]["rows"][row["id"]] == row
+                snapshot["delta_state"]["rows"][row["id"]] = row
+            prepared = svc.prepare(snapshot)
+            assert prepared == baseline
+            prepared["content"]["structure"]["result"]["rows"][0]["fields"].clear()
+            assert prepared["delta_state"] == baseline["delta_state"]
+            assert svc.prepare(snapshot) == baseline
+            await svc.publish(lease.task, snapshot, baseline)
+            await svc.queue.complete(lease)
+
+    asyncio.run(run())
+
+
+def test_question_content_wire_preserves_key_order_and_rejects_nonfinite():
+    from test_question_model_v7 import content
+
+    from agent_memory.derived.question_model import QuestionContent
+
+    wire = content().payload()
+    wire["structure"] = {"z": 1, "a": {"d": 3, "b": 4}}
+    projected = QuestionContent.from_payload(wire).payload()["structure"]
+    assert list(projected) == ["a", "z"] and list(projected["a"]) == ["b", "d"]
+    for invalid in (float("inf"), float("nan")):
+        wire["structure"] = {"bad": invalid}
+        with pytest.raises(DerivedError, match="invalid_question_json_type"):
+            QuestionContent.from_payload(wire)
+
+
+def test_unusable_baseline_does_not_require_valid_prior_content(store):
+    from copy import deepcopy
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, _, _ = await setup(engine, scope, clock)
+            await grant(svc, 1)
+            _, _, snapshot, _ = await lease_snapshot(svc, clock, dedupe="invalid-history")
+            assert snapshot["generation_safe"]
+            snapshot["delta_state"] = {"schema": "old"}
+            intact = svc.prepare(snapshot)
+            assert intact["trace"]["fallback_reason"] == "incompatible_baseline"
+            for bad_time in (False, True):
+                damaged = deepcopy(snapshot)
+                prior = damaged["previous_content"]
+                if bad_time:
+                    prior["instance"]["context"]["expires_at"] = "0001-01-01T00:00:00+08:00"
+                else:
+                    prior["structure"]["broken"] = ["\ud800"]
+                assert svc.prepare(damaged) == intact
+
+    asyncio.run(run())

@@ -836,6 +836,45 @@ class TimeCoverage(_Contract):
 
 
 @dataclass(frozen=True)
+class _WireStructure:
+    """Trigger stricter validation for a JSON structure entering from the wire."""
+
+    raw: dict
+
+
+def _freeze_wire(value, depth=0):
+    """Validate, own and project once. The mutable projection never escapes."""
+    if depth > 16:
+        _fail("question_value_capacity")
+    kind = type(value)
+    if kind is dict:
+        if len(value) > 512:
+            _fail("question_value_capacity")
+        frozen, wire = {}, {}
+        if any(type(key) is not str for key in value):
+            _fail("invalid_question_json_type")
+        for key in sorted(value):
+            _name(key)
+            frozen[key], wire[key] = _freeze_wire(value[key], depth + 1)
+        return MappingProxyType(frozen), wire
+    if kind is list:
+        if len(value) > 4096:
+            _fail("question_value_capacity")
+        items, wire = [], []
+        for child in value:
+            item, projected = _freeze_wire(child, depth + 1)
+            items.append(item)
+            wire.append(projected)
+        return tuple(items), wire
+    if value is not None and kind not in (str, bool, int, float):
+        _fail("invalid_question_json_type")
+    if kind is float and not math.isfinite(value):
+        _fail("invalid_question_json_type")
+    scalar = _freeze(value, depth)
+    return scalar, scalar
+
+
+@dataclass(frozen=True)
 class QuestionContent(_Contract):
     instance: QuestionInstance
     answer_status: AnswerStatus
@@ -860,7 +899,15 @@ class QuestionContent(_Contract):
         if self.model_version is not None:
             _name(self.model_version)
         _set(self, "value", _validate(self.value, self.instance.definition.output_schema))
-        _set(self, "structure", _object(self.structure))
+        from_wire = type(self.structure) is _WireStructure
+        if from_wire:
+            if type(self.structure.raw) is not dict:
+                _fail("invalid_question_object")
+            frozen, projection = _freeze_wire(self.structure.raw)
+            _set(self, "structure", frozen)
+        else:
+            _set(self, "structure", _object(self.structure))
+            projection = to_jsonable(self.structure)
         if self.answer_status == AnswerStatus.RESOLVED and not set(
             self.instance.definition.required_fields
         ) <= set(self.value):
@@ -868,13 +915,31 @@ class QuestionContent(_Contract):
         if len(self.generation_manifest.inputs) > self.instance.definition.max_dependencies:
             _fail("question_dependency_capacity")
         # Count the actual materialized value and structure, not only visible text.
-        projection = to_jsonable({"value": self.value, "structure": self.structure})
-        size = len(json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode())
-        if size > self.instance.definition.max_output_bytes:
+        projection = {"value": to_jsonable(self.value), "structure": projection}
+        encoded = json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode()
+        if len(encoded) > self.instance.definition.max_output_bytes:
             _fail("question_output_capacity")
         # _object recursively owns and freezes this tree. Bind its digest to this
         # instance only. The wire format contains neither the binding nor a cache.
         _set(self, "_structure_binding", (self.structure, digest(projection["structure"])))
+        if from_wire:
+            _set(self, "_wire_binding", (self.value, self.structure, encoded))
+
+    def payload(self):
+        bound = getattr(self, "_wire_binding", None)
+        if not bound or self.value is not bound[0] or self.structure is not bound[1]:
+            return super().payload()
+        projection = json.loads(bound[2])
+        return {
+            "instance": self.instance.payload(),
+            "answer_status": self.answer_status.value,
+            "value": projection["value"],
+            "structure": projection["structure"],
+            "renderer_version": self.renderer_version,
+            "model_version": self.model_version,
+            "generation_manifest": self.generation_manifest.payload(),
+            "schema": self.schema,
+        }
 
     @property
     def value_digest(self):
@@ -907,12 +972,17 @@ class QuestionContent(_Contract):
 
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(
-            payload,
-            instance=QuestionInstance.from_payload,
-            answer_status=_parse_enum(AnswerStatus),
-            generation_manifest=InputManifest.from_payload,
-        )
+        _keys(payload, {field.name for field in fields(cls)})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        _wire_shape({key: value for key, value in payload.items() if key != "structure"})
+        return cls(**{
+            **payload,
+            "instance": QuestionInstance.from_payload(payload["instance"]),
+            "answer_status": _parse_enum(AnswerStatus)(payload["answer_status"]),
+            "generation_manifest": InputManifest.from_payload(payload["generation_manifest"]),
+            "structure": _WireStructure(payload["structure"]),
+        })
 
 
 @dataclass(frozen=True)

@@ -64,12 +64,17 @@ def _own_snapshot(value, memo):
     if kind is dict:
         result = memo[key] = {}
         for name, child in value.items():
-            result[name if type(name) is str else deepcopy(name, memo)] = _own_snapshot(child, memo)
+            if type(name) is not str:
+                name = deepcopy(name, memo)
+            if type(child) is str or child is None or type(child) in (int, bool):
+                result[name] = child
+            else:
+                result[name] = _own_snapshot(child, memo)
         return result
     if kind is list:
         result = memo[key] = []
         for child in value:
-            result.append(_own_snapshot(child, memo))
+            result.append(child if type(child) is str else _own_snapshot(child, memo))
         return result
     return deepcopy(value, memo)
 
@@ -963,8 +968,21 @@ class QuestionService:
         return frozen
 
     def prepare(self, snapshot):
-        snapshot = _own_snapshot(snapshot, {})
-        return materialize(self.admission.contract, snapshot)
+        # The strict wire decoder itself takes ownership of every nested
+        # content field. Decode it once instead of cloning it and then decoding.
+        prior = snapshot.get("previous_content")
+        if type(prior) is dict and snapshot.get("generation_safe") and snapshot.get("delta_state"):
+            try:
+                previous = QuestionContent.from_payload(prior)
+            except (ValueError, OverflowError):
+                # Full fallback can legitimately ignore an undecodable baseline.
+                # If needed, materialize will decode it again and propagate errors.
+                pass
+            else:
+                owned = _own_snapshot({**snapshot, "previous_content": None}, {})
+                owned["previous_content"] = previous.payload()
+                return materialize(self.admission.contract, owned, _previous=previous)
+        return materialize(self.admission.contract, _own_snapshot(snapshot, {}))
 
     async def publish(self, task, snapshot, prepared):
         task, snapshot, prepared = deepcopy((task, snapshot, prepared))
