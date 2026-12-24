@@ -211,4 +211,6 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 
 ### V8-26 / V8-03 · 跨 PR 原生两波补查组合回归（待 CI）
 
-固定 #80 的 fe30e3d087e596de6916814ef8e377ba699c0a36，使用真实 SQLiteResearchBackend 与 opt-in 宿主 Reader，在同一轮 FinalizedEvidence 内运行 #79 编译及缺口桥接。新增正常两波、交付前擦除两项组合回归；独立支持来自受控夹具的当前记录，保留锁定原文，最终答案是确定性夹具而非模型推理。无新增生产开关，既有 #71 原生验证仍独立保留。#71 minimum_evidence 仍只接受单个 MemoryBundle；累计精确求解、真实 256 Token、PG 组合、独立 QA 尚待验证，不伪造合成授权包。复现：`PYTHONPATH=research-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_research_loop`。本提交尚未跑新组合回归；不访问留出及付费推理，回退本提交。
+固定 #80 的 fe30e3d087e596de6916814ef8e377ba699c0a36，使用真实 SQLiteResearchBackend 与 opt-in 宿主 Reader，在同一轮 FinalizedEvidence 内运行 #79 编译及缺口桥接。新增正常两波、交付前擦除两项组合回归；独立支持来自受控夹具的当前记录，保留锁定原文，最终答案是确定性夹具而非模型推理。无新增生产开关，既有 #71 原生验证仍独立保留。#71 minimum_evidence 仍只接受单个 MemoryBundle；累计精确求解、真实 256 Token、PG 组合、独立 QA 尚待验证，不伪造合成授权包。复现：`PYTHONPATH=research-work/src:src python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_research_loop_probe`。本提交尚未跑新组合回归；不访问留出及付费推理，回退本提交。
+
+独立组合测试仅适用于固定 #80 运行时。首次提交的专项工作流正常，但默认离线套件误发现了依赖未合入 #80 接口的两项测试，报 unexpected keyword argument；移到显式 probe 模块并继续由固定 #80 的只读专项步骤执行。旧离线测试、旧 #71 专项与 tokenizer 校验全部保留，不改任何 CI 门槛；新提交须重验。

@@ -8,7 +8,7 @@ on:
       - experiments/public_longmemeval/v8_reviewed_grouped_probe.py
       - experiments/public_longmemeval/v8_source_bound_reader.py
       - experiments/public_longmemeval/tests/test_v8_reviewed_amendments.py
-      - experiments/public_longmemeval/tests/test_v8_reviewed_research_loop.py
+      - experiments/public_longmemeval/v8_reviewed_research_loop_probe.py
 permissions:
   contents: read
 jobs:
@@ -56,4 +56,4 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C research-work rev-parse HEAD)" = fe30e3d087e596de6916814ef8e377ba699c0a36
-          python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_research_loop
+          python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_research_loop_probe
