@@ -391,3 +391,90 @@ def test_admission_reference_preserves_global_invalidation(tmp_path, change):
             validate_proven_result(await watch.next_change())
             assert len(seen) == 2
     asyncio.run(run())
+
+
+def test_paired_watch_vs_full_requery_cost_and_counterevidence(tmp_path):
+    """Same committed change sequence, two independent readers, no stale reuse."""
+    from time import perf_counter_ns
+
+    async def run():
+        scope = MemoryScope("proof-paired-cost", session_id="one")
+        path = tmp_path / "native.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            original = await memory.remember("Cobalt rehearsal 2026-02-15")
+            baseline_loop, contract, baseline_seen = _fixture(memory, scope)
+            watched_loop, watched_contract, watched_seen = _fixture(memory, scope)
+            assert contract.fingerprint == watched_contract.fingerprint
+            baseline = OpenProofRefresh(contract)
+            watch = await SQLiteProofWatch.open(watched_loop, watched_contract)
+            repository = watched_loop.backend.repository
+            rows = []
+            last_status_answer = None
+
+            async def compare(label, *, skip=False):
+                nonlocal last_status_answer
+                before = perf_counter_ns()
+                expected = await baseline.refresh(baseline_loop, contract)
+                baseline_ns = perf_counter_ns() - before
+                before = perf_counter_ns()
+                actual = await watch.next_change()
+                watch_ns = perf_counter_ns() - before
+                assert (actual is None) == skip
+                pair = (expected.status, expected.answer)
+                if skip:
+                    # No new result or publication authority. Compare only
+                    # the independently recomputed baseline to the last pair.
+                    assert pair == last_status_answer
+                    calls, tokens = 0, 0
+                else:
+                    assert (actual.status, actual.answer) == pair
+                    if expected.answer is not None:
+                        validate_proven_result(expected)
+                        validate_proven_result(actual)
+                        assert expected.proof.validation.attempt_id != actual.proof.validation.attempt_id
+                    else:
+                        assert actual.status == "partial"
+                        assert not hasattr(actual, "proof")
+                    assert actual.calls == expected.calls
+                    assert actual.reserved_tokens == expected.reserved_tokens
+                    assert actual.calls <= contract.limits.max_calls
+                    assert actual.model_calls == expected.model_calls == 0
+                    calls, tokens = actual.calls, actual.reserved_tokens
+                    last_status_answer = pair
+                rows.append((label, expected.calls, calls, expected.reserved_tokens,
+                             tokens, baseline_ns, watch_ns))
+                return expected
+
+            assert (await compare("initial")).answer.endswith("2026-02-15")
+            async with AgentMemory.local(path, scope=replace(scope, session_id="other")) as other:
+                foreign = await other.remember("Cobalt rehearsal 2026-04-14")
+            await compare("foreign_insert", skip=True)
+            with repository._connection() as db:
+                db.execute("UPDATE events SET content=? WHERE id=?",
+                           ("Cobalt rehearsal 2026-05-01", foreign.event_id))
+            await compare("foreign_update", skip=True)
+            with repository._connection() as db:
+                db.execute("DELETE FROM events WHERE id=?", (foreign.event_id,))
+            await compare("foreign_delete", skip=True)
+
+            # A same-value relevant write is deliberately not treated as
+            # proof-equivalent; full verification is still necessary.
+            with repository._connection() as db:
+                db.execute("UPDATE events SET content=content WHERE id=?", (original.event_id,))
+            assert (await compare("visible_same_value")).answer.endswith("2026-02-15")
+            assert watch._refresh.revisions == (1, 2)
+            counter = await memory.remember("Cobalt rehearsal 2026-03-12")
+            conflict = await compare("visible_counterevidence")
+            assert conflict.status == "partial" and conflict.answer is None
+            await memory.forget(memory_ids=(counter.event_id,), erase=True)
+            assert (await compare("erase_counterevidence")).answer.endswith("2026-02-15")
+            baseline.invalidate()
+            watch.invalidate()
+            assert (await compare("host_invalidate")).answer.endswith("2026-02-15")
+            assert len(baseline_seen) == 8 and len(watched_seen) == 5
+            assert sum(row[1] - row[2] for row in rows) == 15
+            assert sum(row[3] - row[4] for row in rows) > 0
+            # Timings are descriptive, not flaky CI acceptance thresholds.
+            print("PROOF_PAIRED_COST", rows)
+
+    asyncio.run(run())
