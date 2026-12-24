@@ -487,14 +487,19 @@ def test_learned_field_route_vs_both_fixed_routes_and_drift(tmp_path):
                 opts = dict(query="dispatch", field=field, alias=alias, skill=skill,
                             enabled_sha256=skill.fingerprint, include_joint=True,
                             strong_fallback=True)
-                arms = await replay_alias_routes(m, cohort, family, authorized=pins, **opts)
+                shadow = []
+                arms = await replay_alias_routes(m, cohort, family, authorized=pins,
+                                                 shadow_actions=shadow, **opts)
+                assert shadow == [expected_action]
                 assert skill.propose(arms[0].observation, enabled_sha256=skill.fingerprint,
                                      authorized=pins) == expected_action
                 assert arms[2] == arms[3] and not arms[2].recovered
                 assert all(x.trial is None and x.searches == 2
                            and x.wire_bytes <= 512 and x.peak_bytes <= 256 for x in arms)
                 revoked = await replay_alias_routes(m, cohort, family,
-                                                    authorized=pins - {pin("rail")}, **opts)
+                                                    authorized=pins - {pin("rail")},
+                                                    shadow_actions=shadow, **opts)
+                assert shadow == [expected_action, None]
                 assert revoked[2] == revoked[3] and not revoked[2].recovered
                 print("conflict", expected_action, [x.recovered for x in arms])
         print("canonical, alias, learned, joint", results)

@@ -176,3 +176,7 @@ strong_fallback 原先仅保护无规则、撤销和 stop；获批准的单字�
 ### 2026-12-24 · V8-03/O17 · 注册长期问题同清点配对（待 CI）
 
 复核 R11 现有 `QuestionService._proof/_generation_guard/_baseline` 与 `question_materialize`：注册问题已实现受严格连续授权/变更日志约束的 proof_reuse；开放问题 OpenProofRefresh 刻意不缓存正文和旧证明，两者不可混同。本批仅补独立全量 oracle 配对测试：真实 store 同一所有权问题、当前清点/权限/范围/快照，对谓词无关变更、连续续权、撤权再授权分别比较原优化分支和禁用优化的纯 full 计算，核对业务值/结构/反证支持摘要、当前验证清单、覆盖和安全指纹。只允许真实未修改快照的原分支发布；撤权读取拒绝，再授权重新生成。要求前两种 proof_reuse 的实际语义组计算为零、full 有正数；再授权两路均 full。记录脱敏 groups/prepare_ns 到 JUnit（仅算子时间，非端到端/P95/模型账单）；不改生产逻辑，不启动模型或使用留出。复现 python -m pytest -q tests/test_v8_question_refresh.py -k registered_proof_reuse_against_same_census_full_oracle。当前 SHA 双后端结果待验；开放问题真正 proof-only 切勿通过旧答案缓存绕开当前范围或连续授权。
+
+### 2026-12-24 · V8-20 · 受保护学习提案观测（待 CI）
+
+strong_fallback 之前实际未调用学习策略。本批在固定首轮 Observation 上调用 Skill.propose，经现有指纹、授权及训练暴露核验后仍独立执行同预算的确定性联合查询。可选宿主列表仅在配对前缀校验成功后记录动作或 None，不记录原文，不驱动执行。两独立冲突族核验实际提案 alias/canonical 及撤权后 None，保留共同反证和预算断言。复现 python -m pytest -q experiments/public_longmemeval/tests/test_v8_native_skill.py -k learned_field_route_vs_both_fixed_routes_and_drift 。此为观测闭环，不是迁移净收益、生产启用或新 QA；不使用答案标签、留出集、模型调用。回退本批实验、测试及台账指纹即可。

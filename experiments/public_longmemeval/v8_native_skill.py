@@ -318,7 +318,7 @@ async def replay_transfer(memory, cohort, case_id, *, query, field, skill,
 
 async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
                               skill, enabled_sha256, authorized, include_joint=False,
-                              strong_fallback=False):
+                              strong_fallback=False, shadow_actions=None):
     """Offline paired replay on a frozen snapshot, with trusted synonymous keys.
 
     The first search of the canonical arm supplies the decision prefix. Neither
@@ -331,12 +331,16 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     is authorized. A route preference alone cannot discharge the shared
     counterevidence obligation. The proposal remains shadow-only; the third
     arm in this mode is a guarded control, not a learned performance result.
+    An optional host-owned list records only the proposed action (or None)
+    after a successful paired replay. It cannot change the guarded route.
     The original unguarded comparison remains diagnostic-only.
     This is still an offline experiment, not a production policy.
     """
     from .v8_skill_replay import Skill
     if (type(include_joint) is not bool or type(strong_fallback) is not bool
             or (strong_fallback and not include_joint)
+            or (shadow_actions is not None and
+                (not strong_fallback or type(shadow_actions) is not list))
             or type(skill) is not Skill or skill.target_tool != SEGMENTED
             or cohort.tool_version != SEGMENTED or not skill.exposures
             or any(c.tool_version != NATIVE for c in skill.exposures)):
@@ -344,6 +348,8 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
     options = dict(query=query, field=field, alias=alias)
     canonical = await capture_native(memory, cohort, case_id, **options)
     if strong_fallback:
+        proposal = skill.propose(canonical.observation, enabled_sha256=enabled_sha256,
+                                 authorized=authorized)
         # A learned route is not proof that the other equivalent field agrees.
         # Keep the independent, same-budget joint check for every candidate.
         learned = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
@@ -358,5 +364,7 @@ async def replay_alias_routes(memory, cohort, case_id, *, query, field, alias,
         joint = await capture_native(memory, cohort, case_id, joint_lookup=True, **options)
         if joint.observation != canonical.observation:
             raise ValueError("joint experiment prefix drift")
+        if shadow_actions is not None:
+            shadow_actions.append(proposal)
         return canonical, alternate, learned, joint
     return canonical, alternate, learned
