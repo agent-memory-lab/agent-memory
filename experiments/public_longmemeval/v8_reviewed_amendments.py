@@ -9,8 +9,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from agent_memory.domain import MemoryKind, MemoryScope
-from agent_memory.retrieval.delivery_guard import require_validated_delivery
+from agent_memory.domain import MemoryBundle, MemoryKind, MemoryScope
+from agent_memory.retrieval.delivery_guard import delivery_evidence_key, require_validated_delivery
+from agent_memory.retrieval.evidence_research_contracts import FinalizedEvidence
 from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan, complete_source_metadata_matches
 
 
@@ -134,6 +135,54 @@ def _whole_source(m):
                           SourceSpan(0, len(m.text)))
 
 
+def _reviewed_bundles(bundle):
+    """Use only the original bundle(s) from one trusted input guard.
+
+    FinalizedEvidence is a host callback result, not a portable authorization
+    token. The caller must pass the fresh result from the same research wave;
+    never assemble it from prior reads or accept it from a model.
+    """
+    if type(bundle) is FinalizedEvidence:
+        bundles = bundle.bundles
+        if (type(bundles) is not tuple or not 1 <= len(bundles) <= 16
+                or bundle.valid_receipts != ()
+                or any(type(b) is not MemoryBundle for b in bundles)):
+            raise ValueError("invalid guarded reviewed inventory")
+        if any(b.current_state or b.episodes or b.procedures for b in bundles):
+            raise ValueError("whole-event research inventory required")
+    else:
+        bundles = (bundle,)
+    for b in bundles:
+        require_validated_delivery(b)
+    return bundles
+
+
+def _reviewed_whole_sources(bundles):
+    # Repeated identical records across waves are one source. Never silently
+    # choose a newer body, provenance or time for a repeated public ID.
+    whole = {}
+    identities = {}
+    for bundle in bundles:
+        items = bundle.relevant_memories
+        if len(items) > 16 or len({m.id for m in items}) != len(items):
+            raise ValueError("empty, ambiguous or unbounded candidate set")
+        for item in items:
+            source = _whole_source(item)
+            key = delivery_evidence_key(item)
+            if key is None:
+                raise ValueError("unbound reviewed source")
+            identity = (source, key, item.occurred_at)
+            if item.id in identities and identities[item.id] != identity:
+                raise ValueError("conflicting repeated reviewed source")
+            whole.setdefault(item.id, source)
+            identities[item.id] = identity
+            if len(whole) > 16:
+                raise ValueError("empty, ambiguous or unbounded candidate set")
+    if not whole:
+        raise ValueError("empty, ambiguous or unbounded candidate set")
+    return list(whole.values())
+
+
 def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, required=()):
     """Bind reviewed evidence for one instant or two ordered business instants.
 
@@ -141,7 +190,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, r
     and intervening claims as context, including contradicting versions.
     This binds inputs only, not the truth or direction of a Reader answer.
     """
-    require_validated_delivery(bundle)
+    bundles = _reviewed_bundles(bundle)
     at = _instant(at)
     if compare_from is not None:
         compare_from = _instant(compare_from)
@@ -156,10 +205,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, r
         raise ValueError("invalid inventory")
     if any(type(r.scope) is not MemoryScope or r.scope != scope for r in reviews):
         raise ValueError("foreign review")
-    items = bundle.relevant_memories
-    if not 1 <= len(items) <= 16 or len({m.id for m in items}) != len(items):
-        raise ValueError("empty, ambiguous or unbounded candidate set")
-    whole = [_whole_source(m) for m in items]
+    whole = _reviewed_whole_sources(bundles)
     index = {r.source:r for r in reviews}
     if (len(index) != len(reviews) or not set(index) <= set(whole)
             or any(not set(r.dependencies) <= set(whole) for r in reviews)):
@@ -296,7 +342,7 @@ def prepare_reviewed_research(bundle, *, contract, contract_fingerprint, binding
 
     if type(assessment) is not ReaderAssessment or assessment.gaps:
         raise ValueError("independent partial assessment required")
-    keys = {record.key for record in evidence_records((bundle,))}
+    keys = {record.key for record in evidence_records(_reviewed_bundles(bundle))}
     support_ids = set()
     for support in assessment.supports:
         if (support.requirement_id not in requirements

@@ -221,6 +221,26 @@ class Amendments(IsolatedAsyncioTestCase):
             current, **kwargs, reviews=(*reviews, review))
         self.assertIsNone(partial)
         self.assertEqual(set(complete[0][0]), {a.source, b.source, c.source, d.source, ref})
+
+        # Use the actual backend's one-snapshot revalidation of both waves;
+        # the overlapping sources must be deduplicated without minting a bundle.
+        from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+        backend = SQLiteResearchBackend.from_memory(self.m)
+        checked = await backend.finalize(contract, (self.bundle, current), (), None)
+        combined, partial = prepare_reviewed_research(
+            checked, **kwargs, reviews=(*reviews, review))
+        self.assertIsNone(partial)
+        self.assertEqual(set(combined[0][0]), {a.source, b.source, c.source, d.source, ref})
+        self.assertEqual(len(combined[0][0]), 5)
+        # Repeated source IDs with different occurrence coordinates must fail.
+        old = checked.bundles[0]
+        changed = replace(old.relevant_memories[0],
+                          occurred_at=old.relevant_memories[0].occurred_at + timedelta(days=1))
+        inconsistent = replace(old, relevant_memories=(changed,) + old.relevant_memories[1:])
+        with self.assertRaisesRegex(ValueError, "conflicting repeated"):
+            prepare_reviewed_research(
+                replace(checked, bundles=(inconsistent, checked.bundles[1])),
+                **kwargs, reviews=(*reviews, review))
         # The old inventory cannot be used with the new source's review.
         with self.assertRaisesRegex(ValueError, "missing, changed or duplicate"):
             prepare_reviewed_research(self.bundle, **kwargs, reviews=(*reviews, review))
