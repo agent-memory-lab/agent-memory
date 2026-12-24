@@ -191,7 +191,7 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None):
 
 async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None,
                     dialogue=None, auto_dialogue=False, speaker_local=False, budget=256,
-                    compare_from=None):
+                    compare_from=None, independent_lines=False, chinese_values=()):
     """Compile against one request-local snapshot."""
     if not callable(getattr(memory, "_evidence_candidates", None)):
         raise NotImplementedError("requires pinned #71 preview runtime")
@@ -203,6 +203,9 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
         raise ValueError("choose either reviewed or explicit-change mode")
     if compare_from is not None and reviews is None:
         raise ValueError("comparison requires host-reviewed business times")
+    if (type(independent_lines) is not bool or (not independent_lines and chinese_values != ())
+            or (independent_lines and (vocabulary is None or dialogue is not None or auto_dialogue))):
+        raise ValueError("independent records require vocabulary without dialogue")
     memory._require_initialized()
     if budget > reader.exact_input_budget:
         raise ValueError("budget exceeds reader reservation")
@@ -228,7 +231,8 @@ async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocab
     snap = snapshot_delivery_bundle(bundle)
     if vocabulary is not None:
         from .v8_explicit_changes import infer_changes
-        reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue)
+        reviews = infer_changes(snap, scope=query.scope, vocabulary=vocabulary, dialogue=dialogue,
+                                independent_lines=independent_lines, chinese_values=chinese_values)
     premises = compile_premises(snap, scope=query.scope, fields=fields, at=at,
                                 reviews=reviews, compare_from=compare_from)
     if auto_dialogue:
@@ -286,7 +290,7 @@ async def answer_reviewed(memory, question, *, reader, budget=256, **review):
                                         search_limit=1024, input_budget=budget)
     explicit = review.get("reviews") or ()
     packet_sources = {ref.source_id for ref in result.citations}
-    strict = review.get("compare_from") is not None or any(
+    strict = review.get("independent_lines") or review.get("compare_from") is not None or any(
         r.field_bound and r.source.source_id in packet_sources for r in explicit
     )
     if (strict and result.status in ("proposed", "answered")

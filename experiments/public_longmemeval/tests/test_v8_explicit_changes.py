@@ -82,3 +82,78 @@ class Explicit(IsolatedAsyncioTestCase):
                                  question="星云地点")
         self.assertEqual(len(self.detect(b)), 1)
         self.assertEqual(self.selected(b), set(ids))
+
+    def lines(self, bundle):
+        return infer_changes(bundle, scope=self.scope, vocabulary=self.fields, independent_lines=True)
+
+    async def test_independent_lines_bind_each_predecessor_and_keep_source_dependencies(self):
+        text = ("Atlas room is West.\nAtlas cost is 80.\nVega room is North.\n"
+                "Atlas room changed from West to East.")
+        bundle, _ = await self.pool(text)
+        self.assertEqual(self.detect(bundle), ())
+        rows = self.lines(bundle)
+        self.assertEqual(rows[0].dependencies, ())
+        selected = compile_premises(bundle, scope=self.scope, fields=(self.room,),
+                                    at=datetime.now(timezone.utc), reviews=rows)[0][0]
+        self.assertEqual([text[r.span.start:r.span.end] for r in selected],
+                         ["Atlas room is West.", "Atlas room changed from West to East."])
+        await self.m.remember("Atlas room changed from East to South.")
+        fresh = await self.m.recall("Atlas room")
+        rows = self.lines(fresh)
+        self.assertEqual(rows[1].dependencies, (rows[0].source,))
+        selected = compile_premises(fresh, scope=self.scope, fields=(self.room,),
+                                    at=datetime.now(timezone.utc), reviews=rows)[0][0]
+        self.assertEqual(set(selected), set(rows[0].fragments + rows[1].fragments))
+
+    async def test_unknown_line_prevents_partial_review_of_entire_inventory(self):
+        bundle, ids = await self.pool(
+            "Atlas room is West.\nAtlas cost is 80.",
+            "Atlas room changed from West to East.\nAtlas room is East except holidays.",
+            "Atlas room is West.\n\nAtlas cost is 90.",
+            "Atlas room changed to South.",
+        )
+        rows = self.lines(bundle)
+        self.assertEqual(len(rows), 1)
+        selected = compile_premises(bundle, scope=self.scope, fields=(self.room,),
+                                    at=datetime.now(timezone.utc), reviews=rows)[0][0]
+        self.assertEqual({s.source_id for s in selected}, set(ids))
+        self.assertTrue(all(s.span.start == 0 and s.span.end == s.source_chars for s in selected))
+        with self.assertRaises(ValueError):
+            infer_changes(bundle, scope=self.scope, vocabulary=self.fields,
+                          independent_lines=True, dialogue=object())
+
+    async def test_independent_lines_reject_cross_field_or_conflicting_predecessor(self):
+        for first in ("Atlas cost is West.", "Vega room is West.", "Atlas room is North."):
+            with self.subTest(first=first):
+                b, ids = await self.pool(first + "\nAtlas room changed from West to East.")
+                with self.assertRaisesRegex(ValueError, "predecessor"):
+                    self.lines(b)
+                await self.m.forget(memory_ids=tuple(ids), erase=True)
+
+    async def test_record_lines_chinese_values_require_exact_vocabulary(self):
+        self.room = Field("星云", "地点")
+        self.fields = (self.room, Field("星云", "颜色"))
+        text = "星云的地点是北京。\n星云的颜色是白色。\n星云的地点从北京改为成都。"
+        b, _ = await self.pool(text, question="星云地点")
+        self.assertEqual(self.lines(b), ())
+        options = dict(scope=self.scope, vocabulary=self.fields, independent_lines=True,
+                       chinese_values=("北京", "成都", "白色"))
+        rows = infer_changes(b, **options)
+        selected = compile_premises(b, scope=self.scope, fields=(self.room,),
+                                    at=datetime.now(timezone.utc), reviews=rows)[0][0]
+        self.assertEqual([text[r.span.start:r.span.end] for r in selected],
+                         ["星云的地点是北京。", "星云的地点从北京改为成都。"])
+        await self.m.remember("星云的地点是成都但有例外。")
+        await self.m.remember("星云地点改为成都。")
+        fresh = await self.m.recall("星云地点")
+        self.assertEqual(len(fresh.relevant_memories), 3)
+        self.assertEqual(infer_changes(fresh, **options), rows)
+
+    async def test_record_lines_reject_ties_and_field_prefix_confusion(self):
+        b, _ = await self.pool("Atlas room is West.", "Atlas room changed from West to East.")
+        t = b.relevant_memories[0].occurred_at
+        tied = replace(b, relevant_memories=tuple(replace(m, occurred_at=t) for m in b.relevant_memories))
+        with self.assertRaises(ValueError):
+            self.lines(tied)
+        self.fields = (Field("Atlas", "room is"),)
+        self.assertEqual(self.lines(b), ())

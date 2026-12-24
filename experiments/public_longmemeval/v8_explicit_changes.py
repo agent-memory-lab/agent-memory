@@ -3,10 +3,12 @@
 Link explicit changes in occurrence order, never discard the superseded turn.
 Unknown prose stays unreviewed. No semantic guesses or historical time claims.
 """
+from dataclasses import replace
 import re
 
 from agent_memory.domain import MemoryScope
 from agent_memory.retrieval.delivery_guard import require_validated_delivery
+from agent_memory.retrieval.evidence import SourceSpan
 
 from .v8_reviewed_amendments import Claim, Field, Review, _instant, _whole_source
 
@@ -50,7 +52,77 @@ def _parse(text, prefixes):
     return hits[0] if len(hits) == 1 else None
 
 
-def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
+def _predecessor(parsed, prior, when, ref):
+    _, value, changed, old = parsed
+    if prior and prior[0] == when and prior[2] != ref:
+        raise ValueError("ambiguous event order")
+    if changed:
+        if not prior or (old is not None and old != prior[1]) or value == prior[1]:
+            raise ValueError("missing or conflicting predecessor")
+        return prior[2]
+    if prior and value != prior[1]:
+        raise ValueError("conflicting assertions require review")
+    return None
+
+
+def _record(line, prefixes, chinese_values):
+    """Require the exact declared field and value syntax, not a matching prefix."""
+    parsed = _parse(line, prefixes)
+    if parsed is None:
+        return None
+    field, value, changed, old = parsed
+    if changed and old is None:
+        return None
+    names = (field.subject, field.attribute)
+    values = (old, value) if changed else (value,)
+    if all(re.fullmatch(r"\w+", atom, re.ASCII) for atom in names + values):
+        if any(v.lower() in {"it", "that", "maybe", "except", "if"} for v in values):
+            return None
+        body = f"changed from {old} to {value}" if changed else f"is {value}"
+        expected = f"{field.subject} {field.attribute} {body}."
+    elif (all(re.fullmatch("[一-鿿]+", atom) for atom in names)
+          and all(v in chinese_values for v in values)):
+        # Unsegmented qualifiers could otherwise be swallowed as part of a value.
+        body = f"从{old}改为{value}" if changed else f"是{value}"
+        expected = f"{field.subject}的{field.attribute}{body}。"
+    else:
+        return None
+    return parsed if line == expected else None
+
+
+def _records(items, scope, prefixes, chinese_values):
+    """Host declares independent records, ordered within each event by LF."""
+    history, reviews = {}, []
+    for item in items:
+        source = _whole_source(item)
+        lines = item.text.split("\n", 16)
+        if len(lines) > 16:
+            continue
+        parsed = [_record(line, prefixes, chinese_values) for line in lines]
+        if None in parsed:
+            # Commit no partial claims or history for an unknown turn.
+            continue
+        claims, fragments, dependencies = [], [], []
+        when = _instant(item.occurred_at)
+        start = 0
+        for line, record in zip(lines, parsed, strict=True):
+            field, value, _, _ = record
+            prior = _predecessor(record, history.get(field), when, source)
+            # Same-source versions are all retained for the requested field.
+            # For earlier events preserve the original source-level edge.
+            if prior and prior != source and prior not in dependencies:
+                dependencies.append(prior)
+            fragment = replace(source, span=SourceSpan(start, start + len(line)))
+            fragments.append(fragment)
+            claims.append(Claim(field, fragments=(fragment,)))
+            history[field] = (when, value, source)
+            start = fragment.span.end + 1
+        reviews.append(Review(scope, source, tuple(claims), tuple(dependencies), tuple(fragments)))
+    return tuple(reviews)
+
+
+def infer_changes(bundle, *, scope, vocabulary, dialogue=None, independent_lines=False,
+                  chinese_values=()):
     """Return source-pinned annotations, never a determination of truth."""
     require_validated_delivery(bundle)
     if (type(scope) is not MemoryScope or type(vocabulary) is not tuple
@@ -68,6 +140,15 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
         prefixes.append((field, re.compile(subject + sep + attribute + boundary)))
     for item in items:
         _instant(item.occurred_at)
+    if type(independent_lines) is not bool or (independent_lines and dialogue is not None):
+        raise ValueError("independent records cannot use dialogue")
+    if (type(chinese_values) is not tuple or len(chinese_values) > 128
+            or (chinese_values and not independent_lines)
+            or any(type(v) is not str or not re.fullmatch("[一-鿿]{1,48}", v) for v in chinese_values)):
+        raise ValueError("bounded Chinese record values required")
+    if independent_lines:
+        ordered = sorted(items, key=lambda m: (_instant(m.occurred_at), m.id))
+        return _records(ordered, scope, prefixes, chinese_values)
     items = sorted(items, key=lambda m: (m.occurred_at, m.id))
     if dialogue is not None:
         from .v8_dialogue_changes import DialogueWindow, implicit, ordinal_change, personal_change
@@ -96,18 +177,11 @@ def infer_changes(bundle, *, scope, vocabulary, dialogue=None):
                 raise ValueError("unresolved dialogue turn")
         if parsed is None:
             continue
-        field, value, changed, old = parsed
-        prior = history.get(field)
-        if prior and prior[0] == item.occurred_at:
-            raise ValueError("ambiguous event order")
+        field, value, _, _ = parsed
+        prior = _predecessor(parsed, history.get(field), item.occurred_at, ref)
         dependencies = ()
-        if changed:
-            if not prior or (old is not None and old != prior[1]) or value == prior[1]:
-                raise ValueError("missing or conflicting predecessor")
-            dependencies = tuple(r.source for r in reviews) if paired else (prior[2],)
-        elif prior and value != prior[1]:
-            # A new assertion alone cannot resolve competing values.
-            raise ValueError("conflicting assertions require review")
+        if prior:
+            dependencies = tuple(r.source for r in reviews) if paired else (prior,)
         reviews.append(Review(scope, ref, (Claim(field),), dependencies))
         history[field] = (item.occurred_at, value, ref)
     return tuple(reviews)

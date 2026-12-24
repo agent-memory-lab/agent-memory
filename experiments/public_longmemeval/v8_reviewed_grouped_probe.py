@@ -71,6 +71,16 @@ class GroupedReviewed(fixtures.Amendments):
         other = "Vega meeting room changed to South."
         middle = price + " " + other if bound else notes
         text = ("user: " if bind_metadata else "") + " ".join((before, middle, after))
+        records = when in ("records_both", "records_missing", "records_unknown")
+        if records:
+            before = "Atlas room is West."
+            after = "Atlas room changed from West to East."
+            updates = [f"Atlas ticket changed from R202612{i:04} to R202612{i+1:04}."
+                       for i in range(1, 13)]
+            text = "\n".join([before, "Vega room is South.", "Atlas ticket is R2026120001.",
+                              *updates, after])
+            if when == "records_unknown":
+                text = text.replace("Vega room is South.", "Except on holidays.")
         key = (await self.m.remember(text)).event_id
         whole = SourceEvidence.from_quote(key, text)
         refs = tuple(SourceEvidence.from_quote(key, text, part) for part in (before, after))
@@ -94,6 +104,13 @@ class GroupedReviewed(fixtures.Amendments):
             ref = SourceEvidence.from_quote(note_id, note)
             extra = (Review(self.scope, ref, (Claim(self.cost, fragments=(ref,)),),
                             fragments=(ref,)),)
+        extra_meta = ()
+        if when == "records_unknown":
+            # A separate known claim permits the whole-pool fallback.
+            note_id = (await self.m.remember(before)).event_id
+            ref = SourceEvidence.from_quote(note_id, before)
+            extra = (Review(self.scope, ref, (Claim(self.room),)),)
+            extra_meta = (SourceMeta(ref, "user"),)
         observed_date = None
         if bind_metadata:
             bundle = await self.m.recall(self.question)
@@ -183,13 +200,15 @@ class GroupedReviewed(fixtures.Amendments):
                 return ResearchModelReply(reply, input_tokens=measure(prompt))
             reply = ("1,2: West to East, except holidays." if when in ("compare_both", "field_both")
                      else "2: East, except holidays.")
+            if records:
+                reply = "1,2: West to East." if when == "records_both" else "2: East."
             return ResearchModelReply(reply, input_tokens=measure(prompt),
                                       output_tokens=measure_output(reply))
 
         if bind_metadata:
             adapter_type = QwenChatSourceBoundGroupedReader if chat else SourceBoundGroupedReader
             adapter = adapter_type(transport, count_output=measure_output, audit=audit.append,
-                                   metadata=(SourceMeta(whole, "user", observed_date),))
+                                   metadata=(SourceMeta(whole, "user", observed_date), *extra_meta))
         else:
             adapter = GroupedGenerativeEvidenceReader(transport, count_output=measure_output,
                                                        audit=audit.append)
@@ -212,28 +231,39 @@ class GroupedReviewed(fixtures.Amendments):
         old = await prepare_reviewed(self.m, self.question, reviews=(baseline, *extra), **kwargs)
         self.assertEqual(old.status, "over_budget")
         baseline_size = sizes[-1]
-        preview = await prepare_reviewed(self.m, self.question, reviews=(review, *extra), **kwargs)
+        if records:
+            kwargs.update(vocabulary=(self.room, Field("Atlas", "ticket"), Field("Vega", "room")),
+                          independent_lines=True)
+        else:
+            kwargs["reviews"] = (review, *extra)
+        preview = await prepare_reviewed(self.m, self.question, **kwargs)
+        if when == "records_unknown":
+            result = await answer_reviewed(self.m, self.question, **kwargs)
+            self.assertEqual(preview.status, "over_budget")
+            self.assertEqual(result.status, "over_budget")
+            self.assertFalse(sent or runtime.receipts or result.model_calls)
+            return
         self.assertEqual(preview.status, "covered")
         self.assertEqual(preview.citations, refs)
         self.assertLessEqual(preview.input_tokens, 256)
         self.assertFalse(sent or runtime.receipts)
-        if bound and tokenizer_path:
+        if (bound or records) and tokenizer_path:
             print("FIELD_GROUPED_CHAT", when, "all", baseline_size,
                   "bound", preview.input_tokens, flush=True)
 
         too_small = when in ("budget", "field_budget")
         result = await answer_reviewed(
-            self.m, self.question, reviews=(review, *extra),
+            self.m, self.question,
             budget=(preview.input_tokens - 1 if too_small else
                     preview.input_tokens if when == "exact" else 256), **kwargs)
-        if compare or (bound and not too_small):
+        if records or compare or (bound and not too_small):
             self.assertEqual(result.model_calls, 1)
             self.assertEqual(result.input_tokens, measure(sent[0]))
             self.assertGreater(result.output_tokens, 0)
-            if when in ("compare_both", "field_both"):
+            if when in ("compare_both", "field_both", "records_both"):
                 self.assertEqual(result.status, "proposed")
                 self.assertEqual(result.reader_citations, refs)
-                self.assertEqual(result.answer, "West to East, except holidays.")
+                self.assertEqual(result.answer, "West to East." if records else "West to East, except holidays.")
             else:
                 self.assertEqual(result.status, "abstained")
                 self.assertFalse(result.answer or result.reader_answer or result.answer_source
@@ -263,6 +293,15 @@ class GroupedReviewed(fixtures.Amendments):
             print("GROUPED_TOKENIZER", when, "preview", preview.input_tokens,
                   "calls", result.model_calls, "status", result.status, "chat", chat, flush=True)
         self.assertEqual(len(sent), result.model_calls)
+
+    async def test_record_lines_automatic_binding(self):
+        await self.run_grouped("records_both", bind_metadata=True, chat=True)
+
+    async def test_record_lines_missing_predecessor_citation(self):
+        await self.run_grouped("records_missing", bind_metadata=True, chat=True)
+
+    async def test_record_lines_unknown_requires_full_turn(self):
+        await self.run_grouped("records_unknown", bind_metadata=True, chat=True)
 
     async def test_field_bound_outside_packet_does_not_change_citation_policy(self):
         await self.run_grouped("irrelevant", bind_metadata=True, chat=True)
