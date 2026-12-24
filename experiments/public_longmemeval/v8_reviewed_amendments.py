@@ -233,6 +233,87 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, r
     return ((selected,),)
 
 
+
+def prepare_reviewed_research(bundle, *, contract, contract_fingerprint, bindings,
+                              fields, at, reviews, assessment=None, compare_from=None,
+                              required=()):
+    """Opt-in host bridge to the existing research ReaderAssessment.
+
+    The host supplies request-local field/instant -> fact requirement bindings
+    and independently assessed supports on this same authorized bundle. This
+    helper never invents support, search text, scope or a delivery decision.
+    A complete compile returns (premises, None); a validated gap returns
+    (None, partial_assessment). Ordinary compiler failures propagate unchanged.
+    The existing research loop must still enforce authorization, actual
+    Reader input budget, route scheduling and final delivery validation.
+    """
+    from agent_memory.retrieval.evidence_research import evidence_records
+    from agent_memory.retrieval.evidence_research_contracts import (
+        EvidenceGap, QueryContract, ReaderAssessment,
+    )
+
+    if (type(contract) is not QueryContract
+            or contract.fingerprint != contract_fingerprint
+            or contract.registered_question is not None
+            or any(r.kind not in ("fact", "temporal") for r in contract.requirements)):
+        raise ValueError("reviewed research contract mismatch")
+    try:
+        premises = compile_premises(
+            bundle, scope=contract.query.scope, fields=fields, at=at,
+            reviews=reviews, compare_from=compare_from, required=required,
+        )
+    except MissingReviewedField as missing:
+        gaps = missing.gaps
+    else:
+        return premises, None
+
+    endpoints = (_instant(at),) if compare_from is None else (
+        _instant(compare_from), _instant(at))
+    expected = {(field, t) for field in fields for t in endpoints}
+    requirements = {r.id: r for r in contract.requirements}
+    if type(bindings) is not tuple or len(bindings) != len(expected):
+        raise ValueError("complete host endpoint bindings required")
+    mapped = {}
+    used_ids = set()
+    for row in bindings:
+        if type(row) is not tuple or len(row) != 3:
+            raise ValueError("invalid host endpoint binding")
+        field, when, req_id = row
+        if type(field) is not Field or type(req_id) is not str:
+            raise ValueError("invalid host endpoint binding")
+        coord = (field, _instant(when))
+        req = requirements.get(req_id)
+        if (coord not in expected or coord in mapped or req_id in used_ids
+                or req is None or req.kind != "fact"
+                or any(route not in ("native", "semantic") for route in req.allowed_routes)):
+            raise ValueError("invalid host endpoint binding")
+        mapped[coord] = req_id
+        used_ids.add(req_id)
+
+    if type(assessment) is not ReaderAssessment or assessment.gaps:
+        raise ValueError("independent partial assessment required")
+    keys = {record.key for record in evidence_records((bundle,))}
+    support_ids = set()
+    for support in assessment.supports:
+        if (support.requirement_id not in requirements
+                or support.requirement_id in support_ids
+                or not support.evidence_keys
+                or not set(support.evidence_keys) <= keys):
+            raise ValueError("invalid independent support")
+        support_ids.add(support.requirement_id)
+
+    missing_ids = {mapped[coord] for coord in gaps}
+    if missing_ids & support_ids or not (used_ids - missing_ids) <= support_ids:
+        raise ValueError("partial support disagrees with reviewed endpoints")
+    proposed = tuple(
+        EvidenceGap(mapped[coord], requirements[mapped[coord]].allowed_routes[0])
+        for coord in gaps
+    )
+    # Do not publish a partial answer. Keep actual invocation accounting.
+    return None, replace(assessment, answer="", gaps=proposed)
+
+
+
 async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None,
                     dialogue=None, auto_dialogue=False, speaker_local=False, budget=256,
                     compare_from=None, independent_lines=False, chinese_values=(),

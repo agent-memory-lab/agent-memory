@@ -8,7 +8,7 @@ from unittest import IsolatedAsyncioTestCase
 from agent_memory import AgentMemory, MemoryScope
 from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
 from experiments.public_longmemeval.v8_reviewed_amendments import (
-    Claim, Field, MissingReviewedField, Review, compile_premises,
+    Claim, Field, MissingReviewedField, Review, compile_premises, prepare_reviewed_research,
 )
 
 
@@ -126,6 +126,57 @@ class Amendments(IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError) as error:
                 self.compare((invalid, current, new_cost, d), early, fields=(self.room, self.cost))
             self.assertNotIsInstance(error.exception, MissingReviewedField)
+
+
+    def test_research_bridge_keeps_independent_support_and_usage(self):
+        from agent_memory.domain import MemoryQuery
+        from agent_memory.retrieval.evidence_research import evidence_records
+        from agent_memory.retrieval.evidence_research_contracts import (
+            EvidenceGap, EvidenceRequirement, EvidenceUse, QueryContract, ReaderAssessment,
+        )
+        a, b, c, d = self.rows
+        early = self.at - timedelta(days=1)
+        reviews = (replace(a, claims=(Claim(self.room, end=self.at),)),
+                   replace(b, claims=(Claim(self.room, start=self.at),)),
+                   replace(c, claims=(Claim(self.cost, start=self.at),)), d)
+        bindings = ((self.room, early, "old-room"), (self.room, self.at, "new-room"),
+                    (self.cost, early, "old-cost"), (self.cost, self.at, "new-cost"))
+        contract = QueryContract(MemoryQuery(self.scope, self.question), tuple(
+            EvidenceRequirement(req_id, req_id, allowed_routes=("semantic", "native"))
+            for _, _, req_id in bindings))
+        keys = {r.source_id: r.key for r in evidence_records((self.bundle,))}
+        assessed = ReaderAssessment(
+            answer="incomplete", supports=tuple(
+                EvidenceUse(req, (keys[row.source.source_id],))
+                for req, row in (("old-room", a), ("new-room", b), ("new-cost", c))),
+            model_calls=1, input_tokens=17, output_tokens=3)
+        kwargs = dict(contract=contract, contract_fingerprint=contract.fingerprint,
+                      bindings=bindings, fields=(self.room, self.cost), at=self.at,
+                      compare_from=early, reviews=reviews, assessment=assessed)
+        def prepare(**changes):
+            return prepare_reviewed_research(self.bundle, **(kwargs | changes))
+        premises, partial = prepare()
+        self.assertIsNone(premises)
+        self.assertEqual(partial, replace(assessed, answer="", gaps=(EvidenceGap("old-cost", "semantic"),)))
+        for changes in (
+            dict(contract_fingerprint="0" * 64),
+            dict(bindings=bindings[:-1]),
+            dict(bindings=bindings[:-1] + ((self.cost, self.at, "old-room"),)),
+            dict(assessment=replace(assessed, supports=assessed.supports[:-1])),
+            dict(assessment=replace(assessed, supports=assessed.supports + (
+                EvidenceUse("old-cost", (keys[c.source.source_id],)),))),
+            dict(assessment=replace(assessed, supports=(
+                EvidenceUse("old-room", ("unknown-key",)),) + assessed.supports[1:])),
+            dict(reviews=(replace(reviews[0], scope=MemoryScope("foreign")),) + reviews[1:]),
+        ):
+            with self.assertRaises(ValueError) as error:
+                prepare(**changes)
+            self.assertNotIsInstance(error.exception, MissingReviewedField)
+        complete_reviews = reviews[:2] + (
+            replace(c, claims=(Claim(self.cost, start=early),)), d)
+        complete, partial = prepare(reviews=complete_reviews, assessment=None)
+        self.assertIsNotNone(complete)
+        self.assertIsNone(partial)
 
     def test_compare_rejects_undated_only_missing_and_reversed_times(self):
         early = self.at - timedelta(hours=1)
