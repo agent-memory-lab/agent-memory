@@ -432,12 +432,40 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
             raise PermissionError("census_receipt_unavailable")
         return entry.nonce
 
+    def _checkpoint(self, snapshot):
+        return digest(("receipt-cutover/1", self._store_binding, snapshot.genesis,
+                       tuple((e.nonce, e.request_key, e.proof) for e in snapshot.entries)))
+
+    def cutover_checkpoint(self) -> str:
+        """Pin the ordered authority history once the host has stopped writers.
+
+        Keep the result independently of both stores. It neither authenticates
+        an authority endpoint nor fences writers on the old primary.
+        """
+        snapshot = self._snapshot()
+        if self._read_authority() != (_snapshot_head(snapshot, len(snapshot.entries)), None):
+            raise PermissionError("census_receipt_unavailable")
+        return self._checkpoint(snapshot)
+
+    @classmethod
+    def open_after_cutover(cls, path, *, checkpoint: str, **kwargs):
+        """Only expose a restored receiver at the exact host-pinned cutover."""
+        if not _hex_digest(checkpoint):
+            raise PermissionError("census_receipt_unavailable")
+        receiver = cls(path, **kwargs)
+        receiver._recover(checkpoint)
+        return receiver
+
     def audit_recovery(self):
         """Explicitly reconcile a quiescent, intact local prefix, never a fork.
 
         A missing/invalid store still fails. Use a fresh instance after
         restore. Authority loss or advancement during replay fails closed.
+        Use open_after_cutover if the authority itself was restored.
         """
+        return self._recover(None)
+
+    def _recover(self, checkpoint):
         self._startup_verified = False
         with self._connect_existing("rw") as db:
             db.execute("BEGIN IMMEDIATE")
@@ -445,6 +473,8 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
                 stamp = self._verify_store(db)
                 self._audit_snapshot(db, stamp[0])
                 snapshot = self._snapshot()
+                if checkpoint is not None and self._checkpoint(snapshot) != checkpoint:
+                    raise PermissionError("census_receipt_unavailable")
                 self._verify_prefix(db, stamp, snapshot)
                 final = _snapshot_head(snapshot, len(snapshot.entries))
                 suffix = snapshot.entries[stamp[0]:]

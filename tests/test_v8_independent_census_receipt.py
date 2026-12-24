@@ -728,8 +728,8 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(await self.inbox.accept(*other), "already_accepted")
 
 
-    def _external_inbox(self, live_read=None):
-        return ExternallyAnchoredCensusReceiptInbox(
+    def _external_inbox(self, live_read=None, *, factory=ExternallyAnchoredCensusReceiptInbox):
+        return factory(
             self.home / "external-receiver.db",
             checkpoint_path=self.home / "external-checkpoint.db",
             anchor_path=self.home / "host" / "external-anchor.db",
@@ -737,6 +737,38 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
             generation="external-generation-1", live_read=live_read or self.sender.read,
             recovery_authority_id="independent-host",
             recovery_authority=_TestReceiptAuthority(self.home / "authority.db"))
+
+    async def test_cutover_checks_host_checkpoint_even_when_all_backups_agree(self):
+        from functools import partial
+
+        original = self._external_inbox()
+        original.provision_new()
+        before = original.cutover_checkpoint()
+        paths = (*original._paths, self.home / "authority.db")
+        for i, path in enumerate(paths):
+            self._backup(path, f"before-{i}")
+        self.assertEqual(await original.accept(*self.args), "accepted")
+        checkpoint = original.cutover_checkpoint()
+        self.assertNotEqual(before, checkpoint)
+        self._backup(paths[-1], "latest-authority")
+        for i, path in enumerate(paths):
+            self._backup(f"before-{i}", path)
+
+        open_restored = ExternallyAnchoredCensusReceiptInbox.open_after_cutover
+        for expected in (None, "", checkpoint):
+            with self.assertRaises(PermissionError):
+                self._external_inbox(factory=partial(open_restored, checkpoint=expected))
+        self._backup("latest-authority", paths[-1])
+        with self.assertRaises(PermissionError):
+            self._external_inbox(factory=partial(open_restored, checkpoint=before))
+        with closing(sqlite3.connect(paths[0])) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM census_receiver_receipts").fetchone(), (0,))
+        fresh = self._external_inbox(factory=partial(open_restored, checkpoint=checkpoint))
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        self.assertEqual((await fresh.read(*self.args)).count, 1)
+        await self.sender.set_route(ROUTE, allowed=False)
+        with self.assertRaises((PermissionError, ValueError)):
+            await fresh.read(*self.args)
 
     async def test_external_authority_replays_all_three_rolled_back_stores(self):
         inbox = self._external_inbox()
@@ -914,8 +946,10 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
     async def test_postgres_authority_lost_ack_rollback_replay_and_revocation(self):
         authority = self._postgres_receipt_authority()
 
-        def receiver():
-            return ExternallyAnchoredCensusReceiptInbox(
+        from functools import partial
+
+        def receiver(factory=ExternallyAnchoredCensusReceiptInbox):
+            return factory(
                 self.home / "pg-receiver.db",
                 checkpoint_path=self.home / "pg-checkpoint.db",
                 anchor_path=self.home / "host" / "pg-anchor.db",
@@ -925,6 +959,7 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
 
         inbox = receiver()
         inbox.provision_new()
+        empty = inbox.cutover_checkpoint()
         for i, path in enumerate(inbox._paths):
             self._backup(path, f"pg-before-{i}")
         append = authority.append
@@ -938,11 +973,16 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 await inbox.accept(*self.args)
         self.assertEqual(inbox._read_authority()[0][0], 1)
         self.assertEqual(receiver().audit_recovery(), 1)
+        current = inbox.cutover_checkpoint()
         for i, path in enumerate(inbox._paths):
             self._backup(f"pg-before-{i}", path)
         fresh = receiver()
         with self.assertRaises(PermissionError):
             await fresh.accept(*self.args)
+        resume = ExternallyAnchoredCensusReceiptInbox.open_after_cutover
+        with self.assertRaises(PermissionError):
+            receiver(partial(resume, checkpoint=empty))
+        fresh = receiver(partial(resume, checkpoint=current))
         self.assertEqual(fresh.audit_recovery(), 1)
         self.assertEqual(await fresh.accept(*self.args), "already_accepted")
         await self.sender.set_route(ROUTE, allowed=False)
