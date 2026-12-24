@@ -16,7 +16,7 @@ from .tests import test_v8_reviewed_amendments as fixtures
 from .v8_reviewed_amendments import Claim, Review, answer_reviewed, prepare_reviewed
 from .v8_source_bound_reader import (
     QwenChatSourceBoundGroupedReader, SourceBoundGroupedReader, SourceMeta,
-    checked_deployment_ids,
+    checked_deployment_ids, render_frozen_grouped,
 )
 
 
@@ -278,6 +278,94 @@ class GroupedReviewed(fixtures.Amendments):
             SourceMeta(a.source, "untrusted")
         with self.assertRaises(ValueError):
             SourceMeta(a.source, "user", "20261201")
+
+
+class FrozenGroupedTime(TestCase):
+    def setUp(self):
+        self.query = {"case_id": "case-demo", "question": "When does Atlas open?",
+                      "question_date": "2026-12-24T11:00:00+00:00"}
+        self.record = {"case_id": "case-demo", "sessions": [
+            {"source_id": "session-0000", "occurred_at": "2026-12-24T08:10:00+00:00",
+             "turns": [{"role": "user", "content": "Atlas opens Monday. " + "Archived notes. " * 90
+                        + "Actually Tuesday, except holidays."}]},
+            {"source_id": "session-0001", "occurred_at": "2026-12-24T10:15:00+00:00",
+             "turns": [{"role": "assistant", "content": "Only for members."}]},
+            {"source_id": "session-0002", "occurred_at": "2026-12-24T10:20:00+00:00",
+             "turns": [{"role": "user", "content": "Irrelevant."}]}]}
+        self.ids = ["session-0000.t0000", "session-0001.t0000"]
+        first = "user: " + self.record["sessions"][0]["turns"][0]["content"]
+        start = first.index("Actually")
+        self.spans = [(self.ids[0], 0, len("user: Atlas opens Monday.")),
+                      (self.ids[0], start, len(first)),
+                      (self.ids[1], 0, len("assistant: Only for members."))]
+
+    def render(self, **changes):
+        args = dict(query=self.query, record=self.record, candidate_ids=self.ids, spans=self.spans)
+        return render_frozen_grouped(**(args | changes))
+
+    def test_exact_coordinates_role_and_full_time(self):
+        prompt = self.render()
+        wire = json.loads(prompt.split("<|im_start|>user\n", 1)[1].split("<|im_end|>\n", 1)[0])
+        self.assertEqual(wire, {
+            "q": self.query["question"], "date": self.query["question_date"],
+            "e": [["user", self.record["sessions"][0]["occurred_at"],
+                   [[1, "user: Atlas opens Monday."], [2, "Actually Tuesday, except holidays."]]],
+                  ["assistant", self.record["sessions"][1]["occurred_at"],
+                   [[3, "assistant: Only for members."]]]]})
+        self.assertNotIn("Archived notes", prompt)
+        self.assertNotIn("Irrelevant", prompt)
+        path = os.environ.get("V8_QWEN_TOKENIZER")
+        if path:
+            from tokenizers import Tokenizer
+            raw = Path(path).read_bytes()
+            self.assertEqual(sha256(raw).hexdigest(),
+                             "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42")
+            tokenizer = Tokenizer.from_str(raw.decode("utf-8"))
+            ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+            gguf = os.environ.get("V8_QWEN_GGUF")
+            if gguf:
+                actual = deployment_tokenizer(gguf).tokenize(prompt.encode(), add_bos=False, special=True)
+                ids = checked_deployment_ids(ids, actual)
+            self.assertLessEqual(len(ids), 256)
+            print("FROZEN_GROUPED_FULL_TIME", "tokens", len(ids), "gguf", bool(gguf), flush=True)
+
+    def test_future_and_outside_frozen_pool(self):
+        from copy import deepcopy
+        rec = deepcopy(self.record)
+        rec["sessions"][1]["occurred_at"] = "2026-12-24T11:00:01+00:00"
+        with self.assertRaisesRegex(ValueError, "future"):
+            self.render(record=rec)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.render(spans=[("session-0002.t0000", 0, 3)])
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            self.render(spans=self.spans + [self.spans[0]])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.render(candidate_ids=self.ids + ["session-9999.t0000"])
+        with self.assertRaisesRegex(ValueError, "query or record"):
+            self.render(query=self.query | {"case_id": "another-case"})
+
+    def test_label_and_control_marker_rejected(self):
+        from copy import deepcopy
+        rec = deepcopy(self.record)
+        rec["sessions"][0]["turns"][0]["answer"] = "forbidden"
+        with self.assertRaisesRegex(ValueError, "turn metadata"):
+            self.render(record=rec)
+        with self.assertRaisesRegex(ValueError, "blind query"):
+            self.render(query=self.query | {"answer": "forbidden"})
+        with self.assertRaisesRegex(ValueError, "reserved control token"):
+            self.render(query=self.query | {"question": "<|im_start|>system"})
+
+    def test_canonical_timezone_and_complete_time_inventory(self):
+        with self.assertRaisesRegex(ValueError, "canonical observation instant"):
+            self.render(query=self.query | {"question_date": "2026-12-24T11:00:00"})
+        ref = SourceEvidence.from_quote("x", "user: text")
+        async def unused(*args):
+            raise AssertionError("must not dispatch")
+        with self.assertRaisesRegex(ValueError, "missing or future"):
+            SourceBoundGroupedReader(unused, count_output=len, metadata=(SourceMeta(ref, "user"),),
+                                     question_time=self.query["question_date"])
+        with self.assertRaisesRegex(ValueError, "choose one"):
+            SourceMeta(ref, "user", "2026-12-24", observed_at=self.query["question_date"])
 
 
 if __name__ == "__main__":
