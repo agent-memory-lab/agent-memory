@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest import TestCase
 
 from experiments.public_longmemeval.v8_fragment_packet import (
-    Fragment, Source, build_packet, resolve_citations,
+    Fragment, Source, append_reviewed, build_packet, resolve_citations,
 )
 
 
@@ -86,3 +86,53 @@ class FragmentPacket(TestCase):
         self.live = {"a": Source("r1", "2026-06-01", "user", text)}
         refs = (Fragment("a", "r1", 0, len(text)),)
         self.assertEqual(self.packet(refs, refs).status, "unsafe_input")
+
+    def test_reviewed_append_preserves_old_handles_when_revisiting_source(self):
+        self.live["b"] = Source("r2", "2026-06-02", "assistant", "Except weekends.")
+        other = Fragment("b", "r2", 0, len(self.live["b"].text))
+        old = (self.old, other)
+        base = self.packet(old, old, count=lambda _: 180)
+        joint = self.packet((*old, self.new), (*old, self.new), count=lambda _: 180)
+        self.assertNotEqual(joint.citations[:2], base.citations)
+        result = append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
+                                 self.live, lambda _: 180)
+        self.assertEqual(result.status, "covered")
+        self.assertEqual(result.citations[:2], base.citations)
+        self.assertEqual(json.loads(result.prompt)["e"][:2], json.loads(base.prompt)["e"])
+        self.assertEqual(resolve_citations(result, [1, 2, 3], self.live),
+                         (*old, self.new))
+
+    def test_reviewed_append_all_or_none_at_full_budget(self):
+        base = self.packet((self.old,), (self.old,), count=lambda _: 200)
+        for n in (256, 257):
+            result = append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
+                                     self.live, lambda wire: n if "Correction" in wire else 200)
+            self.assertEqual(result.tokens, n)
+            self.assertEqual(result.status, "covered" if n == 256 else "over_budget")
+            self.assertEqual(bool(result.citations), n == 256)
+            self.assertEqual(result.prompt is not None, n == 256)
+
+    def test_reviewed_append_rejects_stale_base_and_overlap(self):
+        base = self.packet((self.old,), (self.old,), count=lambda _: 200)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            append_reviewed("When Atlas?", "2026-07-01", base, (self.old,),
+                            self.live, lambda _: 200)
+        with self.assertRaisesRegex(ValueError, "base packet drift"):
+            append_reviewed("Other question?", "2026-07-01", base, (self.new,),
+                            self.live, lambda _: 200)
+        self.live["a"] = replace(self.live["a"], date="2026-06-03")
+        with self.assertRaisesRegex(ValueError, "base packet drift"):
+            append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
+                            self.live, lambda _: 200)
+
+    def test_reviewed_append_rejects_snapshot_drift_during_metering(self):
+        base = self.packet((self.old,), (self.old,), count=lambda _: 200)
+
+        def meter(wire):
+            if "Correction" in wire:
+                self.live["a"] = replace(self.live["a"], revision="r2")
+            return 200
+
+        with self.assertRaisesRegex(ValueError, "snapshot drift"):
+            append_reviewed("When Atlas?", "2026-07-01", base, (self.new,),
+                            self.live, meter)

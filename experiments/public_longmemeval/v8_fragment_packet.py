@@ -130,14 +130,23 @@ def build_packet(question, date, selected, required, live, count, *, cap=256):
                    and s.start <= r.start and r.end <= s.end for s in selected)
            for r in required):
         return Packet("missing_premise")
+    return _render_packet(question, date, _groups(selected), live, count, cap)
+
+
+def _groups(selected):
     groups = {}
     for ref in selected:
         groups.setdefault(ref.source, []).append(ref)
-    evidence, citations = [], []
     for refs in groups.values():
         refs.sort(key=lambda r: (r.start, r.end))
         if any(a.end > b.start for a, b in zip(refs, refs[1:])):
             raise ValueError("overlapping or duplicate fragments")
+    return tuple(groups.values())
+
+
+def _render_packet(question, date, groups, live, count, cap):
+    evidence, citations = [], []
+    for refs in groups:
         fragments = []
         for ref in refs:
             src, text = _checked(ref, live)
@@ -158,6 +167,38 @@ def build_packet(question, date, selected, required, live, count, *, cap=256):
         return Packet("over_budget", tokens=tokens)
     return Packet("covered", prompt, tokens, tuple(citations))
 
+
+
+def append_reviewed(question, date, base, additions, live, count, *, cap=256):
+    """One-shot opt-in append of an entire host-reviewed fragment bundle.
+
+    A canonical covered base retains every citation handle and exact row.
+    The added groups can revisit earlier sources without renumbering them.
+    Repeated source metadata is deliberately retained; meter the final wire.
+    No discovery, semantic approval or authority is inferred from this packet.
+    """
+    if (type(base) is not Packet or base.status != "covered" or not base.citations
+            or any(type(c) is not Citation for c in base.citations)
+            or type(additions) is not tuple or not additions
+            or len(base.citations) + len(additions) > 16):
+        raise ValueError("invalid reviewed append")
+    inventory = tuple(live.items())
+    old = tuple(c.fragment for c in base.citations)
+    if build_packet(question, date, old, old, live, count, cap=cap) != base:
+        raise ValueError("base packet drift")
+    for ref in additions:
+        _checked(ref, live)
+    _groups((*old, *additions))  # Reject overlap across both batches.
+    result = _render_packet(question, date, (*_groups(old), *_groups(additions)),
+                            live, count, cap)
+    if tuple(live.items()) != inventory:
+        raise ValueError("append snapshot drift")
+    if result.status == "covered":
+        if result.citations[:len(old)] != base.citations or count(result.prompt) != result.tokens:
+            raise ValueError("append packet drift")
+        if tuple(live.items()) != inventory:
+            raise ValueError("append snapshot drift")
+    return result
 
 def resolve_citations(packet, handles, live):
     """Resolve only the cited fragments, against a refreshed host snapshot.
