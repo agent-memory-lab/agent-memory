@@ -460,6 +460,10 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
                         if changed.rowcount != 1:
                             raise PermissionError("census_receipt_unavailable")
                 self._audit_snapshot(db, final[0])
+                if suffix:
+                    # Agreement between the replicas does not prove the restored
+                    # rows match the authority snapshot we just replayed.
+                    self._verify_prefix(db, final, snapshot)
                 if (self._verify_store(db) != final
                         or self._read_authority() != (final, None)):
                     raise PermissionError("census_receipt_unavailable")

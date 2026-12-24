@@ -776,6 +776,35 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(fresh.audit_recovery(), 1)
         self.assertEqual(await fresh.accept(*self.args), "already_accepted")
 
+    async def test_external_replay_verifies_written_proofs_before_commit(self):
+        inbox = self._external_inbox()
+        inbox.provision_new()
+        for i, path in enumerate(inbox._paths):
+            self._backup(path, f"prefix-{i}")
+        self.assertEqual(await inbox.accept(*self.args), "accepted")
+        entry, = inbox._snapshot().entries
+        wrong = "b" * 64 if entry.proof == "a" * 64 else "a" * 64
+        # A common restore transformation can leave all three local copies
+        # equal, well-formed and at the right height, with the wrong proof.
+        tables = ("census_receiver_receipts", "census_receiver_pins", "census_receiver_pins")
+        for i, (path, table) in enumerate(zip(inbox._paths, tables, strict=True)):
+            self._backup(f"prefix-{i}", path)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(f"CREATE TRIGGER rewrite AFTER INSERT ON {table} BEGIN "
+                           f"UPDATE {table} SET binding='{wrong}' WHERE request_key=NEW.request_key; END")
+        fresh = self._external_inbox()
+        with self.assertRaises(PermissionError):
+            fresh.audit_recovery()
+        for path, table in zip(fresh._paths, tables, strict=True):
+            with closing(sqlite3.connect(path)) as db, db:
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT sequence FROM census_receiver_store").fetchone(), (0,))
+                db.execute("DROP TRIGGER rewrite")
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+        self.assertEqual((await fresh.read(*self.args)).proof_sha256, entry.proof)
+
+
     async def test_external_same_header_rewrite_is_not_a_valid_prefix(self):
         inbox = self._external_inbox()
         inbox.provision_new()
