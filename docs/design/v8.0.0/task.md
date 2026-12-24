@@ -172,3 +172,7 @@ strong_fallback 原先仅保护无规则、撤销和 stop；获批准的单字�
 ### 2026-12-24 · V8-10 / R11-G · 成对合同身份修复（待 CI）
 
 原 3e84be93 的 Core/PG 均在配对测试首个合同指纹断言失败（CI 51495993838）。MemoryQuery 默认生成随机 request_id，分别构造合同会改变完整指纹。测试夹具允许复用首臂冻结合同，仍独立创建 loop、graph、Reader 记录和运行 attempt/call ID；保留原指纹相等、独立证明及全部资源/反证断言，不改变生产代码或门槛。当前修复待新 SHA CI，未测调用节省、未用模型或留出集。
+
+### 2026-12-24 · V8-03/O17 · 注册长期问题同清点配对（待 CI）
+
+复核 R11 现有 `QuestionService._proof/_generation_guard/_baseline` 与 `question_materialize`：注册问题已实现受严格连续授权/变更日志约束的 proof_reuse；开放问题 OpenProofRefresh 刻意不缓存正文和旧证明，两者不可混同。本批仅补独立全量 oracle 配对测试：真实 store 同一所有权问题、当前清点/权限/范围/快照，对谓词无关变更、连续续权、撤权再授权分别比较原优化分支和禁用优化的纯 full 计算，核对业务值/结构/反证支持摘要、当前验证清单、覆盖和安全指纹。只允许真实未修改快照的原分支发布；撤权读取拒绝，再授权重新生成。要求前两种 proof_reuse 的实际语义组计算为零、full 有正数；再授权两路均 full。记录脱敏 groups/prepare_ns 到 JUnit（仅算子时间，非端到端/P95/模型账单）；不改生产逻辑，不启动模型或使用留出。复现 python -m pytest -q tests/test_v8_question_refresh.py -k registered_proof_reuse_against_same_census_full_oracle。当前 SHA 双后端结果待验；开放问题真正 proof-only 切勿通过旧答案缓存绕开当前范围或连续授权。

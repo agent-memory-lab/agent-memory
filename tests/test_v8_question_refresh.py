@@ -156,3 +156,102 @@ def test_unproved_route_change_never_renews_content(store, damage):
             assert second["content_revision_id"] != first["content_revision_id"]
 
     asyncio.run(run())
+
+
+def test_registered_proof_reuse_against_same_census_full_oracle(store, request):
+    """Compare computation, not a bypass of the current census or publish guard.
+
+    The forced-full control is a pure evaluation of the same owned snapshot;
+    its altered optimization fields must never be published. Both paths use
+    the current source, grant, range and query coverage from the real store.
+    """
+    import json
+    from time import perf_counter_ns
+
+    from agent_memory.derived.question_model import QuestionContent, QuestionCertificate
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, key, initial = await setup(engine, scope, clock)
+            results = []
+
+            async def compare(name, expected_mode, previous_id):
+                clock[0] += timedelta(microseconds=100)
+                await svc.request("project-a:owner", actor=ACTOR, dedupe_key=name)
+                lease = await svc.queue.claim("paired-refresh", lease_seconds=30)
+                assert lease
+                snapshot = await svc.snapshot(lease.task)
+                control = {**snapshot, "delta_state": None, "previous_content": None,
+                           "generation_safe": False, "generation_until": None, "change_logs": {}}
+
+                # Alternate execution order to avoid a fixed warmup advantage.
+                arms = (("optimized", snapshot), ("full", control))
+                if len(results) % 2:
+                    arms = arms[::-1]
+                prepared, elapsed = {}, {}
+                for label, inputs in arms:
+                    start = perf_counter_ns()
+                    prepared[label] = svc.prepare(inputs)
+                    elapsed[label] = perf_counter_ns() - start
+
+                optimized, full = prepared["optimized"], prepared["full"]
+                a, b = [QuestionContent.from_payload(p["content"]) for p in (optimized, full)]
+                ac, bc = [QuestionCertificate.from_payload(p["certificate"]) for p in (optimized, full)]
+                ac.validate_content_binding(a)
+                bc.validate_content_binding(b)
+                assert a.value_digest == b.value_digest
+                assert a.structure_digest == b.structure_digest
+                assert ac.support_digest == bc.support_digest
+                assert ac.validation_manifest == bc.validation_manifest
+                assert ac.query_coverage == bc.query_coverage
+                assert ac.safety_fingerprint == bc.safety_fingerprint
+                assert ac.time_coverage.valid_until <= bc.time_coverage.valid_until
+                assert full["trace"]["compute_mode"] == "full"
+                assert not full["reused"]
+                assert full["trace"]["groups_evaluated"] == full["trace"]["groups_total"] > 0
+                assert optimized["trace"]["compute_mode"] == expected_mode
+                if expected_mode == "proof_reuse":
+                    assert optimized["reused"] and a.id == previous_id
+                    assert optimized["trace"]["groups_evaluated"] == 0
+                else:
+                    assert not optimized["reused"] and a.id != previous_id
+                    assert optimized["trace"]["groups_evaluated"] == full["trace"]["groups_evaluated"]
+
+                # Only the genuine unmodified snapshot may cross the publish boundary.
+                await svc.publish(lease.task, snapshot, optimized)
+                await svc.queue.complete(lease)
+                current = await svc.read("project-a:owner", actor=ACTOR)
+                assert current["content_revision_id"] == a.id
+                assert current["certificate_revision_id"] == ac.id
+                assert current["answer_status"] == "resolved"
+                assert current["model_calls"] == 0
+                results.append(dict(
+                    scenario=name, mode=expected_mode,
+                    optimized_groups=optimized["trace"]["groups_evaluated"],
+                    full_groups=full["trace"]["groups_evaluated"],
+                    optimized_prepare_ns=elapsed["optimized"], full_prepare_ns=elapsed["full"],
+                ))
+                return current
+
+            async with engine.repository.unit_of_work() as uow:
+                await svc.admission._save(uow, await uow.get_admission_record(scope, key))
+            disjoint = await compare("paired-disjoint", "proof_reuse", initial["content_revision_id"])
+            assert disjoint["certificate_revision_id"] != initial["certificate_revision_id"]
+
+            await grant(svc, 1)
+            renewed = await compare("paired-renew", "proof_reuse", disjoint["content_revision_id"])
+            assert renewed["certificate_revision_id"] != disjoint["certificate_revision_id"]
+
+            await grant(svc, 2, revoked=True)
+            with pytest.raises(DerivedError, match="processing_denied"):
+                await svc.read("project-a:owner", actor=ACTOR)
+            await grant(svc, 3)
+            await compare("paired-regrant", "full", renewed["content_revision_id"])
+
+            # Keep sanitized counters in the JUnit archive. These are pure
+            # operator times, not end-to-end, real-model or billing measurements.
+            request.node.user_properties.append((
+                "registered_refresh_pair", json.dumps(results, sort_keys=True)
+            ))
+
+    asyncio.run(run())
