@@ -133,3 +133,11 @@
 将只计原文的诊断接到 v8_locked_probe。仅针对已被完整模板拦截的计划，独立计算锁定区间换行拼接后的 Token 数，不允许以此缩短、发送或改变计划。只输出汇总数量。可选回调默认关闭，回退不影响选证。补登此前 5 个片段实验测试文件的 Git blob。
 
 按前述固定版本重跑 50 题 BM25，固定与补充两组各有 26 个超限，其中 13 个只计原文即超限，锁定补充坐标摘要和 5138 个可用输入 Token 不变。执行 python -m pytest -o addopts= -q experiments/public_longmemeval/tests/test_v8_{locked_refill,compact_selection,fragment_packet,grouped_meter_replay,windowed_fragment_packet,fragment_obligations_probe,fragment_transport_probe}.py tests/test_architecture.py，153 通过。单独编码原文受分词边界影响，不是理论下界。
+
+### 2026-12-24 · V8-26 · 固定有序池的锁定补充与分离计分
+
+[原分钟编码运行 51571886015](https://github.com/agent-memory-lab/agent-memory/actions/runs/51571886015) 已成功，200 行旧列逐项一致。三路原有 55/149→67/149（BM25 20→22、E5 17→24、RRF 18→21），新增 12 份，0 退化，无记忆 50→50。原 23 题中 3 题至少一臂新增，20 题仍三路超限。[增退与用量明细](https://github.com/agent-memory-lab/agent-memory/pull/81#issuecomment-8032149394)。仅计量，无问答正确率。
+
+新一轮要检验来源锁定后补充是否实际增加完整标注轮次。复用原有只读工作流，一个候选池内对照原生、分钟、可逆择短、锁定补充。旧运行已清理候选，重建后有序 Top-8 SHA256 必须与 51571886015 相同。强制包与实际送入 Reader 的编号、原文区间和时间绑定。无标签选择进程只将计数和坐标写入 runner 的私有临时路径，冻结摘要后另一个进程才取得原始公开数据，仅匹配固定 50 个开发 ID 的标注轮，非开发题不参与计分。按 44 题、79 轮核验分母。超限不计交付，不推断语义支持、回答或拒答。输出匿名计数，无生成和预测上传，结束清除临时文件。未改变默认路径。回退本次工作流、计分模块和可选冻结参数可恢复原计量。
+
+复现见 v8-grouped-meter-replay.yml。固定 #71 428cac4f、#79 41871cf6、ee526a6e 的 Python 3.13 环境，python -W error -m unittest experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,grouped_meter_replay} 共 24 通过。当前分支相关八个实验文件与架构共 157 通过。云端单臂用新增 pair 计量及独立计分函数复核 BM25，四方案依次可发 20/22/23/23，完整标注轮 7/7/7/9，整题齐 3/3/3/4，完整输入合计 4360/4510/4610/5138。新四路与独立语义 QA 待验证。

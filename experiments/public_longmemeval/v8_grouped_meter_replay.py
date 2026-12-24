@@ -125,7 +125,7 @@ def same_required_sources(premises, required):
     return fixed == required
 
 
-def compact_metrics(query, record, ids, spans, source, bundle, trace, kind, count):
+def compact_metrics(query, record, ids, spans, source, bundle, trace, kind, count, locked=None):
     from .v8_fragment_packet import Source, Fragment, build_packet
     from .v8_compact_selection import select_compact
     from agent_memory.retrieval.minimum_evidence import minimum_evidence
@@ -152,6 +152,19 @@ def compact_metrics(query, record, ids, spans, source, bundle, trace, kind, coun
     minute = count(minute_packet(render, q, date, spans, live))
     if type(minute) is not int or minute <= 0:
         raise ValueError("invalid minute packet count")
+    if locked is not None:
+        from .v8_locked_refill import reprice_native
+
+        fixed, refill = reprice_native(q, date, bundle, {k: live[k] for k in ids}, render, count)
+        if (not fixed or not refill or (fixed.prompt and fixed.refs != refs)
+                or refill.refs[:len(fixed.refs)] != fixed.refs):
+            raise ValueError("locked replay mismatch")
+
+        def coordinates(parts):
+            return [[r.source, r.start, r.end, len(live[r.source].text)] for r in parts]
+        # Blocked coordinates are private audit inputs only, never scored as sent.
+        locked.update(fixed=coordinates(refs), refill=coordinates(refill.refs or refs),
+                      costs=[None, minute, fixed.tokens, refill.tokens])
     compact = build_packet(q, date, refs, refs, live, complete)
     result = {"minute": minute, "compact": compact.tokens, "compact_status": compact.status,
               "joint_status": "not_attempted", "joint_tokens": None, "joint_spans": None}
@@ -175,7 +188,7 @@ def compact_metrics(query, record, ids, spans, source, bundle, trace, kind, coun
     return {**result, "joint_status": joint.status}
 
 
-async def pair(query, record, ids, count):
+async def pair(query, record, ids, count, *, locked=None):
     from . import v8_native_e5_causal_qa as causal
     from .v8_reader_delivery import turns, seed, CANDIDATE_LIMITS
     from .v8_source_bound_reader import render_frozen_grouped
@@ -228,7 +241,9 @@ async def pair(query, record, ids, count):
             if type(grouped) is not int or grouped <= 0:
                 raise ValueError("grouped meter drift")
             metrics = compact_metrics(query, record, ids, spans, source, bundle,
-                                      trace, kind, count)
+                                      trace, kind, count, locked)
+            if locked is not None:
+                locked["costs"][0] = old
             return {"plan": kind, "branch": trace.get("branch"), "status": packet.status,
                     "old": old, "grouped": grouped, "spans": len(spans), **metrics}
 
@@ -267,7 +282,7 @@ def summarize(rows):
             "reader_model_calls": 0}
 
 
-async def main(prepared, candidate_file, digest, tokenizer_file):
+async def main(prepared, candidate_file, digest, tokenizer_file, frozen_output=None):
     from tokenizers import Tokenizer
     from . import v8_native_e5_causal_qa as causal
     from .v8_budget_audit import pools
@@ -275,6 +290,11 @@ async def main(prepared, candidate_file, digest, tokenizer_file):
     prepared, candidate_file = Path(prepared), Path(candidate_file)
     artifact, cases = causal.validate_retrieval(prepared, candidate_file, digest)
     pool_digest = pools(prepared, artifact)
+    frozen = {}
+    if frozen_output is not None:
+        from .v8_locked_score import POOL
+        if pool_digest != POOL or Path(frozen_output).exists():
+            raise ValueError("changed ordered pool or existing output")
     tokenizer = Tokenizer.from_file(tokenizer_file)
 
     def count(text):
@@ -282,20 +302,32 @@ async def main(prepared, candidate_file, digest, tokenizer_file):
 
     rows = {arm: [] for arm in causal.ARMS}
     for (query, record), candidate in zip(cases, artifact["rows"], strict=True):
+        arms = {}
         for arm in causal.ARMS:
+            locked = {} if frozen_output is not None else None
             if arm == "no_memory":
                 n = count(causal.render(query["question"], query["question_date"], [],
                                         no_memory=True))
                 item = {"plan": "no_memory_control", "old": n, "grouped": n, "minute": n, "compact": n, "joint_status": "not_attempted"}
+                if locked is not None:
+                    locked.update(fixed=[], refill=[], costs=[n] * 4)
             else:
-                item = await pair(query, record, candidate["arms"]["8"][arm], count)
+                item = await pair(query, record, candidate["arms"]["8"][arm], count, locked=locked)
+            arms[arm] = locked
             rows[arm].append(item)
             print("PAIR_METER", json.dumps({"case_id": query["case_id"], "arm": arm, **item}),
                   flush=True)
+        frozen[query["case_id"]] = arms
     if any(len(arm_rows) != 50 for arm_rows in rows.values()):
         raise ValueError("incomplete paired cohort")
     if pools(prepared, artifact) != pool_digest:
         raise ValueError("ordered pool drift")
+    if frozen_output is not None:
+        payload = json.dumps({"pool": pool_digest, "rows": frozen},
+                             sort_keys=True, separators=(",", ":")).encode()
+        with Path(frozen_output).open("xb") as handle:
+            handle.write(payload)
+        print("LOCKED_FROZEN", sha256(payload).hexdigest())
     print("PAIR_METER_SUMMARY", json.dumps({"ordered_pool_sha256": pool_digest,
           "candidate_file_sha256": digest, "meter": "pinned-hf-not-gguf",
           "arms": {arm: summarize(arm_rows) for arm, arm_rows in rows.items()}}), flush=True)

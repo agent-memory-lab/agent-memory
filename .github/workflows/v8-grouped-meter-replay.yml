@@ -55,7 +55,9 @@ jobs:
           cp semantic-work/experiments/public_longmemeval/v8_native_e5_{depth,causal_qa}.py native-work/experiments/public_longmemeval/
           cp semantic-work/experiments/public_longmemeval/v8_{budget_audit,source_bound_reader}.py native-work/experiments/public_longmemeval/
           cp experiments/public_longmemeval/v8_{grouped_meter_replay,compact_selection,fragment_packet}.py native-work/experiments/public_longmemeval/
-          cp experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py native-work/experiments/public_longmemeval/tests/
+          cp experiments/public_longmemeval/v8_{locked_refill,locked_score}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/tests/test_v8_{grouped_meter_replay,locked_refill,locked_score}.py native-work/experiments/public_longmemeval/tests/
+          (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score})
           (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_grouped_meter_replay)
       - name: Prepare frozen blind development projection and public CPU embeddings
         working-directory: semantic-work
@@ -83,14 +85,25 @@ jobs:
           digest=$(sha256sum "$RUNNER_TEMP/candidates-meter.json" | cut -d' ' -f1)
           echo "$digest" > "$RUNNER_TEMP/candidates-meter.sha"
           python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$digest"
-      - name: Measure three complete renderers and bounded joint selection
+      - name: Freeze native and locked coordinates before scoring
         working-directory: native-work
         run: |
           set -euo pipefail
           umask 077
-          python -W error -m experiments.public_longmemeval.v8_grouped_meter_replay "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$(cat "$RUNNER_TEMP/candidates-meter.sha")" "$RUNNER_TEMP/qwen-meter-tokenizer.json"
+          python -W error -m experiments.public_longmemeval.v8_grouped_meter_replay "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$(cat "$RUNNER_TEMP/candidates-meter.sha")" "$RUNNER_TEMP/qwen-meter-tokenizer.json" "$RUNNER_TEMP/locked-coordinates.json"
+          sha256sum "$RUNNER_TEMP/locked-coordinates.json" | cut -d' ' -f1 > "$RUNNER_TEMP/locked-coordinates.sha"
+      - name: Score frozen development turn coverage in a separate process
+        working-directory: native-work
+        run: |
+          set -euo pipefail
+          umask 077
+          digest=$(cat "$RUNNER_TEMP/locked-coordinates.sha")
+          python -m experiments.public_longmemeval.download_full
+          python -W error -m experiments.public_longmemeval.v8_locked_score "$RUNNER_TEMP/locked-coordinates.json" "$digest" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
       - name: Remove private temporary inputs and candidates
         if: always()
         run: |
+          rm -f "$RUNNER_TEMP/locked-coordinates.json" "$RUNNER_TEMP/locked-coordinates.sha"
+          rm -f native-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.{json,download} semantic-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.download
           rm -rf "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/e5-meter"
           rm -f "$RUNNER_TEMP/candidates-meter.json" "$RUNNER_TEMP/candidates-meter.sha" "$RUNNER_TEMP/qwen-meter-tokenizer.json" semantic-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json
