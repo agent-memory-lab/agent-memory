@@ -7,7 +7,9 @@ from unittest import IsolatedAsyncioTestCase
 
 from agent_memory import AgentMemory, MemoryScope
 from agent_memory.retrieval.evidence import SourceEvidence, SourceSpan
-from experiments.public_longmemeval.v8_reviewed_amendments import Claim, Field, Review, compile_premises
+from experiments.public_longmemeval.v8_reviewed_amendments import (
+    Claim, Field, MissingReviewedField, Review, compile_premises,
+)
 
 
 class Amendments(IsolatedAsyncioTestCase):
@@ -108,6 +110,22 @@ class Amendments(IsolatedAsyncioTestCase):
         new_cost = replace(c, claims=(Claim(self.cost, start=self.at),))
         with self.assertRaisesRegex(ValueError, "missing reviewed"):
             self.compare((prior, current, new_cost, d), early, fields=(self.room, self.cost))
+
+    def test_validated_gap_is_typed_but_invalid_inventory_is_not(self):
+        a, b, c, d = self.rows
+        early = self.at - timedelta(days=1)
+        prior = replace(a, claims=(Claim(self.room, end=self.at),))
+        current = replace(b, claims=(Claim(self.room, start=self.at),))
+        new_cost = replace(c, claims=(Claim(self.cost, start=self.at),))
+        with self.assertRaises(MissingReviewedField) as gap:
+            self.compare((prior, current, new_cost, d), early, fields=(self.room, self.cost))
+        self.assertEqual(gap.exception.gaps, ((self.cost, early),))
+        self.assertIsInstance(gap.exception, ValueError)
+        for invalid in (replace(prior, scope=MemoryScope("foreign")),
+                        replace(prior, source=replace(prior.source, revision="0" * 64))):
+            with self.assertRaises(ValueError) as error:
+                self.compare((invalid, current, new_cost, d), early, fields=(self.room, self.cost))
+            self.assertNotIsInstance(error.exception, MissingReviewedField)
 
     def test_compare_rejects_undated_only_missing_and_reversed_times(self):
         early = self.at - timedelta(hours=1)

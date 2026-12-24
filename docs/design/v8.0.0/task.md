@@ -192,3 +192,7 @@ CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8�
 原先按查询字段筛选时，宿主无法额外指定一段必须交付的跨字段反证。新增可选 required 元组，按当次授权快照核验来源、修订、长度和坐标。锁定的审阅片段连带同一来源同字段的其他版本与限定，并递归保留来源依赖。锁整轮或遇到未审阅的间隙就保留整轮，不完整审阅仍退回全池。不能用强制项充当缺失字段的有效期证明。原生区间并集与完整输入共同计量，超 256 不调用，缺少必要引用时清空提案并保留调用回执。默认为空，不改变未指定锁定的调用。
 
 固定 native-work #71 428cac4f。两项新编译用例先失败，修复后按 v8-reviewed-grouped.yml 的 PYTHONPATH 与固定 Qwen 分词器执行 python -W error -m unittest experiments.public_longmemeval.tests.test_v8_reviewed_amendments experiments.public_longmemeval.v8_reviewed_grouped_probe，合计 59 通过（含继承用例）。未加载分词器时另跑两个新增调用链反例通过。含跨字段反证、前序依赖、限定、过期版本、长度漂移、间隙及缺引。长样例完整输入 511→128 Token，显式锁回长字段则拦截且 0 调用。调用使用模拟传输，未生成回答。此为功能验证，角色域试验须独立验收，不能通过撤掉必要锁来回退。恢复旧调用方时关闭试验并保留原完整审阅。
+
+### V8-26 / V8-03 · 已审核证据缺口接口（待验证）
+
+在有效且非空的候选清单内，主体/属性及业务时间的审核支持缺失时，`MissingReviewedField` 返回有序的宿主请求字段和 UTC 时间对，继承 `ValueError` 保持既有拒绝行为。它不代表事实不存在、不授权补查；外域、失效来源、重复清单仍按原校验失败。补查动作和完整预算守卫尚未接入。新增真实 SQLite 候选回归区分缺端点与外域/陈旧清单。复现：`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`（native-work 固定 #71 的 428cac4f）。本提交尚未验证，不改默认路径，无付费推理及留出输入。

@@ -32,6 +32,19 @@ class Field:
                 raise ValueError("canonical host identifiers required")
 
 
+class MissingReviewedField(ValueError):
+    """Validated inventory lacks reviewed support for requested field/time pairs.
+
+    This is not proof of absence. Only host-requested fields and normalized
+    business instants are exposed; the caller must authorize any new lookup.
+    Other validation failures must not be interpreted as a search gap.
+    """
+
+    def __init__(self, gaps: tuple[tuple[Field, datetime], ...]):
+        super().__init__("missing reviewed field")
+        self.gaps = gaps
+
+
 @dataclass(frozen=True, slots=True)
 class Claim:
     field: Field
@@ -186,8 +199,9 @@ def compile_premises(bundle, *, scope, fields, at, reviews, compare_from=None, r
             if compare_from is not None and claim.start is None and claim.end is None:
                 continue
             covered.update((claim.field, t) for t in endpoints if claim.active(t))
-    if covered != {(field, t) for field in fields for t in endpoints}:
-        raise ValueError("missing reviewed field")
+    gaps = tuple((field, t) for field in fields for t in endpoints if (field, t) not in covered)
+    if gaps:
+        raise MissingReviewedField(gaps)
     pending = list(keep)
     while pending:
         ref = pending.pop()
