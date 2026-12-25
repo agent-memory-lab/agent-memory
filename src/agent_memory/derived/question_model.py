@@ -8,6 +8,7 @@ The strict v1 wire format is deliberately separate from legacy facet/page receip
 
 import json
 import math
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -73,12 +74,11 @@ def _name(value):
     return value
 
 
+_SHA256 = re.compile("[0-9a-f]{64}")
+
+
 def _sha(value):
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(c not in "0123456789abcdef" for c in value)
-    ):
+    if type(value) is not str or not _SHA256.fullmatch(value):
         _fail("invalid_question_digest")
     return value
 
@@ -686,9 +686,25 @@ class InputReference(_Contract):
         _name(self.revision)
         _sha(self.sha256)
 
+    def payload(self):
+        # These five fields are strictly validated strings. No object graph
+        # or JSON round trip is required to export a fresh mutable mapping.
+        return {
+            "kind": self.kind,
+            "id": self.id,
+            "revision": self.revision,
+            "sha256": self.sha256,
+            "schema": self.schema,
+        }
+
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(payload)
+        # Manifest rows contain no nested values. The constructor enforces
+        # exact str on each field, including schema and the complete digest.
+        _keys(payload, {"kind", "id", "revision", "sha256", "schema"})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        return cls(**payload)
 
 
 @dataclass(frozen=True)
@@ -715,13 +731,27 @@ class InputManifest(_Contract):
             _fail("duplicate_question_input")
         # Ordering is retained: model input order can affect the generated content.
 
+    def payload(self):
+        return {
+            "inputs": [item.payload() for item in self.inputs],
+            "snapshot_token": self.snapshot_token,
+            "algorithm_version": self.algorithm_version,
+            "schema": self.schema,
+        }
+
     @property
     def fingerprint(self):
         return digest(self.payload())
 
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(payload, inputs=_sequence(InputReference.from_payload))
+        _keys(payload, {"schema", "snapshot_token", "algorithm_version", "inputs"})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        return cls(**{
+            **payload,
+            "inputs": _sequence(InputReference.from_payload)(payload["inputs"]),
+        })
 
 
 @dataclass(frozen=True)
@@ -842,8 +872,11 @@ class _WireStructure:
     raw: dict
 
 
-def _freeze_wire(value, depth=0):
+def _freeze_wire(value, depth=0, names=None):
     """Validate, own and project once. The mutable projection never escapes."""
+    if names is None:
+        # Repeated row/qualification keys need NFC checks only once per decode.
+        names = set()
     if depth > 16:
         _fail("question_value_capacity")
     kind = type(value)
@@ -854,19 +887,24 @@ def _freeze_wire(value, depth=0):
         if any(type(key) is not str for key in value):
             _fail("invalid_question_json_type")
         for key in sorted(value):
-            _name(key)
-            frozen[key], wire[key] = _freeze_wire(value[key], depth + 1)
+            if key not in names:
+                names.add(_name(key))
+            frozen[key], wire[key] = _freeze_wire(value[key], depth + 1, names)
         return MappingProxyType(frozen), wire
     if kind is list:
         if len(value) > 4096:
             _fail("question_value_capacity")
         items, wire = [], []
         for child in value:
-            item, projected = _freeze_wire(child, depth + 1)
+            item, projected = _freeze_wire(child, depth + 1, names)
             items.append(item)
             wire.append(projected)
         return tuple(items), wire
-    if value is not None and kind not in (str, bool, int, float):
+    if value is None or kind is bool:
+        return value, value
+    if kind is str and value.isascii() and len(value) <= 65536:
+        return value, value
+    if kind not in (str, int, float):
         _fail("invalid_question_json_type")
     if kind is float and not math.isfinite(value):
         _fail("invalid_question_json_type")
@@ -975,7 +1013,11 @@ class QuestionContent(_Contract):
         _keys(payload, {field.name for field in fields(cls)})
         if any(type(key) is not str for key in payload):
             _fail("invalid_question_json_type")
-        _wire_shape({key: value for key, value in payload.items() if key != "structure"})
+        # The instance, manifest and structure have strict decoders below.
+        # Avoid rescanning every reference as generic JSON here as well.
+        for key, value in payload.items():
+            if key not in {"instance", "generation_manifest", "structure"}:
+                _wire_shape(value, 1)
         return cls(**{
             **payload,
             "instance": QuestionInstance.from_payload(payload["instance"]),
@@ -1036,10 +1078,12 @@ class QuestionCertificate(_Contract):
             or any(type(item) is not InputReference for item in self.support)
         ):
             _fail("invalid_question_support")
-        keys = [digest(item.payload()) for item in self.support]
-        if len(set(keys)) != len(keys) or not set(keys) <= {
-            digest(item.payload()) for item in self.validation_manifest.inputs
-        }:
+        # Both sides contain only exact, immutable InputReference instances.
+        # Compare all five fields, not just the three-part input identity.
+        checked = set(self.support)
+        if len(checked) != len(self.support) or not checked.issubset(
+            self.validation_manifest.inputs
+        ):
             _fail("question_support_not_validated")
         _integer(self.safety_epoch)
         _name(self.validation_algorithm_version)
@@ -1084,9 +1128,13 @@ class QuestionCertificate(_Contract):
             )
         )
 
+    @staticmethod
+    def _wire_id(payload):
+        return "question-certificate:" + digest(payload)
+
     @property
     def id(self):
-        return "question-certificate:" + digest(self.payload())
+        return self._wire_id(self.payload())
 
     @classmethod
     def from_payload(cls, payload):

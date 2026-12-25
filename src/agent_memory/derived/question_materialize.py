@@ -307,11 +307,12 @@ def materialize(contract, snapshot, *, _previous=None):
     )
     certificate.validate_content_binding(content)
     body = prior if content is _previous else content.payload()
+    proof = certificate.payload()
     payload = {
         "content": body,
         "content_id": content_id,
-        "certificate": certificate.payload(),
-        "certificate_id": certificate.id,
+        "certificate": proof,
+        "certificate_id": certificate._wire_id(proof),
         "next_transition_at": until.isoformat(),
         "result_metadata": result_metadata,
         "delta_state": delta_state,

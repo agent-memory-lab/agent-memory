@@ -557,17 +557,6 @@ class QuestionService:
             _fail("question_registration_changed")
         return min(boundaries).isoformat() if boundaries else None
 
-    async def _cached_body(self, uow, kind, key, *, guard):
-        """Every cached body crosses its own current-control boundary.
-
-        A prior successful guard cannot authorize another body after an awaited
-        read advances the clock or changes host context/registration.
-        """
-        await guard()
-        body = await uow.derived_get(self.scope, kind, key)
-        await guard()
-        return body
-
     async def _baseline(self, uow, definition, proof, *, expected_head=None):
         header = (
             await uow.derived_get(self.scope, "question_head", definition["facet_id"])
@@ -585,6 +574,12 @@ class QuestionService:
         if not header:
             return empty
         _checked(header, "question-head-proof/1")
+
+        async def guard():
+            return await self._generation_guard(
+                uow, definition, header.get("generation_proof"), last_proof=header["proof"]
+            )
+
         try:
             now = instant(self.clock())
             expired = now >= datetime.fromisoformat(header["next_transition_at"])
@@ -596,25 +591,21 @@ class QuestionService:
                 check_time(header, now)
             if header["proof"]["authority_sha256"] != proof["authority_sha256"]:
                 return empty
-            generation_until = await self._generation_guard(
-                uow, definition, header.get("generation_proof"), last_proof=header["proof"]
-            )
+            generation_until = await guard()
         except DerivedError:
             # Independent full generation may still use the current authorized
             # census. Do not load old body/state to discover that it is unsafe.
             return empty
 
-        async def guard():
-            return await self._generation_guard(
-                uow, definition, header["generation_proof"], last_proof=header["proof"]
-            )
-
-        content = await self._cached_body(
-            uow, "question_content", header["head"]["content_revision_id"], guard=guard
+        # The successful continuity guard above also authorizes the first
+        # read. Between consecutive awaits a single fresh guard protects both
+        # boundaries. Never carry that decision across another body read.
+        content = await uow.derived_get(
+            self.scope, "question_content", header["head"]["content_revision_id"]
         )
-        state = await self._cached_body(
-            uow, "question_delta_state", definition["facet_id"], guard=guard
-        )
+        await guard()
+        state = await uow.derived_get(self.scope, "question_delta_state", definition["facet_id"])
+        await guard()
         if digest(content) != header["content_sha256"]:
             _fail("question_content_changed")
         if state is not None and digest(state) != header.get("delta_state_sha256"):
@@ -1066,11 +1057,19 @@ class QuestionService:
             _fail("question_content_capacity")
         if len(await uow.derived_records(self.scope, "question_certificate")) >= 4096:
             _fail("question_certificate_capacity")
+        # Use only the strictly decoded, independently validated projections
+        # in this publication. Seal them before passing either to the backend.
+        body = content.payload()
+        proof_body = certificate.payload()
+        content_id = content.id
+        certificate_id = certificate._wire_id(proof_body)
+        content_sha256 = digest(body)
+        certificate_sha256 = digest(proof_body)
         head = QuestionHead(
             content.instance.id,
             self.scope,
-            content.id,
-            certificate.id,
+            content_id,
+            certificate_id,
             content.instance.definition.semantic_fingerprint,
             content.instance.definition.generation,
             epoch,
@@ -1100,8 +1099,8 @@ class QuestionService:
             )
         edges.update(("support", ref.kind + ":" + ref.id) for ref in certificate.support)
         for kind, key, value in (
-            ("question_content", content.id, content.payload()),
-            ("question_certificate", certificate.id, certificate.payload()),
+            ("question_content", content_id, body),
+            ("question_certificate", certificate_id, proof_body),
         ):
             if kind != "question_content" or not prepared["reused"]:
                 await uow.derived_put(self.scope, kind, key, value)
@@ -1113,8 +1112,8 @@ class QuestionService:
                 head=head.payload(),
                 proof=proof,
                 unit=job["unit"],
-                content_sha256=digest(content.payload()),
-                certificate_sha256=digest(certificate.payload()),
+                content_sha256=content_sha256,
+                certificate_sha256=certificate_sha256,
                 generation_manifest_sha256=content.generation_manifest_digest,
                 generation_manifest=content.generation_manifest.payload(),
                 generation_proof=prepared["generation_proof"],
@@ -1138,18 +1137,18 @@ class QuestionService:
         await uow.derived_put(self.scope, "definition", definition["facet_id"], definition)
         outcome = "noop" if prepared["reused"] else "applied"
         token = "derived-commit:" + digest(
-            [self.scope.partition_key(), job["unit"], content.id, outcome]
+            [self.scope.partition_key(), job["unit"], content_id, outcome]
         )
         job.update(
             status="completed",
             outcome=outcome,
             no_outputs=False,
-            revision_id=content.id,
+            revision_id=content_id,
             commit_token=token,
             completed_at=now.isoformat(),
-            certificate_revision_id=certificate.id,
-            certificate_sha256=digest(certificate.payload()),
-            content_sha256=digest(content.payload()),
+            certificate_revision_id=certificate_id,
+            certificate_sha256=certificate_sha256,
+            content_sha256=content_sha256,
         )
         await uow.derived_put(self.scope, "job", job["id"], job)
         from ..operations.refresh_demand import publish_coverage
@@ -1201,8 +1200,8 @@ class QuestionService:
         return dict(
             outcome=outcome,
             no_outputs=False,
-            revision_id=content.id,
-            certificate_revision_id=certificate.id,
+            revision_id=content_id,
+            certificate_revision_id=certificate_id,
             commit_token=token,
         )
 
@@ -1280,19 +1279,19 @@ class QuestionService:
         header = await uow.derived_get(self.scope, "question_head", definition["facet_id"])
         if header is None:
             _fail("question_view_unavailable")
-        head = await self._guard(uow, definition, header, actor=actor, shared=shared)
-
-        # No answer body is loaded until complete original-generation and
-        # current-census metadata, source ACL, context and time checks pass.
+        # Keep a fresh guard before and after each protected read. With no
+        # intervening work, the post-content guard is also the pre-certificate
+        # guard. A changed grant, head or clock still stops the second read.
         async def guard():
             return await self._guard(uow, definition, header, actor=actor, shared=shared)
 
-        body = await self._cached_body(
-            uow, "question_content", head.content_revision_id, guard=guard
+        head = await guard()
+        body = await uow.derived_get(self.scope, "question_content", head.content_revision_id)
+        await guard()
+        cert = await uow.derived_get(
+            self.scope, "question_certificate", head.certificate_revision_id
         )
-        cert = await self._cached_body(
-            uow, "question_certificate", head.certificate_revision_id, guard=guard
-        )
+        await guard()
         if digest(body) != header["content_sha256"] or digest(cert) != header["certificate_sha256"]:
             _fail("question_content_changed")
         content, certificate = (
@@ -1322,7 +1321,7 @@ class QuestionService:
         demand = await uow.derived_get(self.scope, "refresh_demand", demand_id)
         result["refresh_status"] = refresh_state((demand or {}).get("status"))
         budget(result, content.instance.definition.max_output_bytes)
-        await self._guard(uow, definition, header, actor=actor, shared=shared)
+        await guard()
         from ..operations.refresh_demand import observed_clock, record_guarded_read
 
         if record_usage:

@@ -197,6 +197,8 @@ def test_registered_proof_reuse_against_same_census_full_oracle(store, request):
                 optimized, full = prepared["optimized"], prepared["full"]
                 a, b = [QuestionContent.from_payload(p["content"]) for p in (optimized, full)]
                 ac, bc = [QuestionCertificate.from_payload(p["certificate"]) for p in (optimized, full)]
+                assert ac.id == optimized["certificate_id"]
+                assert bc.id == full["certificate_id"]
                 ac.validate_content_binding(a)
                 bc.validate_content_binding(b)
                 assert a.value_digest == b.value_digest
@@ -257,19 +259,8 @@ def test_registered_proof_reuse_against_same_census_full_oracle(store, request):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("risk_count", [4, 16])
-def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, risk_count):
-    """Paired operator measurements with independent real admitted risk groups.
-
-    Never publish the forced-full oracle. No timing threshold in CI: record
-    repeated paired measurements, and require semantic/safety equivalence.
-    """
-    import json
+async def _risk_census(engine, scope, clock, monkeypatch, risk_count):
     from dataclasses import replace
-    from statistics import median
-    from time import perf_counter_ns
-
-    from agent_memory.derived.question_model import QuestionContent, QuestionCertificate
 
     subjects = tuple(f"risk-{i}" for i in range(risk_count))
     monkeypatch.setattr(project, "AUTHORITY", replace(
@@ -278,27 +269,44 @@ def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, 
         project.ProjectMembership("bind-" + subject, "registry/1", "project-a", subject)
         for subject in subjects))
 
+    svc = runtime(engine, scope, clock)
+    status = await project.stage(svc.admission, scope, identity="status",
+                                 predicate="project.status", value="active")
+    await project.qualify(svc.admission, *status)
+    for subject in subjects:
+        for predicate, value in (("risk.label", subject), ("risk.state", "open")):
+            item = await project.stage(
+                svc.admission, scope, identity=subject + "-" + predicate,
+                subject=subject, membership="bind-" + subject,
+                predicate=predicate, value=value,
+            )
+            await project.qualify(svc.admission, *item)
+    return svc, status[2]
+
+
+@pytest.mark.parametrize("risk_count", [4, 16])
+def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, risk_count):
+    """Paired operator measurements with independent real admitted risk groups.
+
+    Never publish the forced-full oracle. No timing threshold in CI: record
+    repeated paired measurements, and require semantic/safety equivalence.
+    """
+    import json
+    from statistics import median
+    from time import perf_counter_ns
+
+    from agent_memory.derived.question_model import QuestionContent, QuestionCertificate
+
     async def run():
         async with store() as (engine, _, scope, clock):
-            svc = runtime(engine, scope, clock)
-            status = await project.stage(svc.admission, scope, identity="status",
-                                         predicate="project.status", value="active")
-            await project.qualify(svc.admission, *status)
-            for subject in subjects:
-                for predicate, value in (("risk.label", subject), ("risk.state", "open")):
-                    item = await project.stage(
-                        svc.admission, scope, identity=subject + "-" + predicate,
-                        subject=subject, membership="bind-" + subject,
-                        predicate=predicate, value=value,
-                    )
-                    await project.qualify(svc.admission, *item)
+            svc, status_id = await _risk_census(engine, scope, clock, monkeypatch, risk_count)
             await register(svc, "risks")
             initial = await fresh(svc, clock, "risks")
             assert initial["answer_status"] == "resolved"
             assert len(initial["result"]["rows"]) == risk_count
 
             async with engine.repository.unit_of_work() as uow:
-                await svc.admission._save(uow, await uow.get_admission_record(scope, status[2]))
+                await svc.admission._save(uow, await uow.get_admission_record(scope, status_id))
             clock[0] += timedelta(microseconds=100)
             await svc.request("project-a:risks", actor=ACTOR, dedupe_key="scaled-disjoint")
             lease = await svc.queue.claim("scaled-pair", lease_seconds=30)
@@ -320,6 +328,8 @@ def test_registered_proof_reuse_scaled_real_census(store, monkeypatch, request, 
                 optimized, full = prepared["optimized"], prepared["full"]
                 a, b = [QuestionContent.from_payload(p["content"]) for p in (optimized, full)]
                 ac, bc = [QuestionCertificate.from_payload(p["certificate"]) for p in (optimized, full)]
+                assert ac.id == optimized["certificate_id"]
+                assert bc.id == full["certificate_id"]
                 ac.validate_content_binding(a)
                 bc.validate_content_binding(b)
                 assert a.value_digest == b.value_digest
@@ -558,5 +568,236 @@ def test_unusable_baseline_does_not_require_valid_prior_content(store):
                 else:
                     prior["structure"]["broken"] = ["\ud800"]
                 assert svc.prepare(damaged) == intact
+
+    asyncio.run(run())
+
+
+def test_refresh_manifest_preserves_wire_order_identity_and_strict_membership():
+    from dataclasses import replace
+
+    from test_question_model_v7 import OTHER_SHA, certificate, manifest
+
+    from agent_memory.derived.question_model import InputManifest, QuestionCertificate
+    from agent_memory.serialization import to_jsonable
+
+    first, second = (manifest(source).inputs[0] for source in ("z-source", "a-source"))
+    original = manifest(inputs=(first, second))
+    expected = to_jsonable(original)
+    wire = original.payload()
+    assert wire == expected
+    owned = InputManifest.from_payload(wire)
+    wire["inputs"][0]["sha256"] = OTHER_SHA
+    wire["inputs"].reverse()
+    owned.payload()["inputs"].clear()
+    assert owned.payload() == original.payload() == expected
+    assert owned.fingerprint == digest(expected)
+    assert replace(owned, inputs=(second, first)).fingerprint != owned.fingerprint
+
+    proof = certificate(validation_manifest=owned, support=(second, first))
+    assert proof.id == "question-certificate:" + digest(proof.payload())
+    assert QuestionCertificate.from_payload(proof.payload()) == proof
+    assert proof.support_digest == digest(sorted(digest(item) for item in expected["inputs"]))
+    for invalid in ((first, first), (replace(first, sha256=OTHER_SHA),)):
+        with pytest.raises(DerivedError, match="question_support_not_validated"):
+            replace(proof, support=invalid)
+
+
+def test_refresh_rejects_coercible_wire_input_and_invalid_repeated_structure_keys():
+    from test_question_model_v7 import content
+
+    from agent_memory.derived.question_model import QuestionContent
+
+    class StringLike(str):
+        pass
+
+    wire = content().payload()
+    ref = wire["generation_manifest"]["inputs"][0]
+    for bad in ("A" * 64, "a" * 63, "a" * 64 + "\n", "０" * 64, StringLike("a" * 64)):
+        ref["sha256"] = bad
+        with pytest.raises(DerivedError):
+            QuestionContent.from_payload(wire)
+    for key in (StringLike("id"), "cafe\u0301", " invalid "):
+        wire = content().payload()
+        wire["structure"] = {"rows": [{"id": "a"}, {key: "b"}]}
+        with pytest.raises(DerivedError):
+            QuestionContent.from_payload(wire)
+    wire = content().payload()
+    manifest = wire["generation_manifest"]
+    manifest["inputs"] = tuple(manifest["inputs"])
+    with pytest.raises(DerivedError):
+        QuestionContent.from_payload(wire)
+
+
+async def _measure_refresh(svc, question_id, repeat):
+    import gc
+    from time import perf_counter_ns
+
+    from agent_memory.derived.question_model import QuestionCertificate, QuestionContent
+
+    gc.collect()
+    before = svc.input_work.source_proof_reads
+    start = perf_counter_ns()
+    receipt = await svc.request(question_id, actor=ACTOR, dedupe_key=f"{question_id}-{repeat}")
+    lease = await svc.queue.claim("end-to-end", lease_seconds=30, target_id=receipt["target_id"])
+    assert lease
+    claimed = perf_counter_ns()
+    snapshot = await svc.snapshot(lease.task)
+    loaded = perf_counter_ns()
+    result = svc.prepare(snapshot)
+    prepared = perf_counter_ns()
+    await svc.publish(lease.task, snapshot, result)
+    published = perf_counter_ns()
+    await svc.queue.complete(lease)
+    completed = perf_counter_ns()
+    answer = await svc.read(question_id, actor=ACTOR)
+    done = perf_counter_ns()
+    assert answer["model_calls"] == 0 and answer["answer_status"] == "resolved"
+    content = QuestionContent.from_payload(result["content"])
+    proof = QuestionCertificate.from_payload(result["certificate"])
+    proof.validate_content_binding(content)
+    assert proof.id == result["certificate_id"] == answer["certificate_revision_id"]
+    assert content.id == result["content_id"] == answer["content_revision_id"]
+    assert proof.query_coverage.candidates_complete
+    metrics = dict(
+        total_ns=done - start,
+        request_claim_ns=claimed - start,
+        snapshot_ns=loaded - claimed,
+        prepare_ns=prepared - loaded,
+        publish_ns=published - prepared,
+        complete_ns=completed - published,
+        read_ns=done - completed,
+        source_proof_reads=svc.input_work.source_proof_reads - before,
+        groups_evaluated=result["trace"]["groups_evaluated"],
+    )
+    return metrics, content, proof, snapshot["proof"], result["trace"]
+
+
+@pytest.mark.parametrize("risk_count", [1, 4, 16])
+def test_registered_refresh_end_to_end(store, monkeypatch, request, risk_count):
+    """AB/BA trial with two registrations over the same real store.
+
+    Default one AB/BA block. For longer runs set AGENT_MEMORY_REFRESH_PAIRS=12
+    and use --junitxml with junit_family=legacy.
+    Only sanitized timing and work counters leave the test. No timing threshold.
+    Both paths run the ordinary request, publication and guarded read protocols.
+    """
+    import json
+    import os
+
+    repeats = int(os.environ.get("AGENT_MEMORY_REFRESH_PAIRS", "2"))
+    assert repeats > 0 and repeats % 2 == 0, "use complete AB/BA blocks"
+
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, status_id = await _risk_census(engine, scope, clock, monkeypatch, risk_count)
+            ids = {"optimized": "project-a:risks-A", "full": "project-a:risks-B"}
+            registrations, first = {}, {}
+            for arm, question_id in ids.items():
+                registrations[arm] = await register(svc, "risks", question_id=question_id)
+                first[arm] = await fresh(
+                    svc, clock, "risks", question_id=question_id, dedupe="initial-" + arm
+                )
+                assert first[arm]["answer_status"] == "resolved"
+
+            pairs = []
+            for repeat in range(repeats):
+                clock[0] += timedelta(seconds=120)
+                async with engine.repository.unit_of_work() as uow:
+                    row = await uow.get_admission_record(scope, status_id)
+                    await svc.admission._save(uow, row)
+                    # Invalidate only the control's private optimization state.
+                    # Preserve the size and the original signed head. The actual
+                    # baseline check must reject this state and rebuild in full.
+                    facet = registrations["full"]["instance_id"]
+                    old = await uow.derived_get(scope, "question_delta_state", facet)
+                    assert old["schema"] == "project-keyed-delta/1"
+                    await uow.derived_put(
+                        scope, "question_delta_state", facet,
+                        {**old, "schema": "project-keyed-delta/0"},
+                    )
+
+                samples = {}
+                for arm in (tuple(reversed(ids)) if repeat % 2 else tuple(ids)):
+                    samples[arm] = await _measure_refresh(svc, ids[arm], repeat)
+                opt, a, ac, old, trace = samples["optimized"]
+                full, b, bc, current, control = samples["full"]
+                assert a.id == first["optimized"]["content_revision_id"]
+                assert trace["compute_mode"] == "proof_reuse"
+                assert control["compute_mode"] == "full"
+                assert control["fallback_reason"] == "missing_baseline"
+                assert trace["groups_total"] == control["groups_total"] == risk_count
+                assert opt["groups_evaluated"] == 0 and full["groups_evaluated"] == risk_count
+                assert a.value_digest == b.value_digest and a.structure_digest == b.structure_digest
+                assert ac.support_digest == bc.support_digest
+                assert ac.validation_manifest.inputs == bc.validation_manifest.inputs
+                assert ac.time_coverage.valid_until <= bc.time_coverage.valid_until
+                assert ac.query_coverage.query_generation == bc.query_coverage.query_generation
+                for key in ("sources", "candidates", "query_generations"):
+                    assert old[key] == current[key]
+                pairs.append({"optimized": opt, "full": full})
+            return pairs
+
+    request.node.user_properties.append((
+        "registered_refresh_end_to_end",
+        json.dumps({"groups": risk_count, "pairs": asyncio.run(run())}, sort_keys=True),
+    ))
+
+
+@pytest.mark.parametrize("operation", ["snapshot", "publish", "read"])
+@pytest.mark.parametrize("boundary", ["first", "second"])
+def test_refresh_rechecks_and_rolls_back_after_each_body(store, monkeypatch, operation, boundary):
+    async def run():
+        async with store() as (engine, _, scope, clock):
+            svc, _, first = await setup(engine, scope, clock)
+            key = "project-a:owner"
+            if operation != "read":
+                await grant(svc, 1)
+                _, lease, snapshot, prepared = await lease_snapshot(svc, clock, dedupe="boundary")
+                assert prepared["reused"]
+            second = "question_certificate" if operation == "read" else "question_delta_state"
+            target = "question_content" if boundary == "first" else second
+            cls = type(engine.repository.unit_of_work())
+            get = cls.derived_get
+            bodies = []
+
+            async def intercept(uow, owner, kind, identity):
+                result = await get(uow, owner, kind, identity)
+                if kind in ("question_content", second):
+                    bodies.append(kind)
+                if kind == target:
+                    row = await get(uow, owner, "grant", "source")
+                    # A missed revoke/regrant between baseline reads is unsafe
+                    # even if the grant's final policy is byte-for-byte equal.
+                    if operation == "read":
+                        row["revoked"] = True
+                    else:
+                        row["version"] += 2
+                    await uow.derived_put(owner, "grant", "source", row)
+                return result
+
+            denial = "processing_denied" if operation == "read" else "grant_discontinuity"
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, "derived_get", intercept)
+                with pytest.raises(DerivedError, match=denial):
+                    if operation == "read":
+                        await svc.read(key, actor=ACTOR)
+                    elif operation == "snapshot":
+                        await svc.snapshot(lease.task)
+                    else:
+                        await svc.publish(lease.task, snapshot, prepared)
+            expected = ["question_content"]
+            if boundary == "second":
+                expected.append(second)
+            assert bodies == expected
+            async with engine.repository.unit_of_work() as uow:
+                row = await uow.derived_get(scope, "grant", "source")
+                assert not row.get("revoked")
+                assert row["version"] == (1 if operation == "read" else 2)
+                assert len(await uow.derived_records(scope, "question_certificate")) == 1
+            if operation != "read":
+                await svc.publish(lease.task, snapshot, prepared)
+                await svc.queue.complete(lease)
+            answer = await svc.read(key, actor=ACTOR)
+            assert answer["content_revision_id"] == first["content_revision_id"]
 
     asyncio.run(run())
