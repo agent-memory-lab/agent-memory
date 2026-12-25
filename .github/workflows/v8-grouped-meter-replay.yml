@@ -1,0 +1,118 @@
+name: V8 compact Reader and joint-selection metering
+on:
+  push:
+    branches: [codex/v8-fragment-budget-probe-1223]
+    paths:
+      - .github/workflows/v8-grouped-meter-replay.yml
+      - experiments/public_longmemeval/v8_gap_probe.py
+      - experiments/public_longmemeval/v8_guarded_replay.py
+      - experiments/public_longmemeval/v8_firsthand_score.py
+      - experiments/public_longmemeval/v8_grouped_meter_replay.py
+      - experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py
+      - experiments/public_longmemeval/tests/test_v8_gap_probe.py
+permissions:
+  contents: read
+concurrency:
+  group: v8-grouped-meter-replay
+  cancel-in-progress: false
+jobs:
+  frozen-meter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 41871cf662e398b1470f5dc57cfa99328acecea1
+          path: semantic-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 428cac4f926cfad1e958fd9a867b9bbe9e90eafc
+          path: native-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ee526a6ea12aee93a4e915253f860d857a7d1164
+          path: qa-work
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Pin dependencies and test paired accounting
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C semantic-work rev-parse HEAD)" = 41871cf662e398b1470f5dc57cfa99328acecea1
+          test "$(git -C native-work rev-parse HEAD)" = 428cac4f926cfad1e958fd9a867b9bbe9e90eafc
+          test "$(git -C qa-work rev-parse HEAD)" = ee526a6ea12aee93a4e915253f860d857a7d1164
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          cp qa-work/experiments/public_longmemeval/v8_native_e5_{depth,causal_qa}.py semantic-work/experiments/public_longmemeval/
+          cp semantic-work/experiments/public_longmemeval/v8_native_e5_{depth,causal_qa}.py native-work/experiments/public_longmemeval/
+          cp semantic-work/experiments/public_longmemeval/v8_{budget_audit,source_bound_reader}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/v8_{grouped_meter_replay,compact_selection,fragment_packet}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/v8_{locked_refill,locked_score}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/v8_{firsthand_plan,firsthand_probe,firsthand_score,guarded_replay,gap_probe}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/tests/test_v8_{grouped_meter_replay,locked_refill,locked_score,firsthand_plan,gap_probe}.py native-work/experiments/public_longmemeval/tests/
+          (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,firsthand_plan,gap_probe})
+          (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_grouped_meter_replay)
+      - name: Prepare frozen blind development projection and public CPU embeddings
+        working-directory: semantic-work
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared-meter"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared-meter/gold.evaluator-only.jsonl" "$RUNNER_TEMP/prepared-meter/split.json"
+          dir="$RUNNER_TEMP/e5-meter"
+          mkdir -m 700 "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 15000000 https://huggingface.co/Qwen/Qwen3.5-9B/resolve/3770784d47152821ff8b46455b3abc794854235b/tokenizer.json -o "$RUNNER_TEMP/qwen-meter-tokenizer.json"
+          echo "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  $RUNNER_TEMP/qwen-meter-tokenizer.json" | sha256sum -c -
+      - name: Re-freeze ordered top-eight candidates without a Reader
+        working-directory: semantic-work
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e "$RUNNER_TEMP/prepared-meter/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_native_e5_causal_qa retrieve --prepared "$RUNNER_TEMP/prepared-meter" --model "$RUNNER_TEMP/e5-meter" --output "$RUNNER_TEMP/candidates-meter.json"
+          digest=$(sha256sum "$RUNNER_TEMP/candidates-meter.json" | cut -d' ' -f1)
+          echo "$digest" > "$RUNNER_TEMP/candidates-meter.sha"
+          python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$digest"
+      - name: Freeze native and locked coordinates before scoring
+        working-directory: native-work
+        run: |
+          set -euo pipefail
+          umask 077
+          python -W error -m experiments.public_longmemeval.v8_grouped_meter_replay "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$(cat "$RUNNER_TEMP/candidates-meter.sha")" "$RUNNER_TEMP/qwen-meter-tokenizer.json" "$RUNNER_TEMP/locked-coordinates.json"
+          sha256sum "$RUNNER_TEMP/locked-coordinates.json" | cut -d' ' -f1 > "$RUNNER_TEMP/locked-coordinates.sha"
+          python -W error -m experiments.public_longmemeval.v8_guarded_replay "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/candidates-meter.json" "$(cat "$RUNNER_TEMP/candidates-meter.sha")" "$RUNNER_TEMP/qwen-meter-tokenizer.json" "$RUNNER_TEMP/locked-coordinates.json" "$RUNNER_TEMP/guarded-meter"
+      - name: Score frozen development turn coverage in a separate process
+        working-directory: native-work
+        run: |
+          set -euo pipefail
+          umask 077
+          digest=$(cat "$RUNNER_TEMP/locked-coordinates.sha")
+          python -m experiments.public_longmemeval.download_full
+          python -W error -m experiments.public_longmemeval.v8_locked_score "$RUNNER_TEMP/locked-coordinates.json" "$digest" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          for arm in bm25 dense fusion; do
+            python -W error -m experiments.public_longmemeval.v8_firsthand_score "$RUNNER_TEMP/guarded-meter/$arm.json" "$(cat "$RUNNER_TEMP/guarded-meter/$arm.sha")" experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$arm"
+          done
+      - name: Remove private temporary inputs and candidates
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/locked-coordinates.json" "$RUNNER_TEMP/locked-coordinates.sha"
+          rm -f native-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.{json,download} semantic-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.download
+          rm -rf "$RUNNER_TEMP/prepared-meter" "$RUNNER_TEMP/e5-meter" "$RUNNER_TEMP/guarded-meter"
+          rm -f "$RUNNER_TEMP/candidates-meter.json" "$RUNNER_TEMP/candidates-meter.sha" "$RUNNER_TEMP/qwen-meter-tokenizer.json" semantic-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json
