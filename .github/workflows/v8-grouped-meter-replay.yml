@@ -9,6 +9,7 @@ on:
       - experiments/public_longmemeval/v8_firsthand_score.py
       - experiments/public_longmemeval/v8_grouped_meter_replay.py
       - experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py
+      - experiments/public_longmemeval/tests/test_v8_gap_probe.py
 permissions:
   contents: read
 concurrency:
