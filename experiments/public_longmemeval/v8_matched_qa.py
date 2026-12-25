@@ -164,8 +164,28 @@ async def collect(queries, corpus, count, predict, physical):
     return seal, visible
 
 
+def reserve_output(output):
+    """Claim the exact output path before model initialization, even on failure.
+
+    The marker is retained for audit. This is a shared-filesystem local
+    reservation, not a global cross-runner budget lock.
+    """
+    output = output.resolve()
+    marker = output.with_name(output.name + ".attempted")
+    if output.exists():
+        raise FileExistsError("matched prediction already exists")
+    with os.fdopen(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+        file.write(json.dumps(PINS, sort_keys=True).encode())
+        file.flush()
+        os.fsync(file.fileno())
+    if output.exists():
+        raise FileExistsError("matched prediction already exists")
+    return output
+
+
 async def main(prepared, weights, output):
     queries, corpus = qa.dev_inputs(prepared)
+    output = reserve_output(output)
     count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=LIMIT)
     seal, visible = await collect(queries, corpus, count, predict, physical)
     raw = json.dumps(seal, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()

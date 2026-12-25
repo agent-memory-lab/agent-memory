@@ -4,6 +4,9 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 from experiments.public_longmemeval import v8_matched_qa as matched
@@ -63,3 +66,40 @@ class TestMatchedSeal(unittest.TestCase):
             path.write_bytes(raw + b" ")
             with self.assertRaises(ValueError):
                 matched.read_seal(path, digest, ids, visible)
+
+class TestMatchedReservation(unittest.TestCase):
+    def test_existing_prediction_stops_before_model_load(self):
+        with TemporaryDirectory() as root:
+            output = Path(root) / "predictions.json"
+            output.write_bytes(b"existing")
+            with patch.object(matched.qa, "dev_inputs", return_value=({}, {})), \
+                 patch.object(matched.qa, "load_model") as loader:
+                with self.assertRaises(FileExistsError):
+                    asyncio.run(matched.main(Path(root), Path(root), output))
+                loader.assert_not_called()
+            self.assertEqual(output.read_bytes(), b"existing")
+
+    def test_failed_attempt_cannot_dispatch_again(self):
+        with TemporaryDirectory() as root:
+            output = Path(root) / "predictions.json"
+            with patch.object(matched.qa, "dev_inputs", return_value=({}, {})), \
+                 patch.object(matched.qa, "load_model", side_effect=RuntimeError("failed")) as loader:
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(matched.main(Path(root), Path(root), output))
+                with self.assertRaises(FileExistsError):
+                    asyncio.run(matched.main(Path(root), Path(root), output))
+                loader.assert_called_once()
+            self.assertTrue(output.with_name(output.name + ".attempted").exists())
+            self.assertFalse(output.exists())
+
+    def test_concurrent_claim_has_exactly_one_winner(self):
+        with TemporaryDirectory() as root:
+            output = Path(root) / "predictions.json"
+            def claim(_):
+                try:
+                    matched.reserve_output(output)
+                    return True
+                except FileExistsError:
+                    return False
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                self.assertEqual(sum(pool.map(claim, range(16))), 1)
