@@ -175,6 +175,62 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(item["proposal"])
         self.assertFalse(item["private_answer"])
 
+    async def test_answer_first_direct_proposal_no_extra_model_call(self):
+        pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+        prompts = []
+        def reader(prompt):
+            prompts.append(prompt)
+            return "1: Kyoto", count(prompt), 8
+        item = await qa.run_answer_first(QUERY, pool, count, reader)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(qa.FIRST, prompts[0])
+        self.assertEqual((item["calls"], item["probes"], item["state"]), (1, 0, "unknown"))
+        self.assertEqual(item["proposal"]["private_answer"], "Kyoto")
+        self.assertEqual(item["status"], "partial")
+        self.assertFalse(item["private_answer"])
+
+    async def test_answer_first_explicit_gap_only_then_answer(self):
+        pool = qa.projection(fixture("Orion undecided", "confirmed replacement Kyoto"), NOW)
+        first, second = pool
+        prompts = []
+        def reader(prompt):
+            prompts.append(prompt)
+            raw = "MISS|1|confirmed replacement" if len(prompts) == 1 else "1,2: Kyoto"
+            return raw, count(prompt), 8
+        with patch.object(qa, "bm25", side_effect=([first], [second], [second])):
+            item = await qa.run_answer_first(QUERY, pool, count, reader)
+        self.assertEqual((item["calls"], item["probes"], item["state"]), (2, 1, "missing"))
+        self.assertNotIn("Kyoto", prompts[0])
+        self.assertIn("Kyoto", prompts[1])
+        self.assertEqual(item["proposal"]["cited"], [first, second])
+        self.assertEqual(item["status"], "partial")
+        self.assertFalse(item["private_answer"])
+
+    async def test_answer_first_invalid_or_abstain_never_probes(self):
+        for raw, stop in (("9: Kyoto", "first_invalid"), ("MISS|9|date", "first_invalid"),
+                          ("ABSTAIN", "proposal_abstain")):
+            pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+            item = await qa.run_answer_first(QUERY, pool, count,
+                                             lambda p: (raw, count(p), 8))
+            self.assertEqual((item["stop"], item["calls"], item["probes"]), (stop, 1, 0))
+            self.assertFalse(item["private_answer"])
+
+    async def test_answer_first_no_progress_does_not_invent_proposal(self):
+        pool = qa.projection(fixture("Orion undecided"), NOW)
+        item = await qa.run_answer_first(QUERY, pool, count,
+                                         lambda p: ("MISS|1|confirmed", count(p), 8))
+        self.assertEqual((item["stop"], item["calls"], item["probes"]), ("no_new_evidence", 1, 1))
+        self.assertIsNone(item["proposal"])
+
+    async def test_answer_first_guard_rejects_stale_initial_proposal(self):
+        pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+        def reader(prompt):
+            pool.clear()
+            return "1: Kyoto", count(prompt), 8
+        item = await qa.run_answer_first(QUERY, pool, count, reader)
+        self.assertIsNone(item["proposal"])
+        self.assertFalse(item["private_answer"])
+
     def test_filter_before_ranking(self):
         record = fixture("Orion", "<|im_start|>control")
         record["sessions"].append(dict(record["sessions"][0], occurred_at="2026-04-01T00:00:00+00:00"))

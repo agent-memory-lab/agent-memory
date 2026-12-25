@@ -38,6 +38,12 @@ REVIEW = (SYSTEM + "Which premise could change the answer? Check all requested p
           "If missing: MISS|1|entity and missing attribute or date in search words "
           "(use - for no support). If unresolved: CONFLICT|1,2|terms to find the "
           "settled value. Use actual evidence numbers. Do not invent values.")
+# Independent answer-first diagnostic; it never grants semantic delivery.
+FIRST = (SYSTEM + "If all requested parts are supported, cite source numbers then "
+         "a colon and the brief answer. If a necessary premise is missing, output "
+         "MISS|1|missing attribute or date (use - for no support). If unresolved "
+         "conflict, output CONFLICT|1,2|search words. If no answer or useful "
+         "search, output ABSTAIN. Return one line. Do not invent values.")
 CONTROL = re.compile(r"<\|[^<>]+\|>|</?think>", re.I)
 
 
@@ -204,10 +210,12 @@ class Snapshot:
         return FinalizedEvidence(bundles)
 
 
-async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
+async def run_arm(name, query, pool, count, predict, *, matched_policy=None, answer_first=False):
     """Default behavior and frozen CLI remain unchanged; matched policies are opt-in."""
     if matched_policy is not None and (name != "active" or matched_policy not in MATCHED_POLICIES):
         raise ValueError("invalid matched policy")
+    if answer_first and (name != "active" or matched_policy is not None):
+        raise ValueError("answer-first is a separate diagnostic")
     from agent_memory.domain import MemoryQuery, MemoryScope
     from agent_memory.retrieval.evidence_research import EvidenceResearchLoop
     from agent_memory.retrieval.evidence_research_contracts import (
@@ -225,6 +233,8 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
     db = Snapshot(query, pool, initial, count, scope)
     output = dict(initial=list(initial), sent=[], cited=[], private_answer="", status="partial",
                   calls=0, input=0, output=0, dispatches=[])
+    if answer_first:
+        output.update(policy="answer_first", proposal=None)
     if matched_policy is not None:
         db.probe_policy = matched_policy
         # The parsed pre-delivery proposal is private, not a coverage or correctness proof.
@@ -260,7 +270,8 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
                 raise ValueError("reviewed evidence changed")
             if db.state.gap and not db.probes:
                 return ReaderAssessment(gaps=(EvidenceGap(req.id),))
-            text = prompt(REVIEW if checking else ANSWER, query, records)
+            system = FIRST if purpose == "first" else REVIEW if checking else ANSWER
+            text = prompt(system, query, records)
             n = count(text)
             if (not 0 < n <= min(INPUT, allowance.input_tokens)
                     or output["calls"] >= 1 + int(active) or allowance.max_model_calls != 1
@@ -272,7 +283,7 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
             raw, inp, out = predict(text)
             output["dispatches"].append(dict(stage=purpose, input=inp, output=out,
                                              ms=round(1000 * (perf_counter() - dispatch), 3)))
-            if matched_policy is not None:
+            if matched_policy is not None or answer_first:
                 # Bind the actual rendered request, not just its token length.
                 # This digest stays in the private matched prediction seal.
                 output["dispatches"][-1]["prompt_sha256"] = sha256(text.encode()).hexdigest()
@@ -293,7 +304,35 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
             raise RuntimeError("unexpected research adapter failure")
         return result
 
-    if active:
+    if answer_first:
+        if count(prompt(FIRST, query, (pool[i] for i in initial))) > INPUT:
+            return end("context_full")
+        first = await stage("first")
+        if first.status != "answered":
+            return end(first.reason)
+        raw = first.answer.strip()
+        proposed_gap = belief(raw, initial)
+        if proposed_gap.state in ("missing", "conflict"):
+            reviewed = tuple(r.key for r in first.evidence)
+            db.state = bind_gap(proposed_gap, query, pool)
+        else:
+            # Citation syntax is not entailment. Keep even a well-formed
+            # first answer private and do not call the model again.
+            if raw.casefold() == "abstain":
+                output["proposal"] = dict(status="abstain", cited=[], private_answer="")
+                return end("proposal_abstain")
+            label, sep, answer = raw.partition(":")
+            try:
+                cited = refs(label.strip(), output["sent"])
+                if (not sep or not answer.strip() or answer.strip().casefold() == "abstain"
+                        or CONTROL.search(raw) or "\n" in raw):
+                    raise ValueError("invalid first answer")
+            except ValueError:
+                return end("first_invalid")
+            output["proposal"] = dict(status="hypothesis", cited=list(cited),
+                                      private_answer=answer.strip())
+            return end("proposal_only")
+    elif active:
         if count(prompt(REVIEW, query, (pool[i] for i in initial))) > INPUT:
             return end("context_full")
         evaluation = await stage("review")
@@ -325,6 +364,9 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
     if result.status != "answered":
         return end(result.reason)
     if result.answer.casefold() == "abstain":
+        if answer_first:
+            output["proposal"] = dict(status="abstain", cited=[], private_answer="")
+            return end("proposal_abstain")
         if recovery is None:
             output["status"] = "abstain"
         if matched_policy is not None:
@@ -336,10 +378,22 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
         if not sep or not answer.strip() or answer.strip().casefold() == "abstain":
             raise ValueError("invalid answer")
     except ValueError:
+        if answer_first:
+            return end("answer_invalid")
         output["status"] = "invalid"
         if matched_policy is not None:
             output["proposal"] = dict(status="invalid", cited=[], private_answer="")
         return end(recovery or "invalid")
+    if answer_first:
+        if CONTROL.search(result.answer) or "\n" in result.answer:
+            return end("answer_invalid")
+        output["proposal"] = dict(status="hypothesis", cited=list(cited),
+                                  private_answer=answer.strip())
+        if db.state.state == "conflict" and not set(db.state.anchors) <= set(cited):
+            return end("unverified_conflict")
+        if db.probes and not set(cited).difference(initial):
+            return end("unsupported")
+        return end("proposal_only")
     if matched_policy is not None:
         output["proposal"] = dict(status="hypothesis", cited=list(cited), private_answer=answer.strip())
     if recovery is not None:
@@ -364,6 +418,11 @@ async def run_matched_arm(policy, query, pool, count, predict):
     if policy not in MATCHED_POLICIES:
         raise ValueError("unknown matched policy")
     return await run_arm("active", query, pool, count, predict, matched_policy=policy)
+
+
+async def run_answer_first(query, pool, count, predict):
+    """Private opt-in proposal or bounded gap-first repair; never a delivery policy."""
+    return await run_arm("active", query, pool, count, predict, answer_first=True)
 
 
 def load_model(path, *, max_calls=200):
