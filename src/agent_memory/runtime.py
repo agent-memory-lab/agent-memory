@@ -343,9 +343,12 @@ class AgentMemory:
             valid_at=valid_at,
             known_at=known_at,
         )
+        return await self._recall_query(query)
+
+    async def _recall_query(self, query: MemoryQuery) -> MemoryBundle:
         handles_fact = getattr(self._provider, "handles_fact_question", None)
-        if (self._recall_pipeline is None or valid_at is not None or known_at is not None
-                or (callable(handles_fact) and handles_fact(text))):
+        if (self._recall_pipeline is None or query.valid_at is not None or query.known_at is not None
+                or (callable(handles_fact) and handles_fact(query.text))):
             bundle = await self._provider.retrieve(query)
         else:
             async with self._serving_access():
@@ -363,6 +366,112 @@ class AgentMemory:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
         return bundle
+
+    async def _evidence_candidates(self, text):
+        guard = getattr(self._provider, "guard_native_delivery", None)
+        if not callable(guard):
+            raise NotImplementedError("native evidence revalidation required")
+        handles = getattr(self._provider, "handles_fact_question", None)
+        if callable(handles) and handles(text):
+            raise ValueError("registered questions require recall_fact")
+        query = MemoryQuery(self.scope, text, limit=self.limits.max_recall_items,
+                            token_budget=self.limits.max_context_tokens)
+        retrieve = getattr(self._provider, "retrieve_event_candidates", None)
+        if self._recall_pipeline is None and callable(retrieve):
+            bundle = await retrieve(query)
+        else:
+            bundle = await self._recall_query(query)
+        return query, bundle, guard
+
+    async def prepare_evidence(self, text: str, premises=None, *, reader, input_budget=None,
+                               item_limit: int = 8):
+        """Prepare sources without invoking the Reader. Only declared alternatives can be covered.
+
+        A ranked packet is partial evidence, never a proof of truth or absence.
+        Any later model dispatch requires fresh authorization and source checks.
+        """
+        from .model_execution import BoundReader
+        from .retrieval.delivery_guard import snapshot_delivery_bundle
+        from .retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
+        from .retrieval.premise_discovery import ranked_evidence
+
+        self._require_initialized()
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        budget = reader.exact_input_budget if input_budget is None else input_budget
+        if type(budget) is not int or not 1 <= budget <= reader.exact_input_budget:
+            raise ValueError("invalid evidence input budget")
+        query, bundle, guard = await self._evidence_candidates(text)
+        snapshot = snapshot_delivery_bundle(bundle)
+        limits = dict(count_input=reader.evidence_counter(query, budget),
+                      input_budget=budget, item_limit=item_limit)
+        packet = (ranked_evidence(text, snapshot, **limits) if premises is None
+                  else minimum_evidence(snapshot, text, premises, **limits))
+        if packet.citations and not await still_available(guard, query, snapshot):
+            return EvidencePacket("delivery_changed")
+        return packet
+
+    async def answer_from_evidence(
+        self, text: str, premises=None, *, reader, discover: bool = False, selector=None,
+        item_limit: int = 8, search_limit: int = 1024,
+    ):
+        """Answer a current event question with a ModelRuntime-bound reader.
+
+        MemoryLimits bounds candidate recall independently of the reader route.
+        Pass trusted alternatives or opt into question-driven discovery. A
+        discovered answer is only a proposal over the current candidate pool.
+        An optional selector returns a one-based ordinal or abstains. It
+        uses its own route within the final Reader's total input budget.
+        """
+        from .model_execution import BoundReader
+
+        self._require_initialized()
+        if type(discover) is not bool or discover != (premises is None):
+            raise ValueError("provide premises or use discover=True, exclusively")
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        if selector is not None and (not discover or type(selector) is not BoundReader):
+            raise TypeError("selector requires discovery and a ModelRuntime binding")
+        query, bundle, guard = await self._evidence_candidates(text)
+        usage = {}
+        remaining = None
+        if discover:
+            from .retrieval.delivery_guard import snapshot_delivery_bundle
+            from .retrieval.minimum_evidence import EvidenceAnswer
+            from .retrieval.premise_discovery import discover_premises
+
+            if selector is not None:
+                bundle = snapshot_delivery_bundle(bundle)
+            discovery = discover_premises(text, bundle, allow_semantic=selector is not None)
+            premises = discovery.premises
+            if selector is not None and discovery.nominees:
+                remaining = reader.exact_input_budget
+                # Reserve at least one input token for the final answer request.
+                cap = min(selector.exact_input_budget, max(0, remaining - 1))
+                choice = await selector.read_evidence(
+                    query, bundle, ((discovery.nominees,),), guard=guard,
+                    item_limit=item_limit, search_limit=search_limit, input_budget=cap,
+                )
+                usage = dict(selector_calls=choice.model_calls, selector_counted_input=choice.counted_input,
+                             selector_input_tokens=choice.input_tokens,
+                             selector_output_tokens=choice.output_tokens)
+                if choice.status != "answered":
+                    return EvidenceAnswer(choice.status, premise_source="selector", **usage)
+                remaining -= max(choice.counted_input, choice.input_tokens or 0)
+                allowed = {str(i): ref for i, ref in enumerate(choice.citations, 1)}
+                if choice.answer not in allowed:
+                    return EvidenceAnswer("invalid_selection", premise_source="selector", **usage)
+                premises = (((allowed[choice.answer],),),)
+            if not premises:
+                return EvidenceAnswer(discovery.status, premise_source="discovered")
+        result = await reader.read_evidence(
+            query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
+            input_budget=remaining,
+        )
+        if not discover:
+            return result
+        return replace(result, premise_source="selector" if usage else "discovered", **usage,
+                       status="proposed" if result.status == "answered" else result.status)
 
     async def recall_fact(
         self, text: str, *, token_budget: int | None = None,

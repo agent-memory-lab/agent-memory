@@ -65,6 +65,21 @@ class SourceEvidence:
             raise ValueError("source revision must be a SHA-256 digest")
 
     @classmethod
+    def from_quote(cls, source_id: str, source: str, quote: str | None = None) -> Self:
+        """Bind a whole event or one unambiguous verbatim quote at ingestion."""
+        if type(source) is not str or not source:
+            raise ValueError("expected source text")
+        if quote is None:
+            quote = source
+        if type(quote) is not str or not quote:
+            raise ValueError("expected nonempty quote")
+        start = source.find(quote)
+        if start < 0 or source.find(quote, start + 1) >= 0:
+            raise ValueError("expected exactly one quote occurrence")
+        return cls(source_id, sha256(source.encode()).hexdigest(), len(source),
+                   SourceSpan(start, start + len(quote)))
+
+    @classmethod
     def from_item(cls, item: MemoryItem, *, require_revision: bool = False) -> Self | None:
         """Decode one wire envelope; malformed coordinates never gain an identity."""
         try:

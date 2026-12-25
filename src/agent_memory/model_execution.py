@@ -74,7 +74,7 @@ class ModelRuntime:
         key = request.extract_method or request.task
         port = {
             "extract": _Claims, "generate_atoms": _Generator, "verifier": _Reviewer,
-            "reranker": _Reranker, "embedding": _Embedding, "reader": _Reader,
+            "reranker": _Reranker, "embedding": _Embedding, "reader": BoundReader,
         }[key]
         return port(self, binding, request)
 
@@ -103,7 +103,8 @@ class ModelRuntime:
             port, replace(spec, embedding_version=version), document_prefix, query_prefix
         )
 
-    async def _invoke(self, port, method, args, batch_size=1):
+    async def _invoke(self, port, method, args, batch_size=1, *,
+                      expected_count=None, before_dispatch=None):
         binding, request = port._binding, port._request
         key = (binding.endpoint, binding.adapter_id)
         started = monotonic()
@@ -132,10 +133,14 @@ class ModelRuntime:
                 if type(value) is not int or not 0 <= value <= request.input_tokens:
                     raise ValueError("invalid or over-budget model input")
                 counted = value
+                if expected_count is not None and counted != expected_count:
+                    raise ValueError("reader input count changed after selection")
                 if request.task == "reader" and counted > args[-1].input_tokens:
                     raise ValueError("reader input exceeds allowance")
                 if await self._authorize(binding, request, args) is not True:
                     raise PermissionError("model dispatch not authorized")
+                if before_dispatch is not None:
+                    await before_dispatch()
                 if timeout.expired() or (delay is not None and monotonic() - started >= delay):
                     raise TimeoutError
                 if not binding._eligible(request) or not port._matches():
@@ -277,7 +282,108 @@ class _Reviewer(_AtomPort):
         )
 
 
-class _Reader(_Port):
+class _DeliveryChanged(Exception):
+    pass
+
+
+class BoundReader(_Port):
+    """Reader returned by ModelRuntime.bind for one route and deployment."""
+
+    @property
+    def exact_input_budget(self):
+        """Combined selection and reading require exact per-deployment counters."""
+        if self._binding.count_mode != "exact" or not self._request.output_tokens:
+            raise ValueError("shared evidence budget requires exact counting and reserved output")
+        return self._request.input_tokens
+
+    def _evidence_allowance(self, query, budget):
+        route = self._request
+        return CallAllowance(query.request_id, budget, route.output_tokens + route.reasoning_tokens,
+                             1, route.max_latency_ms if route.max_latency_ms is not None else 30000)
+
+    def evidence_counter(self, query, budget):
+        """Local template counting only. No permission to call the model is conferred."""
+        if type(budget) is not int or not 1 <= budget <= self.exact_input_budget:
+            raise ValueError("invalid evidence input budget")
+        allowance = self._evidence_allowance(query, budget)
+        return lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance))
+
+    async def read_evidence(self, query, bundle, premises, *, guard, item_limit, search_limit,
+                            input_budget=None):
+        """The bound adapter receives (canonical JSON prompt, (), allowance)."""
+        from .retrieval.delivery_guard import snapshot_delivery_bundle
+        from .retrieval.minimum_evidence import EvidenceAnswer, minimum_evidence, still_available
+        from .retrieval.evidence_research_reader import ExtractiveEvidenceReader, GenerativeEvidenceReader
+
+        if query.valid_at is not None or query.known_at is not None:
+            raise ValueError("requires a current query")
+        route = self._request
+        if not route.output_tokens:
+            raise ValueError("reader output reservation required")
+        budget = route.input_tokens
+        if input_budget is not None:
+            if type(input_budget) is not int or input_budget < 0:
+                raise ValueError("invalid remaining input budget")
+            budget = min(budget, input_budget)
+            if not budget:
+                return EvidenceAnswer("over_budget")
+        allowance = self._evidence_allowance(query, budget)
+        fits_output = None
+        adapter = self._binding.adapter
+        if isinstance(adapter, ExtractiveEvidenceReader):
+            def fits_output(prompt):
+                return adapter.can_complete(prompt, route.output_tokens)
+        snapshot = snapshot_delivery_bundle(bundle)
+        packet = minimum_evidence(
+            snapshot, query.text, premises, item_limit=item_limit, search_limit=search_limit,
+            input_budget=budget, fits_output=fits_output,
+            count_input=lambda prompt: self._runtime._count(self._binding, (prompt, (), allowance)),
+        )
+        if packet.status != "covered":
+            return EvidenceAnswer(packet.status)
+
+        async def recheck():
+            if not await still_available(guard, query, snapshot):
+                raise _DeliveryChanged
+
+        try:
+            reply = await self._runtime._invoke(
+                self, None, (packet.prompt, (), allowance),
+                expected_count=packet.input_tokens, before_dispatch=recheck,
+            )
+        except _DeliveryChanged:
+            return EvidenceAnswer("delivery_changed", counted_input=packet.input_tokens)
+        usage = dict(model_calls=1, counted_input=packet.input_tokens,
+                     input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
+        if not await still_available(guard, query, snapshot):
+            return EvidenceAnswer("delivery_changed", **usage)
+        if reply.gaps or reply.answer.strip() in ("", "[]", "{}", "null"):
+            return EvidenceAnswer("abstained", **usage)
+        # Only host-generated references to the selected input are returned.
+        answer = reply.answer
+        if isinstance(self._binding.adapter, ExtractiveEvidenceReader):
+            answer = self._binding.adapter.complete_answer(packet.prompt, answer, route.output_tokens)
+            if answer is None:
+                return EvidenceAnswer("incomplete_answer", **usage)
+        if isinstance(adapter, GenerativeEvidenceReader):
+            # Preserve the complete host input provenance. Model-selected
+            # citations are a separate, unverified proposal over those spans.
+            if (len(reply.supports) != 1 or reply.supports[0].requirement_id != "answer"
+                    or not reply.supports[0].evidence_keys):
+                return EvidenceAnswer("abstained", **usage)
+            keys = reply.supports[0].evidence_keys
+            allowed = {str(i): ref for i, ref in enumerate(packet.citations, 1)}
+            if len(set(keys)) != len(keys) or any(key not in allowed for key in keys):
+                return EvidenceAnswer("abstained", **usage)
+            if not adapter.answer_fits(answer, route.output_tokens):
+                return EvidenceAnswer("incomplete_answer", **usage)
+            return EvidenceAnswer("proposed", answer, packet.citations,
+                                  reader_answer=answer, answer_source="reader",
+                                  reader_citations=tuple(allowed[key] for key in keys), **usage)
+        return EvidenceAnswer("answered", answer, packet.citations, reader_answer=reply.answer,
+                              answer_source="reader" if answer == reply.answer else "evidence",
+                              **usage)
+
     @property
     def input_overhead_bytes(self):
         return getattr(self._binding.adapter, "input_overhead_bytes", 0)
