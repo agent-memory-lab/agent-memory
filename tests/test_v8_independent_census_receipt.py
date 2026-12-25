@@ -816,6 +816,57 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
         self.assertEqual(receiver.cutover_checkpoint(), current)
         self.assertEqual(await receiver.accept(*self.args), "already_accepted")
 
+    async def test_restart_floor_requires_ancestry_but_allows_advancement(self):
+        from functools import partial
+
+        receiver = self._external_inbox()
+        receiver.provision_new()
+        initial = receiver.cutover_floor()
+        self.assertEqual(initial, (0, receiver.cutover_checkpoint()))
+        await receiver.accept(*self.args)
+        latest = receiver.cutover_floor()
+        self.assertEqual(latest, (1, receiver.cutover_checkpoint()))
+
+        def reopen(pin):
+            return self._external_inbox(factory=partial(
+                ExternallyAnchoredCensusReceiptInbox.at_authority_floor, floor=pin))
+
+        self.assertEqual(reopen(initial).cutover_floor(), latest)
+        self.assertEqual(await reopen(latest).accept(*self.args), "already_accepted")
+        for invalid in (None, [1, latest[1]], (True, latest[1]), (-1, latest[1]), (1, "bad")):
+            with self.assertRaises(ValueError):
+                reopen(invalid)
+        for wrong in ((1, initial[1]), (0, latest[1]), (2, latest[1])):
+            with self.assertRaises(PermissionError):
+                reopen(wrong).audit_recovery()
+        with self.assertRaises(PermissionError):
+            reopen(initial).provision_new()
+
+    async def test_restart_floor_rejects_coordinated_restore_before_serving(self):
+        from functools import partial
+
+        receiver = self._external_inbox()
+        receiver.provision_new()
+        paths = (*receiver._paths, self.home / "authority.db")
+        for i, path in enumerate(paths):
+            self._backup(path, f"before-{i}")
+        await receiver.accept(*self.args)
+        floor = receiver.cutover_floor()
+        self._backup("authority.db", "current-authority")
+        for i, path in enumerate(paths):
+            self._backup(f"before-{i}", path)
+        open_pinned = partial(ExternallyAnchoredCensusReceiptInbox.at_authority_floor, floor=floor)
+        fresh = self._external_inbox(factory=open_pinned)
+        for operation in (fresh.cutover_floor, fresh.audit_recovery):
+            with self.assertRaises(PermissionError):
+                operation()
+        for operation in (fresh.read, fresh.accept):
+            with self.assertRaises(PermissionError):
+                await operation(*self.args)
+        self._backup("current-authority", "authority.db")
+        self.assertEqual(fresh.audit_recovery(), 1)
+        self.assertEqual(await fresh.accept(*self.args), "already_accepted")
+
     async def test_cutover_checks_host_checkpoint_even_when_all_backups_agree(self):
         from functools import partial
 
@@ -1059,7 +1110,13 @@ class IndependentReceiptTests(IsolatedAsyncioTestCase):
                 await inbox.accept(*self.args)
         self.assertEqual(inbox._read_authority()[0][0], 1)
         current = inbox.cutover_checkpoint()
-        self.assertEqual(receiver().audit_recovery(), 1)
+        floor = inbox.cutover_floor()
+        self.assertEqual(floor, (1, current))
+        reopen = partial(ExternallyAnchoredCensusReceiptInbox.at_authority_floor, floor=floor)
+        # Local copies and lagging PG still agree after the acknowledgement loss.
+        with self.assertRaises(PermissionError):
+            receiver(reopen, primary=lagging).cutover_checkpoint()
+        self.assertEqual(receiver(reopen).audit_recovery(), 1)
         self.assertEqual(inbox.cutover_checkpoint(), current)
         with self.assertRaises(PermissionError):
             receiver(primary=lagging).cutover_checkpoint()

@@ -444,8 +444,31 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
         return digest(("receipt-cutover/1", self._store_binding, snapshot.genesis,
                        tuple((e.nonce, e.request_key, e.proof) for e in snapshot.entries)))
 
+    @classmethod
+    def at_authority_floor(cls, path, *, floor, **kwargs):
+        """Require an independently retained prefix on startup and recovery.
+
+        The host supplies its latest trusted export, never a value loaded
+        from the restored stores. Construction does not provision or replay.
+        Use open_after_cutover for an exact match, not an extending prefix.
+        """
+        if not _valid_stamp(floor):
+            raise ValueError("invalid_authority_floor")
+        receiver = cls(path, **kwargs)
+        receiver._exported_prefix = floor
+        return receiver
+
+    def provision_new(self):
+        if self._exported_prefix is not None:
+            raise PermissionError("census_receipt_unavailable")
+        super().provision_new()
+
     def cutover_checkpoint(self) -> str:
-        """Pin the ordered authority history once the host has stopped writers.
+        """Return the exact checkpoint, preserving the original host contract."""
+        return self.cutover_floor()[1]
+
+    def cutover_floor(self) -> tuple[int, str]:
+        """Pin length and ordered authority history once the host has stopped writers.
 
         Check the source before designating its history as the recovery
         baseline. A lost acknowledgement may leave the authority ahead of
@@ -465,7 +488,7 @@ class ExternallyAnchoredCensusReceiptInbox(SQLiteCensusReceiptInbox):
                 raise PermissionError("census_receipt_unavailable")
             self._last_commit = stamp
             self._exported_prefix = len(snapshot.entries), checkpoint
-            return checkpoint
+            return self._exported_prefix
 
     @classmethod
     def open_after_cutover(cls, path, *, checkpoint: str, **kwargs):

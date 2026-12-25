@@ -174,3 +174,9 @@ Python 3.13.5、SQLite、隔离 PG16.2 下 python -m pytest tests/test_v8_{indep
 修复 5 个失败反例。导出前在只读事务中核验接收库与独立见证、权威历史前缀和最终代次。允许权威已提交、本地尚未确认。实例保留前一次导出的长度与摘要，阻止仅存在于权威端的回执在后续导出中消失。仍需由宿主停写、隔离旧主并在恢复域外可信保管检查点，新进程不能依赖内存中的上次导出状态。若需撤回，停止计划切换并先核实独立历史。
 
 SQLite、隔离 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py，第一批 190 通过。补齐导出后仅权威回滚的反例后，test_v8_independent_census_receipt.py -k 'cutover or external_commit_local_failure or lost_ack_rollback_replay_and_revocation' 共 8 通过，含 PG 独立模式对照。另在临时线程中推进 SQLite 权威并验证拒绝切换、重导、幂等与撤权。跨主机演练待验证。
+
+### 2026-12-25 · V8-18 / 01J · 重启后验证权威历史前缀
+
+新增可选 cutover_floor 和 at_authority_floor。宿主在停写时导出长度与有序摘要，独立持久保存最新值。在新进程中用它约束读、写、审计与再次导出，允许前缀后有新提交，拒绝三份备份一起回滚、分叉、错误长度、重新初始化以及丢失确认后切到落后副本。原精确切换契约不变。未被最新外部检查点覆盖的后续写入、跨主机隔离和宿主存储仍待验。撤回时停写并恢复精确切换流程，不能丢弃已有外部检查点。
+
+SQLite 与独立 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py 共 193 通过，另 84 个子测试通过。先前缺少重启接口的失败已复现。未启用生产默认。
