@@ -197,6 +197,7 @@ class GapProbeTests(unittest.TestCase):
         row.update(new)
         inspect(row, modes)
         row["wave"] = old["scope"]
+        row["packed"] = row["wave"]
         with self.assertRaisesRegex(ValueError, "replaced"):
             inspect(row, modes)
 
