@@ -1,14 +1,57 @@
 """R12-E offline coverage and injected diagnostic judge, not formal QA."""
+import argparse
 from collections import Counter
 import json
 import math
 from pathlib import Path
-import sys
 
 from . import v8_matched_qa as matched
 from . import v8_active_score as original
 
 CHANNELS = ("proposal", "delivery")
+# A delivered hypothesis/abstention must equal its private proposal in
+# the validated seal. Thus at most three distinct verdicts per question.
+JUDGE_LIMIT = 50 * len(matched.POLICIES)
+
+
+class JudgeMeter:
+    """Lazy adapter; initialize only after evaluate validates all inputs."""
+    def __init__(self, factory):
+        self.factory = factory
+        self.classify = None
+        self.usage = Counter()
+        self.requested = 0
+
+    def __call__(self, row, axis):
+        if self.requested >= JUDGE_LIMIT:
+            raise ValueError("calibration allowance exceeded")
+        if self.classify is None:
+            self.classify, self.usage = self.factory()
+        self.requested += 1
+        return self.classify(row, axis)
+
+    def ledger(self):
+        calls, inp, out = (self.usage.get(k, 0) for k in matched.METERS)
+        matched.require(set(self.usage) <= set(matched.METERS)
+                        and all(type(n) is int for n in (calls, inp, out))
+                        and 0 <= calls <= self.requested <= JUDGE_LIMIT
+                        and calls <= inp <= 768 * calls and 0 <= out <= 256 * calls)
+        return dict(requested=self.requested, calls=calls, input=inp, output=out)
+
+
+def pinned_judge(upstream, weights):
+    """Reuse the original pinned local judge in the separate judge workspace.
+
+    The caller must assemble the same pinned adapter dependencies as R12-D.
+    No model is downloaded and no inference occurs until an explicit score run.
+    """
+    def factory():
+        from . import v8_gpt_oss_obligation_judge as runner
+        from . import v8_gpt_oss_official_probe as rubric
+        official = rubric.load_prompt(upstream)
+        return runner.open_classifier(weights, JUDGE_LIMIT,
+            lambda row, axis: rubric.build_payload(official, row, axis), case_sensitive=False)
+    return JudgeMeter(factory)
 
 
 def score_case(arms, gold, classify):
@@ -57,7 +100,12 @@ def compare(candidate, baseline):
 
 def evaluate(prediction, digest, cohort, data, classify=None):
     seal = matched.read_seal(prediction, digest, cohort)
-    truth = {k: g for g in data if (k := "case-" + original.stable(g["question_id"])[:24]) in cohort}
+    truth = {}
+    for g in data:
+        k = "case-" + original.stable(g["question_id"])[:24]
+        if k in cohort:
+            matched.require(k not in truth)
+            truth[k] = g
     matched.require(set(truth) == cohort)
     visible = {k: original._visible(g) for k, g in truth.items()}
     matched.validate_seal(seal, cohort, visible)
@@ -94,7 +142,8 @@ def evaluate(prediction, digest, cohort, data, classify=None):
 
 
 def summarize(rows, semantic):
-    summary = dict(n=len(rows), formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={})
+    summary = dict(n=len(rows), answerable=sum(not r["abstain"] for r in rows),
+                   formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={})
     for policy in matched.POLICIES:
         counts = Counter()
         arms = [r["arms"][policy] for r in rows]
@@ -108,6 +157,8 @@ def summarize(rows, semantic):
                 if semantic:
                     verdict = a[channel + "_verdict"]
                     counts[channel + "_" + verdict] += 1
+                    counts[channel + "_yes_on_answerable"] += int(verdict == "yes" and not r["abstain"])
+                    counts[channel + "_yes_on_refusal"] += int(verdict == "yes" and r["abstain"])
                     counts[channel + "_yes_and_all_cited"] += int(verdict == "yes" and a[channel + "_cited_complete"])
         stats = dict(counts=dict(counts))
         for field in ("ms", "retrieval_ms"):
@@ -130,19 +181,32 @@ def summarize(rows, semantic):
     return summary
 
 
-def main(prediction, digest, data):
-    """Coverage-only CLI. Read evaluator labels after verifying the blind seal."""
+def main(prediction, digest, data, *, upstream=None, judge_weights=None):
+    """Coverage by default; semantic diagnosis only with both explicit pins."""
+    if (upstream is None) != (judge_weights is None):
+        raise ValueError("both evaluator and judge weights are required")
     pins = original.verify_protocol(original.PROTOCOL_DIR)["artifacts"]
     cohort_file = "development.case-ids.json"
     cohort = set(original._sealed(original.PROTOCOL_DIR / cohort_file, pins[cohort_file]))
     matched.read_seal(prediction, digest, cohort)
-    rows, usage = evaluate(prediction, digest, cohort, original._sealed(data, original.DATASET_SHA256))
+    judge = pinned_judge(upstream, judge_weights) if upstream is not None else None
+    rows, usage = evaluate(prediction, digest, cohort, original._sealed(data, original.DATASET_SHA256), judge)
+    ledger = judge.ledger() if judge is not None else None
     for row in rows:
-        print("MATCHED_COVERAGE", json.dumps(row, allow_nan=False), flush=True)
-    summary = summarize(rows, False)
-    summary.update(prediction_sha=digest, reader_usage=usage, judge_usage=None)
-    print("MATCHED_CONTROL", json.dumps(summary, allow_nan=False), flush=True)
+        print("MATCHED_VERDICT" if judge else "MATCHED_COVERAGE",
+              json.dumps(row, allow_nan=False), flush=True)
+    summary = summarize(rows, judge is not None)
+    summary.update(prediction_sha=digest, reader_usage=usage, judge_usage=ledger,
+                   dataset=original.DATASET_SHA256)
+    print("MATCHED_RESULT" if judge else "MATCHED_CONTROL", json.dumps(summary, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prediction", type=Path)
+    parser.add_argument("digest")
+    parser.add_argument("data", type=Path)
+    parser.add_argument("--upstream", type=Path)
+    parser.add_argument("--judge-weights", type=Path)
+    args = parser.parse_args()
+    main(args.prediction, args.digest, args.data, upstream=args.upstream, judge_weights=args.judge_weights)
