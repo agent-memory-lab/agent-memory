@@ -102,7 +102,10 @@ class QuestionService:
 
         return await call(self, operation, payload, context)
 
-    def __init__(self, admission, context, *, limits=None, history_points=False, history_rebuild=False):
+    def __init__(
+        self, admission, context, *, limits=None, history_points=False, history_rebuild=False,
+        batch_source_proofs=False,
+    ):
         if type(admission) is not ProjectAdmission or type(context) is not QuestionContext:
             _fail("question_trusted_registration_required")
         # Context attributes must match the supported deterministic evaluator;
@@ -117,6 +120,9 @@ class QuestionService:
         )
         if type(history_points) is not bool or type(history_rebuild) is not bool:
             _fail("question_history_option_invalid")
+        if type(batch_source_proofs) is not bool:
+            _fail("question_source_batch_option_invalid")
+        self.batch_source_proofs = batch_source_proofs
         self.history_points = history_points
         self.history_rebuild = history_rebuild
         from .question_history import QuestionHistory
@@ -410,6 +416,29 @@ class QuestionService:
         authority = await self.registry.authority(uow, self.admission.authority_id)
         self.registry.permission(authority, (actor,), (self.admission.purpose,))
 
+    def _source_batch_reader(self, uow, ids):
+        if self.batch_source_proofs and 1 < len(ids) <= MAX_INPUTS:
+            reader = getattr(uow, "derived_project_source_proofs", None)
+            if callable(reader):
+                return reader
+        return None
+
+    async def _source_batch(self, reader, ids):
+        """Never share proofs across guards, even inside a locked transaction."""
+        rows = await reader(self.scope, tuple(ids))
+        if type(rows) is not dict or rows.keys() != set(ids):
+            _fail("invalid_project_source_batch")
+        for source_id, row in rows.items():
+            if row is not None and (
+                type(row) is not dict or row.get("source_event_id") != source_id
+                or set(row) != {
+                    "source_event_id", "source_sha256", "document_id", "revision",
+                    "document_head_generation", "document_head_event_id", "document_head_sha256",
+                }
+            ):
+                _fail("invalid_project_source_batch")
+        return rows
+
     async def _proof(self, uow, definition, *, at, shared=None):
         """Complete indexed metadata and original processing ACL, before any bodies."""
         from ..operations.refresh_demand import observed_clock
@@ -450,9 +479,14 @@ class QuestionService:
             if not set(spec["readers"]) <= set(grant["readers"]):
                 _fail("project_processing_denied")
         sources = []
+        reader = self._source_batch_reader(uow, ids)
+        batch = await self._source_batch(reader, ids) if reader else None
         for source_id in ids:
             self.input_work.source_proof_reads += 1
-            source = await uow.derived_project_source_proof(self.scope, source_id)
+            source = (
+                batch[source_id] if batch is not None
+                else await uow.derived_project_source_proof(self.scope, source_id)
+            )
             if source is None:
                 _fail("project_source_unavailable")
             grant = grants[source_id]
@@ -514,6 +548,7 @@ class QuestionService:
         validated = {s["source_event_id"]: s for s in last_proof["sources"]} if last_proof else {}
         self.input_work.authorization_checks += 1
         grants = await self.admission._grants(uow, originals, instant(self.clock()))
+        reader = self._source_batch_reader(uow, originals)
         for source_id, original in originals.items():
             if not set(definition["spec"]["readers"]) <= set(grants[source_id]["readers"]):
                 _fail("project_processing_denied")
@@ -534,10 +569,19 @@ class QuestionService:
                         prior.pop("authority_version", None)
                     if digest(prior) != previous["grant_sha256"]:
                         _fail("question_grant_changed")
-            self.input_work.source_proof_reads += 1
-            current = await uow.derived_project_source_proof(self.scope, source_id)
-            if current is None or any(current[k] != original.get(k) for k in current):
-                _fail("question_original_generation_changed")
+            if reader is None:
+                self.input_work.source_proof_reads += 1
+                current = await uow.derived_project_source_proof(self.scope, source_id)
+                if current is None or any(current[k] != original.get(k) for k in current):
+                    _fail("question_original_generation_changed")
+        if reader is not None:
+            # All grants and their continuity must pass before the batch read.
+            batch = await self._source_batch(reader, originals)
+            self.input_work.source_proof_reads += len(originals)
+            for source_id, original in originals.items():
+                current = batch[source_id]
+                if current is None or any(current[k] != original.get(k) for k in current):
+                    _fail("question_original_generation_changed")
         authority = await self.registry.authority(uow, self.admission.authority_id)
         boundaries = [
             datetime.fromisoformat(g["expires_at"]) for g in grants.values() if g.get("expires_at")

@@ -139,3 +139,24 @@ async def source_metadata(connection, scope, source_id):
         else None
     )
     return source_proof(source_id, row["content_hash"], retained, head)
+
+
+async def source_metadata_many(connection, scope, source_ids):
+    """One statement inside the caller's locked scope. Never select event bodies."""
+    from agent_memory.derived.project_index import source_batch_ids, source_batch_proofs
+
+    ids = source_batch_ids(source_ids)
+    if not ids:
+        return {}
+    cursor = await connection.execute(
+        "SELECT e.id,e.content_hash,"
+        "e.metadata_json #> '{_retention,document_id}' AS document_id,"
+        "e.metadata_json #> '{_retention,revision}' AS revision,"
+        "jsonb_typeof(e.metadata_json -> '_retention') AS retained_type,"
+        "h.generation,h.payload_json FROM agent_memory_events e "
+        "LEFT JOIN agent_memory_retention_heads h ON h.partition_key=e.partition_key "
+        "AND h.kind='document' AND h.identity=(e.metadata_json #>> '{_retention,document_id}') "
+        "WHERE e.partition_key=%s AND e.archived_at IS NULL AND e.id=ANY(%s::text[])",
+        (scope.partition_key(), list(ids)),
+    )
+    return source_batch_proofs(ids, await cursor.fetchall())
