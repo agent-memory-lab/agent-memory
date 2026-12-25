@@ -53,6 +53,21 @@ def inspect(row, modes=MODES):
             after[k] != row["both"][k] for k in ("coords", "tokens", "fit")
         ):
             raise ValueError("unexpected fallback")
+    if "wave" in modes:
+        base = row["guarded"]
+        for name in ("scope", "wave"):
+            proposal = row[name]
+            if proposal != base and (base["fit"] or base["tokens"] is None or not proposal["fit"]):
+                raise ValueError("changed admitted, absent or blocked control")
+    if "packed" in modes:
+        wave, packed = row["wave"], row["packed"]
+        n = len(wave["coords"])
+        if packed != wave and (
+            not wave["fit"]
+            or packed["coords"][:n] != wave["coords"]
+            or len(packed["coords"]) != n + 1
+        ):
+            raise ValueError("moved wave intervals")
     return measurements
 
 
@@ -72,7 +87,19 @@ def score(path, expected, corpus, arm="bm25"):
     ):
         raise ValueError("development cohort drift")
     modes = MODES + ("guarded",) if "guarded" in rows[0] else MODES
-    if any(("guarded" in r) != ("guarded" in modes) for r in rows):
+    if "wave" in rows[0]:
+        if "guarded" not in modes:
+            raise ValueError("missing guarded control")
+        modes += ("scope", "wave")
+    if "packed" in rows[0]:
+        if "wave" not in modes:
+            raise ValueError("missing second wave")
+        modes += ("packed",)
+    if any(
+        (name in r) != (name in modes)
+        for r in rows
+        for name in ("guarded", "scope", "wave", "packed")
+    ):
         raise ValueError("mixed protocol")
     counts = {r["case_id"]: {arm: inspect(r, modes)} for r in rows}
     totals, details, _, _ = _aggregate(counts, corpus, modes=modes)

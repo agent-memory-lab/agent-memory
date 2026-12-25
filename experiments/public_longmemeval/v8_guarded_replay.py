@@ -1,4 +1,4 @@
-"""Additional blind arms for the frozen four-way meter. No second retrieval.
+"""Additional blind arms for the frozen four-way meter. One separately reported follow-up.
 
 Require exact parity with all 200 previously scored control records. The
 no-memory control is unchanged. Score new coordinates in a separate process.
@@ -11,9 +11,18 @@ from pathlib import Path
 
 from .public_retrieval import sha
 from .v8_firsthand_probe import from_attempt, metering
+from .v8_gap_probe import propose
 from .v8_locked_score import ARMS, POOL, inspect_arm
 
 LOCKED = "405df49742ea93b6565250153301aea76ff1f71761211d620c999a4e56566bb9"
+
+
+# Frozen 51590822135. All three original retrieval arms must remain identical.
+GUARDED = {
+    "bm25": "8d9d8229da3f81c5070d261ef0241363c62ccbba24e09002cb6d0927fe0e0133",
+    "dense": "69f6d0d5db469b1ebd25d6ccfd5da8effeac0c51ba2d72f0a2031d4ed09aef67",
+    "fusion": "87b12b578069b5b3ae76e1033b385aba1bfc272862f2bf97b115b3b5357cb2ef",
+}
 
 
 def verify_controls(path, cases, pool_digest):
@@ -52,7 +61,8 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
         for name, results in arms.items():
             ids = ranked["arms"]["8"][name]
             result = from_attempt(query, record, ids, rows[key][name], count, shorter, True)
-            results.append(dict(case_id=key, **result))
+            extra = propose(query, record, ids, result["guarded"], shorter, count, exploratory=True)
+            results.append(dict(case_id=key, **result, **extra))
     if (
         sha(candidates) != digest
         or pools(prepared, artifact) != POOL
@@ -61,12 +71,18 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
         raise ValueError("changed pool or control")
     output.mkdir(mode=0o700)
     for name, results in arms.items():
+        original = [
+            {k: v for k, v in row.items() if k not in ("scope", "wave", "packed")}
+            for row in results
+        ]
+        if sha256(json.dumps(original, sort_keys=True).encode()).hexdigest() != GUARDED[name]:
+            raise ValueError("guarded control drift")
         wire = json.dumps(results, sort_keys=True).encode()
         pin = sha256(wire).hexdigest()
         with (output / (name + ".json")).open("xb") as handle:
             handle.write(wire)
         (output / (name + ".sha")).write_bytes(pin.encode())
-        print("GUARDED_FROZEN", name, pin, len(results))
+        print("GAP_FROZEN", name, pin, len(results))
 
 
 if __name__ == "__main__":

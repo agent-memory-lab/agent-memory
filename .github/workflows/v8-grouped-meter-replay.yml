@@ -4,6 +4,9 @@ on:
     branches: [codex/v8-fragment-budget-probe-1223]
     paths:
       - .github/workflows/v8-grouped-meter-replay.yml
+      - experiments/public_longmemeval/v8_gap_probe.py
+      - experiments/public_longmemeval/v8_guarded_replay.py
+      - experiments/public_longmemeval/v8_firsthand_score.py
       - experiments/public_longmemeval/v8_grouped_meter_replay.py
       - experiments/public_longmemeval/tests/test_v8_grouped_meter_replay.py
 permissions:
@@ -56,9 +59,9 @@ jobs:
           cp semantic-work/experiments/public_longmemeval/v8_{budget_audit,source_bound_reader}.py native-work/experiments/public_longmemeval/
           cp experiments/public_longmemeval/v8_{grouped_meter_replay,compact_selection,fragment_packet}.py native-work/experiments/public_longmemeval/
           cp experiments/public_longmemeval/v8_{locked_refill,locked_score}.py native-work/experiments/public_longmemeval/
-          cp experiments/public_longmemeval/v8_{firsthand_plan,firsthand_probe,firsthand_score,guarded_replay}.py native-work/experiments/public_longmemeval/
-          cp experiments/public_longmemeval/tests/test_v8_{grouped_meter_replay,locked_refill,locked_score,firsthand_plan}.py native-work/experiments/public_longmemeval/tests/
-          (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,firsthand_plan})
+          cp experiments/public_longmemeval/v8_{firsthand_plan,firsthand_probe,firsthand_score,guarded_replay,gap_probe}.py native-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/tests/test_v8_{grouped_meter_replay,locked_refill,locked_score,firsthand_plan,gap_probe}.py native-work/experiments/public_longmemeval/tests/
+          (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_{locked_refill,locked_score,firsthand_plan,gap_probe})
           (cd native-work && python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_grouped_meter_replay)
       - name: Prepare frozen blind development projection and public CPU embeddings
         working-directory: semantic-work
