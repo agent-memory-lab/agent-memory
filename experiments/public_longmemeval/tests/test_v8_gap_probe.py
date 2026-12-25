@@ -161,3 +161,56 @@ class GapProbeTests(unittest.TestCase):
         self.assertEqual(audit["scope"]["reason"], "fit")
         self.assertEqual(audit["wave"]["reason"], "budget_blocked")
         self.assertGreater(audit["wave"]["required"], audit["scope"]["required"])
+
+    def test_lossless_wave_keeps_new_correction_and_historical_control(self):
+        texts = [
+            "user: I finished the first game yesterday.",
+            "user: Correction, I finished the first game last week.",
+        ]
+        live = {
+            f"s.t{i:04d}": BlindSession(f"s.t{i:04d}", self.date, t)
+            for i, t in enumerate(texts)
+        }
+
+        def meter(wire):
+            rows = json.loads(wire)[2]
+            if "Correction" not in wire:
+                return 240
+            if len(rows) == 1 and isinstance(rows[0][0], str):
+                self.assertEqual([r[0] for r in rows[0][1]], [1, 2])
+                return 256
+            return 257
+
+        args = (
+            "Which game did I finish first?", self.date, "personal",
+            {"game", "finish", "first"}, list(live)[:1], live,
+            self.failed, render, meter,
+        )
+        old = _plans(*args)
+        new = _plans(*args, grouped_render=render)
+        self.assertEqual({k: new[k] for k in old}, old)
+        self.assertFalse(old["wave"]["fit"])
+        self.assertEqual(new["lossless_wave"]["tokens"], 256)
+        self.assertEqual([c[0] for c in new["lossless_wave"]["coords"]], list(live))
+        modes = (*MODES, "guarded", "scope", "wave", "packed", "lossless_wave")
+        row = dict.fromkeys(modes, self.failed)
+        row.update(new)
+        inspect(row, modes)
+        row["wave"] = old["scope"]
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            inspect(row, modes)
+
+    def test_lossless_wave_does_not_merge_different_times(self):
+        from experiments.public_longmemeval.v8_gap_probe import _grouped_rows
+
+        rows = [
+            [1, "2025-01-02T10:20:00Z", "user: one"],
+            [2, "2025-01-02T10:21:00Z", "assistant", "two"],
+            [3, "2025-01-02T10:20:00Z", "user: three"],
+        ]
+        self.assertEqual(len(_grouped_rows(rows)), 3)
+        rows[1][1] = rows[0][1]
+        grouped = _grouped_rows(rows)
+        self.assertEqual(grouped, [[rows[0][1], [[1, "user: one"],
+                                                [2, "assistant", "two"],
+                                                [3, "user: three"]]]])

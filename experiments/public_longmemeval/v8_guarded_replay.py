@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .public_retrieval import sha
-from .v8_firsthand_probe import from_attempt, metering
+from .v8_firsthand_probe import SHORT, from_attempt, metering
 from .v8_gap_probe import propose
 from .v8_locked_score import ARMS, POOL, inspect_arm
 
@@ -23,6 +23,14 @@ GUARDED = {
     "bm25": "8d9d8229da3f81c5070d261ef0241363c62ccbba24e09002cb6d0927fe0e0133",
     "dense": "69f6d0d5db469b1ebd25d6ccfd5da8effeac0c51ba2d72f0a2031d4ed09aef67",
     "fusion": "87b12b578069b5b3ae76e1033b385aba1bfc272862f2bf97b115b3b5357cb2ef",
+}
+
+
+# Historical 51720114163: the new arm may not perturb any old coordinate.
+GAP_CONTROL = {
+    "bm25": "2434be8cfa25ca61044acd771ef0849f86e6eb9bb7afaf3496b6376091797add",
+    "dense": "284edcd0e804c85588e9c59eb22aaef0cf0d9735efc71c10b40011767cd22476",
+    "fusion": "1c1df0590237e2ec694a9ff2471a80e48b3676ceb426e46ac57b628b62ab9afc",
 }
 
 
@@ -51,6 +59,16 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
 
     prepared, candidates, output = Path(prepared), Path(candidates), Path(output)
     count, shorter = metering(prepared, Path(tokenizer))
+
+    def grouped_render(q, date, groups):
+        wire = shorter(q, date, groups)
+        prefix = "<|im_start|>system\n" + SHORT + "<|im_end|>"
+        if not wire.startswith(prefix):
+            raise ValueError("grouped system drift")
+        instruction = (
+            SHORT + " e=[[time,[[id,text] or [id,role,text],...]],...]."
+        )
+        return wire.replace(SHORT, instruction, 1)
     artifact, cases = causal.validate_retrieval(prepared, candidates, digest)
     ordered = pools(prepared, artifact)
     rows = verify_controls(controls, [q["case_id"] for q, _ in cases], ordered)
@@ -66,7 +84,7 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
             audit = {}
             extra = propose(
                 query, record, ids, result["guarded"], shorter, count,
-                exploratory=True, audit=audit,
+                exploratory=True, audit=audit, grouped_render=grouped_render,
             )
             counters = diagnostics[name]
             counters[audit["status"]] += 1
@@ -87,11 +105,14 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
     output.mkdir(mode=0o700)
     for name, results in arms.items():
         original = [
-            {k: v for k, v in row.items() if k not in ("scope", "wave", "packed")}
+            {k: v for k, v in row.items() if k not in ("scope", "wave", "packed", "lossless_wave")}
             for row in results
         ]
         if sha256(json.dumps(original, sort_keys=True).encode()).hexdigest() != GUARDED[name]:
             raise ValueError("guarded control drift")
+        history = [{k: v for k, v in row.items() if k != "lossless_wave"} for row in results]
+        if sha256(json.dumps(history, sort_keys=True).encode()).hexdigest() != GAP_CONTROL[name]:
+            raise ValueError("historical gap arm drift")
         wire = json.dumps(results, sort_keys=True).encode()
         pin = sha256(wire).hexdigest()
         with (output / (name + ".json")).open("xb") as handle:

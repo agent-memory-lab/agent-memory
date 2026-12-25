@@ -119,7 +119,21 @@ def _decision_pairs(ids, live):
             yield k, nxt
 
 
-def _select(question, date, scope, anchors, ids, live, render, count, *, audit=None):
+def _grouped_rows(rows):
+    """Only share adjacent identical observation stamps; keep every ordinal and field."""
+    groups = [
+        [stamp, [[i, *body] for i, _, *body in entries]]
+        for stamp, entries in groupby(rows, key=lambda x: x[1])
+    ]
+    if [[i, stamp, *body] for stamp, batch in groups for i, *body in batch] != rows:
+        raise ValueError("observation drift")
+    return groups
+
+
+def _select(
+    question, date, scope, anchors, ids, live, render, count, *,
+    audit=None, grouped_render=None,
+):
     """Maximize complementary coverage, then prefer fewer original tokens.
 
     The optional audit is label-free and contains counts and reason codes only.
@@ -140,6 +154,20 @@ def _select(question, date, scope, anchors, ids, live, render, count, *, audit=N
             audit["attempts"] += 1
             if not plan.refs and plan.tokens > 256:
                 audit["budget_rejections"] += 1
+        if not plan.refs and grouped_render is not None and len(refs) > 1:
+            def grouped(question, cutoff, rows):
+                groups = _grouped_rows(rows)
+                if len(groups) == len(rows):
+                    return render(question, cutoff, rows)
+                return grouped_render(question, cutoff, groups)
+
+            alternative = locked_refill(
+                question, date, refs, inventory, grouped, count, refill=False
+            )
+            if alternative.refs:
+                if alternative.refs != refs:
+                    raise ValueError("grouped evidence drift")
+                return alternative
         return plan
 
     def whole(k):
@@ -252,11 +280,16 @@ def _select(question, date, scope, anchors, ids, live, render, count, *, audit=N
     )
 
 
-def propose(query, record, ids, guarded, render, count, *, exploratory=False, audit=None):
+def propose(
+    query, record, ids, guarded, render, count, *,
+    exploratory=False, audit=None, grouped_render=None,
+):
     """No input for host locks. Only create alternatives for unapproved failures."""
     from agent_memory.retrieval.analyzer import query_content_anchors
 
     same = dict(scope=guarded, wave=guarded, packed=guarded)
+    if grouped_render is not None:
+        same["lossless_wave"] = guarded
     if (
         exploratory is not True
         or guarded["fit"]
@@ -279,11 +312,15 @@ def propose(query, record, ids, guarded, render, count, *, exploratory=False, au
     from .v8_reader_delivery import turns
 
     return _plans(
-        q, date, scope, anchors, ids, turns(record), guarded, render, count, audit=audit
+        q, date, scope, anchors, ids, turns(record), guarded, render, count,
+        audit=audit, grouped_render=grouped_render,
     )
 
 
-def _plans(q, date, scope, anchors, ids, sources, guarded, render, count, *, audit=None):
+def _plans(
+    q, date, scope, anchors, ids, sources, guarded, render, count, *,
+    audit=None, grouped_render=None,
+):
     if any(
         source.text.split(": ", 1)[0] not in ("user", "assistant") for source in sources.values()
     ):
@@ -291,7 +328,7 @@ def _plans(q, date, scope, anchors, ids, sources, guarded, render, count, *, aud
     first = list(ids)
     extra = _followup(scope, first, sources, anchors)
 
-    def run(keys, trace):
+    def run(keys, trace, alternate=None):
         live = {}
         for k in keys:
             src = sources[k]
@@ -300,7 +337,10 @@ def _plans(q, date, scope, anchors, ids, sources, guarded, render, count, *, aud
             role = src.text.split(": ", 1)[0]
             live[k] = Source(sha256(src.text.encode()).hexdigest(), src.occurred_at, role, src.text)
         return (
-            _select(q, date, scope, anchors, keys, live, render, count, audit=trace) or guarded,
+            _select(
+                q, date, scope, anchors, keys, live, render, count,
+                audit=trace, grouped_render=alternate,
+            ) or guarded,
             live,
         )
 
@@ -316,7 +356,14 @@ def _plans(q, date, scope, anchors, ids, sources, guarded, render, count, *, aud
     packed = (
         _extend(q, date, wave, inventory, anchors, render, count) if scope == "preference" else wave
     )
-    return dict(scope=fixed, wave=wave, packed=packed)
+    result = dict(scope=fixed, wave=wave, packed=packed)
+    if grouped_render is not None:
+        # A separate pre-lock arm. Never alter the historical wave or an
+        # admitted packet; the identical mandatory set is solved again.
+        result["lossless_wave"] = wave
+        if not wave["fit"]:
+            result["lossless_wave"], _ = run(first + extra, None, grouped_render)
+    return result
 
 
 def _extend(q, date, wave, live, anchors, render, count):
@@ -335,13 +382,7 @@ def _extend(q, date, wave, live, anchors, render, count):
         return wave
 
     def grouped(question, cutoff, rows):
-        groups = [
-            [stamp, [[i, *body] for i, _, *body in entries]]
-            for stamp, entries in groupby(rows, key=lambda x: x[1])
-        ]
-        if [[i, stamp, *body] for stamp, batch in groups for i, *body in batch] != rows:
-            raise ValueError("observation drift")
-        return render(question, cutoff, groups)
+        return render(question, cutoff, _grouped_rows(rows))
 
     covered = set().union(*(_terms(live[k].text) for k in keys))
     # Prefer explicit preferences which bridge the query to contextual

@@ -68,6 +68,13 @@ def inspect(row, modes=MODES):
             or len(packed["coords"]) != n + 1
         ):
             raise ValueError("moved wave intervals")
+    if "lossless_wave" in modes:
+        wave, new = row["wave"], row["lossless_wave"]
+        if new != wave and (
+            row["guarded"]["fit"] or wave["fit"] or not new["fit"]
+            or row["guarded"]["tokens"] is None
+        ):
+            raise ValueError("replaced a locked or feasible wave")
     return measurements
 
 
@@ -95,10 +102,14 @@ def score(path, expected, corpus, arm="bm25"):
         if "wave" not in modes:
             raise ValueError("missing second wave")
         modes += ("packed",)
+    if "lossless_wave" in rows[0]:
+        if "packed" not in modes:
+            raise ValueError("missing historical packed arm")
+        modes += ("lossless_wave",)
     if any(
         (name in r) != (name in modes)
         for r in rows
-        for name in ("guarded", "scope", "wave", "packed")
+        for name in ("guarded", "scope", "wave", "packed", "lossless_wave")
     ):
         raise ValueError("mixed protocol")
     counts = {r["case_id"]: {arm: inspect(r, modes)} for r in rows}
