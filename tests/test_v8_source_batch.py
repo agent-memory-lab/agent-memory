@@ -130,7 +130,7 @@ def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
     ))
 
 
-def test_project_batch_metadata_matches_single_missing_scope_and_retained_document(store):
+def test_project_batch_metadata_matches_single_missing_scope_and_retained_document(store, request):
     import sqlite3
     from dataclasses import replace
 
@@ -147,10 +147,15 @@ def test_project_batch_metadata_matches_single_missing_scope_and_retained_docume
                 assert scalar["b"]["document_head_sha256"]
                 assert scalar["missing"] is None
                 connection = uow.connection
-                sqlite = isinstance(connection, sqlite3.Connection)
+                # The SQLite UoW exposes a worker proxy, not a raw connection.
+                sqlite = request.node.callspec.params["store"] == "sqlite"
+                columns = set()
 
                 def metadata_only(action, table, column, *_):
-                    if action == sqlite3.SQLITE_READ and table == "events" and column not in {
+                    if action != sqlite3.SQLITE_READ or table != "events":
+                        return sqlite3.SQLITE_OK
+                    columns.add(column)
+                    if column not in {
                         "id", "content_hash", "metadata_json", "archived_at", "partition_key",
                     }:
                         return sqlite3.SQLITE_DENY
@@ -161,6 +166,8 @@ def test_project_batch_metadata_matches_single_missing_scope_and_retained_docume
                 try:
                     many = uow.derived_project_source_proofs
                     rows = await many(scope, ids)
+                    if sqlite:
+                        assert {"content_hash", "metadata_json"} <= columns
                     assert rows == scalar and tuple(rows) == ids
                     rows["a"]["source_sha256"] = "tampered"
                     assert await many(scope, ids) == scalar
