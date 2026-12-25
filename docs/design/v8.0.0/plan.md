@@ -263,3 +263,5 @@ A 至 G 是开发工作包，沿用原有 01 至 04 验收阶段。01 未退出�
 **并行改动协调**　与 [55](https://github.com/agent-memory-lab/agent-memory/pull/55) 对齐历史连接。对 [56](https://github.com/agent-memory-lab/agent-memory/pull/56)、[57](https://github.com/agent-memory-lab/agent-memory/pull/57)、[58](https://github.com/agent-memory-lab/agent-memory/pull/58) 和 [63](https://github.com/agent-memory-lab/agent-memory/pull/63) 比较实验输入和选择器差异，避免重复合入。与 [59](https://github.com/agent-memory-lab/agent-memory/pull/59) 统一计量和适配器，与 [61](https://github.com/agent-memory-lab/agent-memory/pull/61)、[62](https://github.com/agent-memory-lab/agent-memory/pull/62) 复核删除目标与回执。这些独立工作不计入本批实现。
 
 </details>
+
+**R12-E 预测侧封存批次**：使用单独的 `python -m experiments.public_longmemeval.v8_matched_qa PREPARED WEIGHTS PRIVATE_OUTPUT`（仅在已核实预算及隔离后运行）。按题旋转三臂顺序，50×3×2≤300；回读摘要与实际物理用量，未交付的恢复提案不算答案。下一批用独立进程先验证冻结摘要/开发 ID，再加载开发标签及独立可见来源，分别对 proposal 与旧守卫交付判分；报告匹配配对差值、未决上下界、证据覆盖、误拒/误返、实际成本和 P50/P95。未实现完整评分前不启用真实工作流。

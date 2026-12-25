@@ -362,7 +362,9 @@ async def run_matched_arm(policy, query, pool, count, predict):
     return await run_arm("active", query, pool, count, predict, matched_policy=policy)
 
 
-def load_model(path):
+def load_model(path, *, max_calls=200):
+    if max_calls not in (200, 300):
+        raise ValueError("unsupported Reader allowance")
     import llama_cpp
     if (llama_cpp.__version__ != "0.3.23" or sha(path) != WEIGHTS
             or (path.parent / "revision").read_text(encoding="utf-8").strip() != REVISION):
@@ -381,7 +383,7 @@ def load_model(path):
 
     def predict(s):
         ids = encode(s)
-        if len(ids) > INPUT or meter["calls"] >= 200:
+        if len(ids) > INPUT or meter["calls"] >= max_calls:
             raise ValueError("Reader allowance exceeded")
         model.reset()
         result = model.create_completion(prompt=ids, max_tokens=OUTPUT, temperature=0,
