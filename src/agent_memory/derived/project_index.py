@@ -225,3 +225,35 @@ def source_proof(source_id, content_hash, retained, head):
         document_head_event_id=head["payload"]["event_id"] if head else None,
         document_head_sha256=digest(head) if head else None,
     )
+
+
+def source_batch_ids(source_ids):
+    """An optional, bounded set of exact IDs for one fresh metadata read."""
+    from ..consolidation.project_admission import MAX_INPUTS
+
+    if (
+        type(source_ids) is not tuple
+        or len(source_ids) > MAX_INPUTS
+        or any(type(key) is not str or not key for key in source_ids)
+        or len(set(source_ids)) != len(source_ids)
+    ):
+        raise DerivedError("invalid_project_source_batch")
+    return source_ids
+
+
+def source_batch_proofs(source_ids, rows):
+    """Bind only projected metadata to the requested IDs. Missing stays missing."""
+    proofs = dict.fromkeys(source_ids)
+    for row in rows:
+        key = row["id"]
+        if key not in proofs or proofs[key] is not None:
+            raise DerivedError("invalid_project_source_batch")
+        if row["retained_type"] not in {None, "object"}:
+            raise DerivedError("project_source_revision_changed")
+        retained = head = None
+        if row["retained_type"]:
+            retained = {"document_id": row["document_id"], "revision": row["revision"]}
+            if row["generation"] is not None:
+                head = {"generation": row["generation"], "payload": row["payload_json"]}
+        proofs[key] = source_proof(key, row["content_hash"], retained, head)
+    return proofs

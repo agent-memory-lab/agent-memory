@@ -94,7 +94,10 @@ def test_blocked_and_missing_attempts_never_earn_credit_or_look_cheap(blocked):
     assert row["action_accuracy"] == 0.5
     assert result["regressed"] == result["repaired"] == 1 and result["net_action_gain"] == 0
     missing_baseline = replace(BASELINE, decisions=(blocked, b, c))
-    assert compare(before=missing_baseline)["repaired"] == 0
+    incomplete = compare(before=missing_baseline)
+    assert incomplete["repaired"] == 0
+    assert incomplete["task_families"]["macro_net_action_gain"] == 0
+    assert result["task_families"]["macro_net_action_gain"] == 0
 
 
 @pytest.mark.parametrize("changes", [
@@ -148,3 +151,48 @@ def test_exchanging_arms_or_leaking_the_answer_via_action_options_is_rejected():
 ])
 def test_incomplete_lifecycle_accounting_is_unknown(costs):
     assert compare(after=replace(CANDIDATE, costs=costs))["candidate"]["actual_microunits"] is None
+
+
+def test_direct_scoring_rejects_renaming_the_same_repair_across_pairs():
+    # The generic scorer must enforce uniqueness even without replay_skill.
+    control = replace(
+        PLAN.pairs[1],
+        left=replace(C, memory_sha256=A.memory_sha256),
+        right=replace(A, case_id=D.case_id),
+    )
+    plan = replace(PLAN, pairs=(PLAN.pairs[0], control))
+
+    def bind(run):
+        first = next(x for x in run.decisions if x.case_id == A.case_id)
+        rows = (
+            first, b, replace(c, memory_sha256=A.memory_sha256), replace(first, case_id=D.case_id),
+        )
+        return replace(run, plan_sha256=plan.fingerprint, decisions=rows)
+
+    with pytest.raises(ValueError, match="duplicate.*prefix"):
+        compare_policy_replay(plan, bind(BASELINE), bind(CANDIDATE),
+                              expected_plan_sha256=plan.fingerprint)
+
+
+def test_family_summary_exposes_pooled_gain_concentrated_in_one_family():
+    # Four repairs in one family and two regressions in another.
+    family = replace(TEST, task_family="other")
+    third = HistoryPair(family, replace(A, case_id="e", prefix_sha256=digest("e")),
+                        replace(B, case_id="f", prefix_sha256=digest("f")), False)
+    plan = replace(PLAN, pairs=(*PLAN.pairs, third))
+    baseline, candidate = [], []
+    for pair in plan.pairs:
+        for h in (pair.left, pair.right):
+            good = Decision(h.case_id, h.prefix_sha256, h.memory_sha256, h.action, True)
+            bad = replace(good, action="pause" if h.action == "proceed" else "proceed")
+            baseline.append(good if pair is third else bad)
+            candidate.append(bad if pair is third else good)
+    result = compare_policy_replay(
+        plan, replace(BASELINE, plan_sha256=plan.fingerprint, decisions=tuple(baseline)),
+        replace(CANDIDATE, plan_sha256=plan.fingerprint, decisions=tuple(candidate)),
+        expected_plan_sha256=plan.fingerprint,
+    )
+    assert result["net_action_gain"] == 2 / 6
+    assert result["task_families"] == {
+        "count": 2, "improved": 1, "regressed": 1, "macro_net_action_gain": 0,
+    }

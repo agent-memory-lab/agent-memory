@@ -548,6 +548,12 @@ class PostgresMemoryUnitOfWork:
 
         return await project_index.source_metadata(self.connection, scope, source_id)
 
+    async def derived_project_source_proofs(self, scope, source_ids):
+        await self.lock_admission_scope(scope)
+        from . import project_index
+
+        return await project_index.source_metadata_many(self.connection, scope, source_ids)
+
     async def derived_candidates(self, scope, slots):
         from . import derived
 
