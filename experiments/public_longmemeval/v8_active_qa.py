@@ -228,7 +228,7 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
     if matched_policy is not None:
         db.probe_policy = matched_policy
         # The parsed pre-delivery proposal is private, not a coverage or correctness proof.
-        output.update(policy=matched_policy, proposal=None)
+        output.update(policy=matched_policy, proposal=None, recovery=None)
     active = name == "active"
     if active:
         db.state = Belief("unknown")
@@ -247,6 +247,7 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
                             max_elapsed_ms=240000, reader_output_tokens=1024,
                             max_reserved_tokens=262144, max_evidence_items=24)
     reviewed = ()
+    recovery = None
 
     async def stage(purpose):
         checking = purpose == "review"
@@ -298,19 +299,33 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
         db.state = bind_gap(belief(evaluation.answer, initial), query, pool)
         if db.state.state == "unknown":
             output["status"] = "invalid"
-            return end("review_invalid")
-        if matched_policy == "review_only":
+            if matched_policy is None:
+                return end("review_invalid")
+            # A malformed review is unknown, not sufficient. In the matched
+            # experiment only, collect a guarded, private answer proposal.
+            recovery = output["recovery"] = "review_invalid"
+        elif matched_policy == "review_only":
             db.state = Belief(db.state.state, db.state.anchors)
         elif matched_policy == "fixed_probe":
             db.state = Belief(db.state.state, db.state.anchors, question)
     result = await stage("answer")
+    if (matched_policy == "fixed_probe" and db.state.state == "sufficient"
+            and result.reason == "no_new_evidence" and db.probes == 1
+            and output["calls"] == 1):
+        # The fixed query ran but yielded no additional readable evidence.
+        # Re-read the same reviewed keys under the normal guard; do not
+        # promote the result through the original delivery gate.
+        recovery = output["recovery"] = "no_new_evidence"
+        db.state = Belief(db.state.state, db.state.anchors)
+        result = await stage("answer")
     if result.status != "answered":
         return end(result.reason)
     if result.answer.casefold() == "abstain":
-        output["status"] = "abstain"
+        if recovery is None:
+            output["status"] = "abstain"
         if matched_policy is not None:
             output["proposal"] = dict(status="abstain", cited=[], private_answer="")
-        return end("abstain")
+        return end(recovery or "abstain")
     label, sep, answer = result.answer.partition(":")
     try:
         cited = refs(label.strip(), output["sent"])
@@ -320,9 +335,11 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
         output["status"] = "invalid"
         if matched_policy is not None:
             output["proposal"] = dict(status="invalid", cited=[], private_answer="")
-        return end("invalid")
+        return end(recovery or "invalid")
     if matched_policy is not None:
         output["proposal"] = dict(status="hypothesis", cited=list(cited), private_answer=answer.strip())
+    if recovery is not None:
+        return end(recovery)
     if db.state.state == "conflict" and not set(db.state.anchors) <= set(cited):
         return end("unverified_conflict")
     if db.probes and not set(cited).difference(initial):
@@ -334,9 +351,11 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
 async def run_matched_arm(policy, query, pool, count, predict):
     """Compare review-only, one fixed query, and adaptive using the same two-call cap.
 
-    A failed review or no-new-evidence stop can use fewer calls. Actual usage is
-    reported by run_arm; equal upper bounds do not imply equal observed cost.
-    This entry point does not launch a model or change the frozen evaluator.
+    Invalid reviews and sufficient fixed probes without new evidence may
+    collect a private, guarded proposal without releasing an answer. Missing
+    or conflicting evidence still stops on no progress. Actual model usage and
+    elapsed time include recovery; equal call caps do not imply equal cost.
+    This entry point does not change the frozen evaluator.
     """
     if policy not in MATCHED_POLICIES:
         raise ValueError("unknown matched policy")

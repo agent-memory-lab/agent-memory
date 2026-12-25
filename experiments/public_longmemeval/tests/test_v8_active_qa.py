@@ -123,9 +123,46 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
                          ("no_new_evidence", 1, 1))
         self.assertIsNone(item["proposal"])
         for policy in qa.MATCHED_POLICIES:
-            item = await self.call("OK|9|-", matched_policy=policy)
+            item = await self.call("OK|9|-", "1: Kyoto", matched_policy=policy)
             self.assertEqual((item["stop"], item["calls"], item["probes"]),
-                             ("review_invalid", 1, 0))
+                             ("review_invalid", 2, 0))
+            self.assertEqual((item["state"], item["status"], item["recovery"]),
+                             ("unknown", "invalid", "review_invalid"))
+            self.assertEqual(item["proposal"]["private_answer"], "Kyoto")
+            self.assertFalse(item["private_answer"])
+            self.assertEqual(item["cited"], [])
+
+    async def test_fixed_sufficient_no_progress_recovers_private_proposal(self):
+        item = await self.call("OK|1|-", "1: Kyoto",
+                               texts=("Orion meets in Kyoto",), matched_policy="fixed_probe")
+        self.assertEqual((item["stop"], item["probes"], item["calls"]),
+                         ("no_new_evidence", 1, 2))
+        self.assertEqual(item["recovery"], "no_new_evidence")
+        self.assertEqual(item["sent"], item["initial"])
+        self.assertEqual(item["proposal"]["private_answer"], "Kyoto")
+        self.assertEqual(item["status"], "partial")
+        self.assertFalse(item["private_answer"])
+        self.assertEqual(item["cited"], [])
+
+    async def test_recovery_does_not_promote_abstention_or_invalid_answer(self):
+        for raw, status in (("ABSTAIN", "abstain"), ("9: Kyoto", "invalid")):
+            item = await self.call("invalid review", raw, matched_policy="adaptive")
+            self.assertEqual(item["stop"], "review_invalid")
+            self.assertEqual(item["proposal"]["status"], status)
+            self.assertEqual(item["status"], "invalid")
+            self.assertFalse(item["private_answer"])
+
+    async def test_recovery_still_rechecks_all_read_records(self):
+        item = await self.call("invalid review", "1: Kyoto", invalidate=True,
+                               matched_policy="adaptive")
+        self.assertEqual(item["recovery"], "review_invalid")
+        self.assertIsNone(item["proposal"])
+        self.assertFalse(item["private_answer"])
+        item = await self.call("OK|1|-", "1: Kyoto", invalidate=True,
+                               texts=("Orion meets in Kyoto",), matched_policy="fixed_probe")
+        self.assertEqual(item["recovery"], "no_new_evidence")
+        self.assertIsNone(item["proposal"])
+        self.assertFalse(item["private_answer"])
 
     async def test_matched_proposal_is_separate_from_delivery(self):
         item = await self.call("MISS|1|confirmed", "1: Kyoto", matched_policy="adaptive")
