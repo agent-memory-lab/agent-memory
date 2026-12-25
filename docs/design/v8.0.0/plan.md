@@ -70,6 +70,8 @@ python -m experiments.public_longmemeval.v8_active_triage job.log
 
 ### R12-E 调用上限匹配的实验入口
 
+**首批真实诊断后的决策（2026-12-25）**　[原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)显示主动组相对紧凑 BM25 诊断净退化 10/50，非正式准确率。[台账](task.md)记录完整计量和匿名归因。先冻结匹配对照并分别评估 REVIEW 无效输出、前提语义支持、补查无新增/无相关新增、最终交付守卫四个因素；已充分且无新证据的对照允许原包复答作为诊断，未解决缺证或冲突保持未知。原始提案与统一交付门槛分开计量，不能以强制引用新增来源替代语义支持；不放宽授权与撤权终验。旧作业不重跑，新的真实推理在预算与协议核实后才执行。
+
 `v8_active_qa.run_matched_arm(policy, query, pool, count, predict)` 提供 `review_only`、`fixed_probe`、`adaptive` 三种显式实验策略。三组共享原问题、紧凑首包、评估与回答模板、最多两次真实 Reader 调用及相同终验；固定组只按原问题在未见记录中排名一次，即使评估已充分也尝试补查，复答组不新增检索。无进展或评估异常提前停止，实际调用数、输入和费用仍分别核算，不能称为等成本。仅在实验返回值内保留终验后的已解析提案与交付结果，前者不得作为已核实答案或写入公开日志。原三组 CLI、冻结作业、独立评分程序及其触发条件保持不变。
 
 先用 `python -m unittest -v experiments.public_longmemeval.tests.test_v8_active_qa` 验证相同首包和评估提示、固定查询词、无进展、真实用量和读后失效等反例。下一步待首批运行、费用与裁判复核后，另行冻结匹配三组的预测和独立评分协议；本入口尚未获得真实问答收益。
