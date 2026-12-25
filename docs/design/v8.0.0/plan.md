@@ -37,6 +37,25 @@
 - 对每组记录实际阅读、规划、补查和裁判调用，输入输出 Token、费用、检索和端到端 P50/P95。使用缓存时同时报告逻辑用量与真实执行量。未测项写明原因，不把免费运行折算成生产零成本。
 - 先报告答对增减和错误拒答。逐题归因于首轮缺证、错误收集、反证未核、组包损失、阅读错误或评分问题。查到新来源但没有改变正确性，单列额外成本。按题配对区间仅用于开发诊断，正式比较执行下文的同协议独立验收。
 
+## 原生事件问答与真实对照分开验收
+
+在隔离的 SQLite 上使用已经初始化的 `AgentMemory.local`，保持同一作用域与检索上限。公开实验使用的 `load_model` 返回本地分词计数函数和推理函数。也可以注入返回相同计量信息的受控 Reader，复验如下行为。每次请求最多一次补查、两次模型调用。提交给模型前预留完整输出预算和第二轮所需材料，核对处理期间读入的所有记录。无法核实回执时阻断交付并记录未知用量。
+
+```python
+from experiments.public_longmemeval.v8_active_native import answer_current
+
+proposal = await answer_current(memory, question, count, predict, max_tokens=2176)
+```
+
+检查 `proposal.state`、`reason`、`citations`、实际调用量和未知用量。原生案例的两条来源均须保留。若第二轮只引用新证据、生成期间有读取材料被删除或预算不足，返回空答复。原生入口未接生产开关。日历时间、现行有效期与历史视图仍走原有受控接口。
+
+使用同一次作业的完整脱敏日志复核配对收益。若仅有覆盖行，追加 `--coverage-only` 并放在文件名前。工具拒绝缺题、重复题和不一致分母。诊断中把未决判分单列，未交付不计成功。新标注命中但没有改善判分的题单独计量。出现预期外停止时，先复核该题时间边界和同一含义的其他证据，再归因于决策错误。
+
+```bash
+python -m unittest -v experiments.public_longmemeval.tests.test_v8_active_native experiments.public_longmemeval.tests.test_v8_active_triage
+python -m experiments.public_longmemeval.v8_active_triage job.log
+```
+
 ## 先运行，再复核
 
 Python 3.13 在仓库根目录执行。第一条命令同时安装测试依赖。

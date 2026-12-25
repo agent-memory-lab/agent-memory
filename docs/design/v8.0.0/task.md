@@ -15,6 +15,12 @@
 | R12-E · V8-02、03、28 | 后续对照 | 增加相同调用数无补查、固定补查、256 Token 压力档、无记忆、E5、RRF 和原文强基线。按来源缺失、冲突、压缩、阅读和评分归因，按同成本比较有据答案净收益 |
 | R12-F · V8-09、10、20 | 验收待条件满足 | 校准独立裁判，冻结方法和成本上限，再启用 450 题独立留出。学习只在独立任务族、时序和工具版本上评估。无净收益则保持停用 |
 
+### 修订 12 实施记录
+
+- [PR #82](https://github.com/agent-memory-lab/agent-memory/pull/82) 的 [ca6b4bce](https://github.com/agent-memory-lab/agent-memory/commit/ca6b4bcee719c9659dddec7b6140a010b7028e76) 已启动[三组真实问答](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)。评测按该提交冻结，结果按原运行登记。后续增加原生验证和日志复盘，不重复触发。计入真实模型预测前仍需核对 50 题封存清单、计量及独立判分。
+- R12-B、C 已另接[原生事件问答](../../../experiments/public_longmemeval/v8_active_native.py)。[SQLite 回归](../../../experiments/public_longmemeval/tests/test_v8_active_native.py)使用真实临时库和受控 Reader，核对补查、作用域、预算、冲突、回执、注册事实分流及引用与非引用材料的擦除。未跑原生 PostgreSQL 问答与原生模型质量验收。
+- R12-D 已有[配对复盘工具](../../../experiments/public_longmemeval/v8_active_triage.py)。先比较紧凑与全预算基线，再检查主动组何时过早停止、补查未增益或补证后仍误答。50 题配对以同一份预测为准，判分未决不算作修复或退化。首次提交后新增代码仅用于原生验证和离线分析，当前开发结果仍待核对。
+
 ### 诊断起点
 
 - [12 月 25 日预算与坐标回放](https://github.com/agent-memory-lab/agent-memory/actions/runs/51735285473/job/159933393550)的 `packed` 在 BM25、E5、RRF 上分别有 14、10、13 题保留全部标注整轮，分母为 44 道可答题。新增无损分组与原补查方案等分。此轮没有运行真实问答，不能转记到 R12-D。
