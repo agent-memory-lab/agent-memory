@@ -1,6 +1,7 @@
 """Synthetic job logs only. No model, dataset or network."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from itertools import product
 import json
 import unittest
 from unittest.mock import patch
@@ -62,17 +63,63 @@ class TestTriage(unittest.TestCase):
         pair = result["pairs"]["active_minus_bm25"]["all"]
         self.assertEqual(pair["counts"], dict(repair=1, regression=3, unresolved=1, both_yes=45))
         self.assertEqual(pair["extra"]["input"], 490)
+        self.assertEqual(pair["resolved_pairs"], dict(n=49, yes=dict(active=46, bm25=48), delta_pp=-200/49))
+        self.assertEqual(pair["full_delta_pp"], dict(worst=-6, best=-4))
         same = result["pairs"]["active_minus_bm25_full"]["labels_added_same_judgement"]
         self.assertEqual((same["n"], same["extra"]["calls"]), (1, 1))
         self.assertEqual(result["pairs"]["bm25_full_minus_bm25"]["all"]["counts"]["repair"], 1)
         self.assertEqual(counts["active_no_delivery"], 1)
         self.assertEqual(counts["complete_but_rejected"], 1)
 
+    def test_one_or_both_unresolved(self):
+        rows = fixture()
+        for i in (0, 3):
+            rows[i][1]["verdicts"]["bm25"] = "unresolved"
+        rows[1][1]["verdicts"]["active"] = "unresolved"
+        pair = t.analyze(lines(rows))["pairs"]["active_minus_bm25"]["all"]
+        self.assertEqual(pair["unresolved"], dict(by_arm=dict(active=2, bm25=2),
+                                                  either=3, both=1, one_only=2))
+        self.assertEqual(pair["resolved_pairs"]["n"], 47)
+        self.assertEqual(pair["full_delta_pp"], dict(worst=-8, best=0))
+
+    def test_all_verdict_combinations_and_empty_subset(self):
+        coverage = {"k": fixture()[0][0]}
+        possible = dict(yes=[1], no=[0], no_delivery=[0], unresolved=[0, 1])
+        for a, b in product(possible, repeat=2):
+            with self.subTest(active=a, bm25=b):
+                verdicts = {"k": dict(active=a, bm25=b)}
+                pair = t.compare(coverage, verdicts, ["k"], "active", "bm25")
+                values = [100 * (x-y) for x, y in product(possible[a], possible[b])]
+                self.assertEqual(pair["full_delta_pp"], dict(worst=min(values), best=max(values)))
+                self.assertEqual(pair["resolved_pairs"]["n"], int(len(values) == 1))
+                self.assertEqual(pair["resolved_pairs"]["delta_pp"], values[0] if len(values) == 1 else None)
+        empty = t.compare(coverage, verdicts, [], "active", "bm25")
+        self.assertIsNone(empty["full_delta_pp"])
+        self.assertIsNone(empty["resolved_pairs"]["delta_pp"])
+
+    def test_official_keys_and_cross_stage_seals(self):
+        rows = fixture()
+        ids = t.development()
+        self.assertEqual(len(ids), 50)
+        for key, (c, v) in zip(sorted(ids), rows, strict=True):
+            c["case_id"] = v["case_id"] = key
+        record = list(lines(rows))
+        control = "ACTIVE_CONTROL " + json.dumps(dict(prediction_sha="f"*64, dataset=t.DATASET_SHA256))
+        judged = control.replace("CONTROL", "RESULT")
+        self.assertEqual(t.analyze(record + [control, judged], cohort=ids)["prediction_sha"], "f"*64)
+        self.assertFalse(t.analyze(record + [control], True, cohort=ids)["judged"])
+        for extra in ([], [control], [control, judged.replace("f"*64, "a"*64)]):
+            with self.assertRaises(ValueError):
+                t.analyze(record + extra, cohort=ids)
+        with self.assertRaises(ValueError):
+            t.analyze(record + [control, judged], cohort=set())
+
     def test_no_judge_yet(self):
         coverage = list(lines(fixture()))[:51]
         result = t.analyze(coverage, coverage_only=True)
         self.assertFalse(result["judged"])
         self.assertNotIn("diagnostic", result)
+        self.assertNotIn("resolved_pairs", result["pairs"]["active_minus_bm25"]["all"])
         with self.assertRaises(ValueError):
             t.analyze(coverage)
 

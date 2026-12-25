@@ -101,3 +101,13 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
         record["sessions"][0]["turns"][0]["has_answer"] = True
         with self.assertRaises(ValueError):
             qa.projection(record, NOW)
+
+    def test_inventory_fallback_and_collision(self):
+        pool = qa.projection(fixture("Orion uses Violet", "Amber changed"), NOW)
+        one, two = pool
+        fallback = qa.bind_gap(qa.Belief("missing", (one,), "Amber"), QUERY, pool)
+        self.assertEqual(fallback.gap, QUERY["question"])
+        bound = qa.bind_gap(qa.Belief("missing", (one,), "Violet Amber"), QUERY, pool)
+        self.assertEqual(bound.gap, "violet")
+        changed = qa.bind_gap(qa.Belief("conflict", (one, two), "Amber"), QUERY, pool)
+        self.assertIn("corrected", changed.gap)

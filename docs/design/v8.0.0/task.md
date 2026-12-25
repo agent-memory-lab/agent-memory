@@ -21,6 +21,12 @@
 - R12-B、C 已另接[原生事件问答](../../../experiments/public_longmemeval/v8_active_native.py)。[SQLite 回归](../../../experiments/public_longmemeval/tests/test_v8_active_native.py)使用真实临时库和受控 Reader，核对补查、作用域、预算、冲突、回执、注册事实分流及引用与非引用材料的擦除。未跑原生 PostgreSQL 问答与原生模型质量验收。
 - R12-D 已有[配对复盘工具](../../../experiments/public_longmemeval/v8_active_triage.py)。先比较紧凑与全预算基线，再检查主动组何时过早停止、补查未增益或补证后仍误答。50 题配对以同一份预测为准，判分未决不算作修复或退化。首次提交后新增代码仅用于原生验证和离线分析，当前开发结果仍待核对。
 
+### R12-D / E 复核记录
+
+- [60bc745a 的 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730) 24/24 通过，[容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278675)两个架构通过。[双库归档](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730/artifacts/17835936544)共 8,947 项，8,946 通过，SQLite 跳过 1 项 PostgreSQL 专用锁交错测试，另有 2 项升级回滚演练通过。29 项新增回归在 Linux、Windows 和 macOS 分别通过。此处只记录该提交。
+- 接续[同成本对照复核](https://github.com/agent-memory-lab/agent-memory/pull/82#issuecomment-8060221500)。增加同一问题两属性、跨主体词义碰撞和缺口词退回原问题的受控反例。原生入口可阻断遗漏初始来源的提案。但两条引用齐全、模型错误合并不同主体时，仍可能产生未验证的候选答复。后续要检验前提与主体、时态及修订的对应关系。引用齐全不得记作语义支持。
+- 脱敏复盘增加 16 种两组裁判结果组合、单侧及双侧未决、预测摘要不一致和开发 ID 变动的验证。使用 `resolved_pairs` 和 `full_delta_pp` 并列汇报。首轮三组和下一轮匹配调用上限的检验分别登记，禁止混用。
+
 ### 诊断起点
 
 - [12 月 25 日预算与坐标回放](https://github.com/agent-memory-lab/agent-memory/actions/runs/51735285473/job/159933393550)的 `packed` 在 BM25、E5、RRF 上分别有 14、10、13 题保留全部标注整轮，分母为 44 道可答题。新增无损分组与原补查方案等分。此轮没有运行真实问答，不能转记到 R12-D。

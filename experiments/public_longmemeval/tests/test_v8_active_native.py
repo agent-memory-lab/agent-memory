@@ -126,3 +126,20 @@ class TestNativeActive(unittest.IsolatedAsyncioTestCase):
                                      fact_questions={"deployment": policy}) as memory:
             with self.assertRaisesRegex(ValueError, "registered fact"):
                 await answer_current(memory, "deployment", count, None)
+
+    async def test_partial_citation_on_two_attributes(self):
+        await self.memory.remember("Deployment window is Friday.")
+        partial = await self.ask("OK|1,2|-", "1: Violet on Friday")
+        complete = await self.ask("OK|1,2|-", "1,2: Violet on Friday")
+        self.assertEqual(partial.reason, "missing_anchor")
+        self.assertFalse(partial.answer or partial.citations)
+        self.assertEqual(len(complete.citations), 2)
+        self.assertFalse(complete.entailment_verified)
+
+    async def test_wrong_subject_is_not_proven_by_citation_count(self):
+        await self.memory.remember("A different deployment uses Amber.")
+        # Deliberately wrong model. Both sources exist but this does not prove
+        # that the two references describe the same deployment.
+        result = await self.ask("OK|1,2|-", "1,2: Violet has been renamed Amber.")
+        self.assertEqual(result.reason, "hypothesis")
+        self.assertFalse(result.entailment_verified)

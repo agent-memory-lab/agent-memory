@@ -1,4 +1,4 @@
-"""Offline R12 diagnosis. Run python v8_active_triage.py [--coverage-only] [job.log ...].
+"""Offline R12 diagnosis. Run python -m experiments.public_longmemeval.v8_active_triage [--coverage-only] [job.log ...].
 
 Use one job, or pipe its raw logs via stdin. Coverage flags refer to labelled turns,
 not semantic sufficiency. Cost deltas sum Reader/retrieval usage, excluding judge.
@@ -9,13 +9,17 @@ import math
 import re
 import sys
 from collections import Counter, defaultdict
+from hashlib import sha256
+
+from .v8_preflight import MANIFEST_SHA256, PROTOCOL_DIR
+from .public_retrieval import DATASET_SHA256
 
 ARMS = ("bm25", "bm25_full", "active")
 PAIRS = (("active", "bm25"), ("active", "bm25_full"), ("bm25_full", "bm25"))
 COST = ("calls", "input", "output", "scanned", "retrieval_ms", "ms")
 VERDICTS = ("yes", "no", "no_delivery", "unresolved")
 LINE = re.compile(r"^(?:[^\t]+\t[^\t]+\t)?(?:\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)\s+)?"
-                  r"ACTIVE_(COVERAGE|VERDICT)\s+(.+)$")
+                  r"ACTIVE_(COVERAGE|VERDICT|CONTROL|RESULT)\s+(.+)$")
 
 
 def check(ok):
@@ -23,7 +27,8 @@ def check(ok):
         raise ValueError("invalid diagnostic input")
 
 
-def read(lines, coverage_only):
+def read(lines, coverage_only, cohort=None):
+    seals = {}
     coverage, verdicts = {}, {}
     for line in lines:
         match = LINE.match(line.lstrip("\ufeff \t"))
@@ -31,6 +36,12 @@ def read(lines, coverage_only):
             continue
         kind, raw = match.groups()
         row = json.loads(raw)
+        if kind in ("CONTROL", "RESULT"):
+            checksum = row["prediction_sha"]
+            check(kind not in seals and row["dataset"] == DATASET_SHA256
+                  and re.fullmatch(r"[0-9a-f]{64}", checksum))
+            seals[kind] = checksum
+            continue
         key = row["case_id"]
         table = coverage if kind == "COVERAGE" else verdicts
         check(re.fullmatch(r"case-[0-9a-f]{24}", key) and key not in table)
@@ -40,7 +51,10 @@ def read(lines, coverage_only):
                                    else verdicts.keys() == coverage.keys()))
     check(sum(r["abstain"] for r in coverage.values()) == 6)
     check(sum(r["required"] for r in coverage.values()) == 79)
-    return coverage, {} if coverage_only else verdicts
+    if cohort is not None:
+        check(set(coverage) == cohort and "CONTROL" in seals and (coverage_only or "RESULT" in seals))
+    check(len(set(seals.values())) <= 1)
+    return coverage, {} if coverage_only else verdicts, seals.get("CONTROL")
 
 
 def validate(row, verdict):
@@ -104,11 +118,15 @@ def flags(row):
 
 def compare(coverage, verdicts, keys, new, base):
     delta, outcomes = Counter(), defaultdict(list)
+    yes, unknown = Counter(), Counter({new: 0, base: 0})
     for key in keys:
         arms = coverage[key]["arms"]
         delta.update({k: arms[new][k] - arms[base][k] for k in COST})
         if verdicts:
             before, after = verdicts[key][base], verdicts[key][new]
+            for arm in (new, base):
+                yes[arm] += verdicts[key][arm] == "yes"
+                unknown[arm] += verdicts[key][arm] == "unresolved"
             if "unresolved" in (before, after):
                 outcome = "unresolved"
             # Non-delivery cannot earn a yes. Unknown judgements stay unpaired.
@@ -119,14 +137,26 @@ def compare(coverage, verdicts, keys, new, base):
             outcomes[outcome].append(key)
     result = dict(n=len(keys), extra={k: round(delta[k], 3) for k in COST})
     if verdicts:
-        result.update(counts={k: len(ids) for k, ids in outcomes.items()},
+        counts = {k: len(ids) for k, ids in outcomes.items()}
+        n, either = len(keys), counts.get("unresolved", 0)
+        resolved, both = n - either, unknown.total() - either
+        repaired, lost = counts.get("repair", 0), counts.get("regression", 0)
+        shared = counts.get("both_yes", 0)
+        # For full-sample bounds keep known results even on one-sided unresolved pairs.
+        diff = yes[new] - yes[base]
+        result.update(counts=counts,
+                      unresolved=dict(by_arm=dict(unknown), either=either, both=both, one_only=either - both),
+                      resolved_pairs=dict(n=resolved, yes={new: shared + repaired, base: shared + lost},
+                                          delta_pp=100 * (repaired - lost) / resolved if resolved else None),
+                      full_delta_pp=dict(worst=100 * (diff - unknown[base]) / n,
+                                         best=100 * (diff + unknown[new]) / n) if n else None,
                       changed={k: ids for k, ids in outcomes.items() if k in
                                ("repair", "regression", "unresolved")})
     return result
 
 
-def analyze(lines, coverage_only=False):
-    coverage, verdicts = read(lines, coverage_only)
+def analyze(lines, coverage_only=False, cohort=None):
+    coverage, verdicts, seal = read(lines, coverage_only, cohort)
     ids = sorted(coverage)
     groups = defaultdict(list)
     for key in ids:
@@ -141,7 +171,7 @@ def analyze(lines, coverage_only=False):
                     groups[name + "_" + decision].append(key)
             if verdicts[key]["active"] == "no" and row["arms"]["active"]["sent_complete"]:
                 groups["complete_but_rejected"].append(key)
-    result = dict(n=len(ids), judged=bool(verdicts), formal_gate=False, qa_accuracy=None,
+    result = dict(n=len(ids), prediction_sha=seal, judged=bool(verdicts), formal_gate=False, qa_accuracy=None,
                   counts={k: len(v) for k, v in groups.items()}, flags=dict(groups), pairs={})
     if verdicts:
         result["diagnostic"] = {a: dict(Counter(v[a] for v in verdicts.values())) for a in ARMS}
@@ -158,11 +188,20 @@ def analyze(lines, coverage_only=False):
     return result
 
 
+def development():
+    raw = (PROTOCOL_DIR / "manifest.json").read_bytes()
+    check(sha256(raw).hexdigest() == MANIFEST_SHA256)
+    name = "development.case-ids.json"
+    ids = (PROTOCOL_DIR / name).read_bytes()
+    check(sha256(ids).hexdigest() == json.loads(raw)["artifacts"][name])
+    return set(json.loads(ids))
+
+
 def main(argv):
     coverage_only = argv[:1] == ["--coverage-only"]
     try:
         with fileinput.input(files=argv[int(coverage_only):] or ["-"], encoding="utf-8") as lines:
-            text = json.dumps(analyze(lines, coverage_only), allow_nan=False, sort_keys=True)
+            text = json.dumps(analyze(lines, coverage_only, development()), allow_nan=False, sort_keys=True)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError, OSError):
         print("Incomplete or invalid R12 diagnostic log.", file=sys.stderr)
         return 2
