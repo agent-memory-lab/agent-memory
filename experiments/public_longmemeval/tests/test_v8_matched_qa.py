@@ -17,7 +17,9 @@ def seal_fixture():
     delivery = dict(status="hypothesis", private_answer="Kyoto", cited=[source])
     receipt = dict(initial=[source], sent=[source], anchors=[source], state="sufficient",
                    calls=2, input=200, output=16, ms=10, retrieval_ms=1, scanned=2,
-                   dispatches=[dict(stage=s, input=100, output=8, ms=2) for s in ("review", "answer")],
+                   dispatches=[dict(stage=s, input=100, output=8, ms=2,
+                                    prompt_sha256=sha256(s.encode()).hexdigest())
+                               for s in ("review", "answer")],
                    stop="answered", probes=0, recovery=None, proposal=deepcopy(delivery), **delivery)
     arms = {p: dict(deepcopy(receipt), policy=p) for p in matched.POLICIES}
     fixed = arms["fixed_probe"]
@@ -50,6 +52,23 @@ class TestMatchedSeal(unittest.TestCase):
         ):
             seal, ids, visible = seal_fixture()
             mutate(seal)
+            with self.assertRaises(ValueError):
+                matched.validate_seal(seal, ids, visible)
+
+    def test_equal_length_different_review_prompt_is_rejected(self):
+        seal, ids, visible = seal_fixture()
+        seal["rows"][0]["arms"]["adaptive"]["dispatches"][0]["prompt_sha256"] = "a" * 64
+        with self.assertRaises(ValueError):
+            matched.validate_seal(seal, ids, visible)
+
+    def test_missing_or_malformed_prompt_receipt_is_rejected(self):
+        for value in (None, "0" * 63, "g" * 64, 42):
+            seal, ids, visible = seal_fixture()
+            receipt = seal["rows"][0]["arms"]["adaptive"]["dispatches"][1]
+            if value is None:
+                del receipt["prompt_sha256"]
+            else:
+                receipt["prompt_sha256"] = value
             with self.assertRaises(ValueError):
                 matched.validate_seal(seal, ids, visible)
 

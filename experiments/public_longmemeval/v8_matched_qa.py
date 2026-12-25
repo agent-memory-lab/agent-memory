@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -20,7 +21,7 @@ LIMIT = 300
 PINS = dict(dataset=qa.DATASET_SHA256, revision=qa.REVISION, weight_sha=qa.WEIGHTS,
             template_sha=qa.TEMPLATE, seed=20261225, initial_limit=qa.INITIAL,
             input_limit=qa.INPUT, output_limit=qa.OUTPUT,
-            schema="v8-matched-qa/1", call_limit=LIMIT)
+            schema="v8-matched-qa/2", call_limit=LIMIT)
 
 
 def require(ok):
@@ -67,7 +68,9 @@ def validate_arm(policy, item, visible=None):
     for step in steps:
         require(type(step["input"]) is int and 1 <= step["input"] <= qa.INPUT
                 and type(step["output"]) is int and 0 <= step["output"] <= qa.OUTPUT
-                and number(step["ms"]) and step["ms"] <= item["ms"])
+                and number(step["ms"]) and step["ms"] <= item["ms"]
+                and type(step.get("prompt_sha256")) is str
+                and re.fullmatch(r"[0-9a-f]{64}", step["prompt_sha256"]) is not None)
     require(sum(s["input"] for s in steps) == inp and sum(s["output"] for s in steps) == out)
     initial = source_ids(item["initial"], visible)
     sent = source_ids(item["sent"], visible)
@@ -130,7 +133,8 @@ def validate_seal(seal, cohort, visible_by_case=None):
             validate_arm(policy, item, visible)
             total.update({k: item[k] for k in METERS})
         require(all(arms[p]["initial"] == arms[POLICIES[0]]["initial"] for p in POLICIES))
-        review = [a["dispatches"][0]["input"] if a["dispatches"] else None for a in arms.values()]
+        review = [(a["dispatches"][0]["input"], a["dispatches"][0]["prompt_sha256"])
+                  if a["dispatches"] else None for a in arms.values()]
         require(len(set(review)) == 1)
     require(set(seal["usage"]) == set(METERS)
             and all(type(seal["usage"][k]) is int and seal["usage"][k] == total[k] for k in METERS)

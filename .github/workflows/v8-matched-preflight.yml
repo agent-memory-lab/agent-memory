@@ -1,0 +1,108 @@
+name: V8 R12-E matched QA offline preflight
+on:
+  push:
+    branches: [codex/v8-r12-active-qa]
+    paths: [.github/workflows/v8-matched-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-r12-e-offline-preflight
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3271dc8898d173fbf861ba038d07783a7874fb03
+          path: judge-probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9e0b455f4ef0e2ab8f2e582289761153549043fc
+          path: upstream
+          repository: xiaowu0162/LongMemEval
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Assemble pinned judge and verify matched interface without inference
+        run: |
+          set -euo pipefail
+          umask 077
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py judge-work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py judge-work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
+          cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/{v8_active_score,v8_active_qa,v8_matched_qa,v8_matched_score,v8_candidate_depth,v8_preflight,public_retrieval}.py judge-work/experiments/public_longmemeval/
+          cp -R experiments/public_longmemeval/protocol/. judge-work/experiments/public_longmemeval/protocol/
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_active_qa experiments.public_longmemeval.tests.test_v8_active_score experiments.public_longmemeval.tests.test_v8_matched_qa experiments.public_longmemeval.tests.test_v8_matched_score
+          (cd judge-work && python -m experiments.public_longmemeval.v8_gpt_oss_official_probe ../upstream/src/evaluation/evaluate_qa.py)
+      - name: Verify pinned rubric and classifier adapter contract with a fake backend
+        working-directory: judge-work
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter
+          from inspect import signature
+          from pathlib import Path
+          from unittest.mock import patch
+          from experiments.public_longmemeval import v8_matched_score as matched
+          from experiments.public_longmemeval import v8_gpt_oss_obligation_judge as runner
+          from experiments.public_longmemeval import v8_gpt_oss_official_probe as rubric
+
+          upstream = Path("../upstream/src/evaluation/evaluate_qa.py")
+          expected = signature(runner.open_classifier)
+          usage = Counter()
+          def fake(*args, **kwargs):
+              bound = expected.bind(*args, **kwargs)
+              assert bound.arguments["max_calls"] == matched.JUDGE_LIMIT == 150
+              assert bound.arguments["case_sensitive"] is False
+              assert not bound.arguments["path"].exists()
+              builder = bound.arguments["prompt_builder"]
+              def classify(row, axis):
+                  rule, raw = builder(row, axis)
+                  assert rule and raw
+                  usage.update(calls=1, input=10, output=1)
+                  return True, "valid"
+              return classify, usage
+
+          with patch.object(runner, "open_classifier", side_effect=fake) as open_classifier:
+              judge = matched.pinned_judge(upstream, Path("never-download-weights.gguf"))
+              assert judge.ledger()["calls"] == 0
+              open_classifier.assert_not_called()
+              assert judge(rubric.POLICY[0][0], "official") == (True, "valid")
+              assert judge.ledger() == dict(requested=1, calls=1, input=10, output=1)
+              open_classifier.assert_called_once()
+          print("MATCHED_PREFLIGHT_OK: pinned interface and mock receipt only; no model or dataset")
+          PY
