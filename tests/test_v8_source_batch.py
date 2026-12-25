@@ -49,7 +49,7 @@ def _count_metadata_calls(monkeypatch, engine):
     return calls
 
 
-@pytest.mark.parametrize("risk_count", [4, 16])
+@pytest.mark.parametrize("risk_count", [1, 4, 16])
 def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
     """Run once for correctness. Set AGENT_MEMORY_BATCH_PAIRS=8 for timing.
     Rotate four arms and mirror the next block.
@@ -78,6 +78,28 @@ def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
                 )
                 assert initial[arm]["answer_status"] == "resolved"
             calls = _count_metadata_calls(monkeypatch, engine)
+            # Count actual logical content/certificate writes, independently of timing.
+            # A put may update an existing key; distinguish it from new revisions.
+            kinds = ("question_content", "question_certificate")
+            seen = {
+                arm: {
+                    kinds[0]: {answer["content_revision_id"]},
+                    kinds[1]: {answer["certificate_revision_id"]},
+                }
+                for arm, answer in initial.items()
+            }
+            async with engine.repository.unit_of_work() as uow:
+                before_records = {kind: len(await uow.derived_records(scope, kind)) for kind in kinds}
+            writes = []
+            cls = type(engine.repository.unit_of_work())
+            put = cls.derived_put
+
+            async def observed(uow, scope, kind, identity, payload):
+                if kind in kinds:
+                    writes.append((kind, identity))
+                return await put(uow, scope, kind, identity, payload)
+
+            monkeypatch.setattr(cls, "derived_put", observed)
             trials = []
             for repeat in range(count):
                 clock[0] += timedelta(seconds=120)
@@ -92,6 +114,7 @@ def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
                 result = {}
                 for arm in order:
                     calls.update(single=0, batch=0)
+                    writes.clear()
                     sample = await _measure_refresh(services[arm], ids[arm], repeat)
                     metrics, body, cert, proof, trace = sample
                     metrics.update(calls)
@@ -111,6 +134,23 @@ def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
                         assert body.id == initial[arm]["content_revision_id"]
                         assert trace["compute_mode"] == "proof_reuse"
                         assert metrics["groups_evaluated"] == 0
+                    expected = [(kinds[1], cert.id)]
+                    if arm.endswith("_full"):
+                        expected.insert(0, (kinds[0], body.id))
+                    assert writes == expected
+                    # Serialize only after the timed operation, with no raw values in JUnit.
+                    for kind, value in zip(kinds, (body, cert)):
+                        written = (kind, value.id) in writes
+                        is_new = written and value.id not in seen[arm][kind]
+                        metrics[kind + "_puts"] = int(written)
+                        metrics[kind + "_new_revisions"] = int(is_new)
+                        metrics[kind + "_logical_put_bytes"] = (
+                            len(json.dumps(value.payload(), ensure_ascii=False,
+                                           sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                            if written else 0
+                        )
+                        if written:
+                            seen[arm][kind].add(value.id)
                     result[arm] = sample
                 _, a, ac, sa, _ = result["scalar"]
                 for _, b, bc, sb, _ in result.values():
@@ -123,6 +163,14 @@ def test_source_batch_end_to_end(store, monkeypatch, request, risk_count):
                     for key in ("sources", "candidates", "query_generations"):
                         assert sa[key] == sb[key]
                 trials.append({arm: sample[0] for arm, sample in result.items()})
+            # Verify distinct revision growth against the actual isolated backend.
+            async with engine.repository.unit_of_work() as uow:
+                for kind in kinds:
+                    growth = len(await uow.derived_records(scope, kind)) - before_records[kind]
+                    assert growth == sum(
+                        metrics[kind + "_new_revisions"]
+                        for trial in trials for metrics in trial.values()
+                    )
             return trials
 
     request.node.user_properties.append((
