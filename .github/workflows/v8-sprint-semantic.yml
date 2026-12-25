@@ -1,0 +1,206 @@
+name: V8 sealed four-arm local rubric diagnostic
+on:
+  push:
+    branches: [codex/v8-sprint-semantic-1223]
+    paths: [.github/workflows/v8-sprint-semantic.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-sprint-semantic-20261222
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 851e0529bdca64606a00135acbe3aadd92f94cf2
+          path: reader-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ee526a6ea12aee93a4e915253f860d857a7d1164
+          path: qa-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3271dc8898d173fbf861ba038d07783a7874fb03
+          path: judge-probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9e0b455f4ef0e2ab8f2e582289761153549043fc
+          path: upstream
+          repository: xiaowu0162/LongMemEval
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Validate latest-base accounting gate and pinned packing dependency
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/v8qa-private"
+          test "$(git -C qa-work rev-parse HEAD)" = ee526a6ea12aee93a4e915253f860d857a7d1164
+          cp qa-work/experiments/public_longmemeval/v8_native_e5_{depth,causal_qa}.py experiments/public_longmemeval/
+          cp qa-work/experiments/public_longmemeval/tests/test_v8_native_e5_{depth,causal_qa}.py experiments/public_longmemeval/tests/
+          cmp reader-work/experiments/public_longmemeval/public_retrieval.py judge-work/experiments/public_longmemeval/public_retrieval.py
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py judge-work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py judge-work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
+          cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/v8_sealed_four_arm.py judge-work/experiments/public_longmemeval/
+          python -m unittest experiments.public_longmemeval.tests.test_v8_sealed_four_arm
+          (cd judge-work && python -m experiments.public_longmemeval.v8_gpt_oss_official_probe ../upstream/src/evaluation/evaluate_qa.py)
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_native_e5_depth
+          test "$(git -C reader-work rev-parse HEAD)" = 851e0529bdca64606a00135acbe3aadd92f94cf2
+          for f in v8_native_e5_depth.py v8_native_e5_causal_qa.py; do
+            cp "experiments/public_longmemeval/$f" "reader-work/experiments/public_longmemeval/$f"
+          done
+          cp experiments/public_longmemeval/tests/test_v8_native_e5_causal_qa.py reader-work/experiments/public_longmemeval/tests/
+          python -m unittest experiments.public_longmemeval.tests.test_v8_budget_{audit,delivery,windows,portfolio}
+          sha256sum experiments/public_longmemeval/v8_budget_*.py
+          cp experiments/public_longmemeval/v8_budget_*.py reader-work/experiments/public_longmemeval/
+          # Expose the parsed answer only inside the private, short-lived prediction file.
+          python - <<'PYTHON'
+          from pathlib import Path
+          p = Path('reader-work/experiments/public_longmemeval/v8_native_e5_causal_qa.py')
+          from experiments.public_longmemeval.v8_budget_delivery import install
+          s = install(p.read_text())
+          marker = '"answer_digest":digest_answer(answer),'
+          if s.count(marker) != 1:
+              raise ValueError('pinned prediction format changed')
+          p.write_text(s.replace(marker, marker + '"private_answer":answer,'))
+          PYTHON
+          (cd reader-work && python -m unittest -v experiments.public_longmemeval.tests.test_v8_native_e5_causal_qa)
+      - name: Prepare frozen development projection, remove evaluator labels
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl" "$RUNNER_TEMP/prepared/split.json"
+      - name: Acquire pinned public E5 and Qwen artifacts
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Freeze causal candidates with complete dispatch receipts
+        id: candidates
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_native_e5_causal_qa retrieve --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/e5" --output "$RUNNER_TEMP/candidates.json"
+          digest=$(sha256sum "$RUNNER_TEMP/candidates.json" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          pool=$(python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/candidates.json" "$digest")
+          echo "pool=$pool" >> "$GITHUB_OUTPUT"
+          echo "BUDGET_POOL $pool"
+      - name: Run four arms under real 256-token Reader cap
+        id: predictions
+        working-directory: reader-work
+        env:
+          CANDIDATE_SHA: ${{ steps.candidates.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          umask 077
+          python -m experiments.public_longmemeval.v8_native_e5_causal_qa read --prepared "$RUNNER_TEMP/prepared" --candidates "$RUNNER_TEMP/candidates.json" --candidate-digest "$CANDIDATE_SHA" --model "$RUNNER_TEMP/qwen35" --output "$RUNNER_TEMP/v8qa-private/predictions.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/v8qa-private/predictions.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Verify frozen identities and score only development coverage and literal diagnostics
+        working-directory: reader-work
+        env:
+          CANDIDATE_SHA: ${{ steps.candidates.outputs.digest }}
+          PREDICTION_SHA: ${{ steps.predictions.outputs.digest }}
+          POOL_SHA: ${{ steps.candidates.outputs.pool }}
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_budget_audit "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/candidates.json" "$CANDIDATE_SHA" "$POOL_SHA" "$RUNNER_TEMP/v8qa-private/predictions.json" "$PREDICTION_SHA"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_native_e5_causal_qa score --prepared "$RUNNER_TEMP/prepared" --candidates "$RUNNER_TEMP/candidates.json" --candidate-digest "$CANDIDATE_SHA" --predictions "$RUNNER_TEMP/v8qa-private/predictions.json" --prediction-digest "$PREDICTION_SHA" --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/v8qa-private/report.json"
+          dir="$RUNNER_TEMP/v8qa-private"
+          sha256sum "$dir/report.json" | cut -d' ' -f1 > "$dir/report.sha"
+          python - "$dir/report.json" <<'PYTHON'
+          import json,sys
+          report=json.load(open(sys.argv[1]))
+          if len(report["cases"]) != 50 or "private_answer" in json.dumps(report):
+              raise ValueError("unsafe report")
+          for row in report["cases"]:
+              print("FOUR_COVERAGE", json.dumps(row))
+          PYTHON
+          rm -rf "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/e5" "$RUNNER_TEMP/prepared"
+          rm -f "$RUNNER_TEMP/candidates.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Check resources and acquire pinned independent local judge
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/v8qa-private"
+          disk=$(df -PB1 "$dir" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          printf 'RESOURCE_GATE disk=%s ram=%s cgroup=%s\n' "$disk" "$ram" "$limit"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+          if [[ "$limit" != max ]]; then test "$limit" -ge 14000000000; fi
+          f="$dir/gpt-oss-20b-mxfp4.gguf"
+          curl -fsSL --retry 1 --max-time 1000 --max-filesize 12500000000 "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/b148c1bccb1500267bc93c8c6976e58f48c23b5e/gpt-oss-20b-mxfp4.gguf" -o "$f"
+          echo "52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4  $f" | sha256sum -c -
+      - name: Judge only sealed development proposals in an isolated process
+        working-directory: judge-work
+        env:
+          PREDICTION_SHA: ${{ steps.predictions.outputs.digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_sealed_four_arm "$dir" "$PREDICTION_SHA" "$(cat "$dir/report.sha")" experiments/public_longmemeval/data/longmemeval_s_cleaned.json ../upstream/src/evaluation/evaluate_qa.py
+      - name: Remove temporary source, models and frozen answer commitments
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/e5" "$RUNNER_TEMP/qwen35"
+          rm -rf "$RUNNER_TEMP/v8qa-private"
+          rm -f judge-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/candidates.json" experiments/public_longmemeval/data/longmemeval_s_cleaned.json reader-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json

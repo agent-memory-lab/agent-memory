@@ -99,3 +99,124 @@
 追加：5ab6dde1 专用工作流通过，Top-64 排名覆盖 76/79、41/44，四档长度过滤未损失标注轮次。下一步 [原生候选阶段追踪](phase-02-candidate-depth.md) 比较默认 1200 估算 token 组包与显式独立候选 cap；真实 SQLite 回放待新提交 CI。
 
 2026-12-21 同步 `9c3fcb35`：保留 #73 的 BEAM 分档目标与 #62 的块授权条目。历史专用工作流 50063812891 已完成 50 道开发题原生 SQLite 回放（44 道非拒答、79 个标注轮次）：默认 Top-8 候选 60/79，组包与终验 57/79；显式候选 Top-8 为 60/79，Top-64 为 76/79，完整 41/44。均非严格 256 Token 的问答正确率。新 SHA 的 CI、容器及专用回归待验；不启用默认策略，不访问留出答案或进行付费模型调用。
+
+### 2026-12-23 · V8-02/26/28 选证与独立语义诊断
+
+[已审核关系原型](../../../experiments/public_longmemeval/v8_reviewed_amendments.py)仅供宿主在同一权限范围内提供带版本的整轮审核。按主体、属性和业务有效期保留更正、反证和前置依赖。缺少审核时保留来源，预算不足不交付。云端 Python 3.13 单测 5 项通过，固定 #71 预览接口的探针连同上述单测共 6 项通过。探针使用字节代理，不代表模型预算、自动识别能力或正式交付授权。
+
+[四路开发集诊断](../../../.github/workflows/v8-sprint-semantic.yml)单独冻结无记忆、BM25、E5、RRF 的 50 题预测，不使用上述原型。封存测试 3 项通过。独立语义判定尚未校准，正式 QA 留空，450 题留出集未用于调参。11 题时间提示诊断有 2 题可配对，按全组计通过数从 2 降至 1，不启用。
+
+### 2026-12-23 · 02 · 调用期间候选变化
+
+固定 #71 的 answer_reviewed 仅供显式实验。授权后发送前与读取后再次检索原生候选，并复核来源。新增更正在两个时点原先都可返回旧答案，现分别阻止发送和阻止交付。python -m experiments.public_longmemeval.v8_reviewed_probe 共 11 项通过（含前述 6 项），使用模拟适配器和四字节分块计量。额外两次检索有时延成本，只覆盖可见候选变化，不能保证事务级隔离或候选外更正召回。未接入四路基线。
+
+### 2026-12-23 · 02 · 显式更正自动识别
+
+新增 [infer_changes](../../../experiments/public_longmemeval/v8_explicit_changes.py)。显式传入 vocabulary 取代逐条宿主审核，按预先声明的主体和属性识别中英文原子值及更正，保留整轮和逐级前置来源。时间并列、旧值冲突、缺前置和冲突断言拒绝自动选择。未知语句保留整池。8 项 SQLite 测试及固定 #71 的 12 项探针通过。只识别限定句式，事件顺序不代表业务有效期，不判定陈述真伪，未进入四路开发集基线。
+
+### 2026-12-23 · 02 · 连续对话中的省略与更正
+
+[DialogueWindow](../../../experiments/public_longmemeval/v8_dialogue_changes.py) 要求宿主提供同一会话、同一说话者连续 2 至 8 个事件的有序 ID，不提供指代边。原生召回用中英文提示词扩展，保留原问题与独立检索请求号。多个指代对象必须有唯一匹配的旧值。缺轮、越界、条件或歧义拒绝推断。6 项实库测试通过，固定 #71 的 v8_reviewed_probe 共 13 项通过。受控三轮中原问题只召回首轮，扩展后全部交付。仅验证证据链和模拟适配器，不代表开放对话 QA。
+
+### 2026-12-23 · 02 · 自动获取连续窗口和成对指代
+
+在 #71 的原生 Reader 实验传入 auto_dialogue=True 及 vocabulary。仅读取精确 SQLite 会话的成员信息，按时间排序，并在发送及交付时重新核对。正文仍经过原生检索与权限校验。仅接受同一 actor、2 至 8 条未归档普通事件，发现墓碑、时间并列、额外轮次和混合说话者时拒绝。支持成对的前者、后者、former、latter，保留两项先行证据，不推断已经转移话题或不可比较的对象。对话单测 12 项、#71 探针 14 项通过。实际说话者须由宿主可靠记录。
+
+### 2026-12-23 · 02 · 自动切分和交错说话者
+
+auto_dialogue=True 从最近九条元数据寻找至少 30 分钟的间隔，最多保留最近八轮，无法确定边界时不直接截尾。需要完整的原生召回与会话成员复核，旧片段同样命中时保守拒绝。显式 speaker_local=True 仅在可信 actor 与规范主体完全匹配的混合会话中处理第一人称更正。无主语跨说话者更正需复核。15 项对话测试和固定 #71 的 15 项 Reader 探针通过，包含 16 轮分段和两说话者交错测试。时间间隔为实验参数，模拟适配器不计为真实 QA。
+
+### 2026-12-23 · 256 Token 四路复测
+
+[共同超预算 23 题逐题诊断](phase-02-budget-23.md)。在独立实验中复用原读者、模板、检索深度和裁判，仅对超预算空包执行原文窗口组合。核对有序候选摘要、实际计量、遗漏更正和引用。未变更生产默认策略，待实测验收。
+
+CI 158347786496 暴露 5 项测试夹具隐式编码错误。显式指定 UTF-8，严格警告下复测。评测算法、工作流与输入不变，继续沿用运行 51262521053。
+
+### 2026-12-23 · V8-02/26 · 显式必要区间的选证与终验
+
+实验 rescue 增加可选 required_spans，调用方必须提供已审核的原始来源半开区间；候选存在或来源键命中不代表必要原文已交付。有限 beam 优先补足义务，保留不同来源的同文必需事件，不能以词项相似度剪掉明确义务。最终交付重新核对每项区间；预算或候选不满足时不返回部分包，且搜索失败不证明不可行。沿用旧协议每来源最多一窗口，不冒充 #71 分组 Reader 集成。默认路径及冻结四路工作流不变，未启动模型推理。新增 4 个测试方法，待 CI；复现 python -m unittest experiments.public_longmemeval.tests.test_v8_budget_portfolio experiments.public_longmemeval.tests.test_v8_budget_delivery。代理计量不代表真实 Token、QA 或成本验收。回退本批选证/交付、相应测试及台账清单。
+
+### 2026-12-24 · V8-02/26 · 在窗口生成阶段保留已审核义务
+
+上一提交 required_spans 只进入选证器，词项 Top-7 窗口可能先丢掉已审核的必要原文。本批仅在显式义务模式下优先保留覆盖必要区间的候选，并使用原有合并后的句段边界生成不超过 900 字符的同源连续包络（保留相邻更正及限定）；不截取未经审核的任意片段。超出冻结候选池或来源长度时拒绝，不读取新来源。无词项但明确必要的窗口不再被词项过滤。保持默认窗口顺序和每源一连续窗口限制，不修改固定四路工作流，不代表跨分片原生集成。新增 4 个测试方法，待 CI，复现 python -m unittest experiments.public_longmemeval.tests.test_v8_budget_windows experiments.public_longmemeval.tests.test_v8_budget_portfolio experiments.public_longmemeval.tests.test_v8_budget_delivery。代理计量不是实际 Token、QA 或成本验收；回退本批三个实验文件、测试及台账清单。
+
+### 2026-12-24 · V8-02/26 · 已审核区间接入原生分组 Reader（待 CI）
+
+在 #79 的现有 Review 中增加可选 fragments，可信宿主必须对整轮声明、限定、更正、反证及依赖的联合充分性负责；原文修订、来源长度、区间、重复/重叠校验，未知审核存在时整个候选池恢复整轮。只在已审核闭合候选池中将必要来源编译为同一 Premise 的全部必要区间，不增加独立选择器。原有 answer_reviewed 仍调用 #71 BoundReader、minimum_evidence、候选刷新及交付 Guard；新增轻量工作流固定 #71 7a6b8ab3f5f10fe7e57daa5429510163670dd817，用真实 SQLite 和原生 GroupedGenerativeEvidenceReader 对照整轮超预算、分片交付、差一预算、派发前/中擦除。模拟传输和完整模板字节代理，不是实际 Tokenizer、真实 QA 或成本验收。新增两项编译回归及四项原生调用专项，均待 CI；不改变既有四路工作流，不读取留出或启动模型。回退本批 Review 扩展、对应测试、轻量工作流及台账清单。
+
+### 2026-12-24 · V8-02/26 · 固定 Qwen Tokenizer 的原生预算边界（待 CI）
+
+复用真实 SQLite 与固定 #71 分组 Reader 探针，新增恰好等于完整输入计数的正边界，与差一拒绝、派发前/中擦除对照。原有四字节代理保留，独立轻量工作流额外下载 Qwen/Qwen3.5-9B 固定修订 3770784d47152821ff8b46455b3abc794854235b 的 tokenizer.json（SHA256 5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42），使用 tokenizers==0.21.4 对完整原生渲染字符串计量，模拟传输记录相同计数。只下载 tokenizer，不载入权重、不启动四路推理、不访问评测数据；仅验证 raw completion 输入约定，尚不证明 GGUF tokenizer 一致、额外 chat 模板开销或真实模型 QA、成本与时延。待轻量工作流及完整 CI。回退本批探针、工作流及台账清单。
+
+### V8-26 · 分片 Reader 绑定受审角色与观察日期（2026-12-24，待验收）
+
+复用 #71 原生 Grouped Reader 与 #81 的每来源角色/日期思路。新增 `SourceBoundGroupedReader` 实验适配器：宿主显式提供整源 revision、角色及可选观察日期，不从正文推断角色，不把观察日期当成业务生效日期；沿用原生分片序号、原文区间、完整模板计量和派发前后授权刷新。未绑定或修订不匹配拒绝渲染；日期可省略，默认路径不变。新增四项真实 SQLite/渲染专项，固定 #71 428cac4f，复用真实 Qwen tokenizer 轻量工作流，不触发长四路推理。复现 `python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe`（PYTHONPATH 指向固定 #71）。本提交尚未执行，GGUF、开放语义义务、独立 QA、成本与时延仍待验证。回退为停用该实验适配器；宿主负责元数据授权及变动后重新绑定。
+
+
+### 2026-12-24 · V8-26 · 原生分片 Reader 完整 Chat 封装（待 CI）
+
+在现有 SourceBoundGroupedReader 上新增显式 QwenChatSourceBoundGroupedReader：完整渲染包括 system/user/assistant 角色控制标记和冻结四路 Qwen 采用的无思考起始布局；父类继续检查原文控制标记、修订、坐标和角色。原生 ModelRuntime 同一 render 用于规划计量与实际派发，宿主必须使用相同部署分词器、special=True/add_bos=False 及预分词 ID，不重复应用模板。旧 raw Reader 不变。新增真实 SQLite 测试覆盖完整模板精确边界、差一拒绝、派发中撤权，固定 tokenizer.json 检查控制符为单 token。复现仍为 python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe，需固定 #71 src 及原 workflow Qwen tokenizer。待当前 SHA 实测；不等价于实际 GGUF 分词器、真实生成或固定 50 题质量收益，不启动付费推理或留出集，不改变默认策略。回退实验适配器、测试及台账指纹即可。
+
+### 2026-12-24 · V8-26 · 实际部署 Token ID 一致性门禁（待验收）
+
+完整 Chat 计量不能仅比较 HF 和 GGUF 的长度。本批在现有实验 Reader 增加精确 ID 比对，长度相同但 ID 不同、额外 BOS、无效序列均拒绝。原生 SQLite 分组探针支持显式 V8_QWEN_GGUF，必须同时提供既有固定 V8_QWEN_TOKENIZER；验证四路既有 GGUF 完整 SHA256 和 llama-cpp-python==0.3.23，vocab_only 加载，不下载权重、不调用生成。每次完整 render 计量均用 special=True/add_bos=False 比对同一字符串，只有一致才取部署计数；日志只记长度与一致性，不记录正文或 ID。新增三项独立控制测试，轻量原工作流执行，不修改长四路推理工作流。实际 GGUF 验收须在已授权且已有该工件的 runner 用 V8_QWEN_GGUF=/path/to/verified.gguf V8_QWEN_TOKENIZER=/path/to/verified/tokenizer.json PYTHONPATH=path/to/pinned71/src:src python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe。当前未核实该工件可用性和账本，真实 GGUF 一致、真实 QA、费用和时延待验证；模拟传输不证明实际生成。回退本批实验代码、探针和台账指纹即可，生产默认不变。
+
+### 2026-12-24 · V8-26 · Reader 解码输出计量独立验收（待 CI）
+
+原完整 Chat 探针虽用固定 tokenizer 计量输入，Reader 本地 count_output 仍按空白词数计，不能验证 48 输出 Token 限额在供应商未回报输出用量时的行为。探针改用同一固定 tokenizer 的无额外特殊符号输出计量（显式 GGUF 时逐 ID 对齐；无 tokenizer 时仅为字节代理），新增单词数很少但实际分词超预算、输出用量未知的模拟回复，要求原生 Reader 拒绝交付、保留一次调用和未知用量、审计 rendered_count_over_budget。既有 256 输入/授权/引用断言不变。只改实验探针，不改生产或裁判门槛，不下载 GGUF、不运行生成、不访问留出。复现使用既有 v8-reviewed-grouped.yml 和 pinned #71；当前 SHA 结果待 CI。
+
+### 2026-12-24 · V8-02/26 · 固定候选同坐标分组 Reader 渲染桥（待 CI）
+
+固定四路旧模板包含完整 question_date 和每源 occurred_at；原生分组实验只绑定日粒度源日期，缺少查询时间，不能直接作为同信息量对照。本批增加显式 question_time/observed_at 模式及 render_frozen_grouped：接受已校验盲投影单题、冻结 Top-8、有序原文坐标；按既有 role + ": " + content 还原来源和 revision，绑定完整观察时间与查询截止，保留原始区间/顺序与原生序号，支持同源非连续分片。拒绝标签、未来或缺失候选、越界重叠区间及保留控制符。旧模式与生产默认不变；仅渲染，不决定证据义务、授权、生成或充分性。新增四项受控测试（真实固定 HF tokenizer 时核对完整输入；已授权 staged GGUF 可选逐 ID 检查）。复用原轻量 v8-reviewed-grouped.yml，不修改长四路工作流。实际固定 50 题必须先核对开发集和有序候选/预测 SHA，再使用同坐标和同部署分词器计量；旧单源一片限制不支持多片时单列不可比，不能当效果增益。新 SHA 专项和 CI 待验；未访问留出、未发起推理。回退本批实验适配器、探针与台账指纹即可。
+
+### 2026-12-24 · V8-02 / 26 · 业务时间对照的选证与引用
+
+在 #71 428cac4f 的原生选择和 Reader 入口，显式提供 compare_from 与 at 时按主体、属性、两个有序时点逐项要求有日期边界的宿主审阅证据。保留中间版本、未定日期的相关说法、反证和传递依赖。缺一端拒绝组包。按 UTC 比较时刻，避免夏令时回拨导致顺序错误。已选必要片段若有漏引则拒绝该提案，保留实际用量记录。单时点保持原入口。业务有效时间不授予历史访问权限。关闭比较可回退。
+
+原三个新用例均失败，修复后 Python 3.13.5 在固定原生路径的 8 个实验测试文件共 67 通过。另用 PYTHONPATH 指向 #71 的 src，执行 python -W error -m unittest experiments.public_longmemeval.v8_reviewed_grouped_probe，固定 Qwen tokenizer 32 通过。对照样例完整输入 128 token，漏引拒答及双引提案均经过 SQLite 和原生 Reader，模型输出为模拟。不同套件有重复覆盖，不相加。尚未验证从开放对话自动构造义务、答案语义方向、真实 GGUF 及独立 QA。
+
+### 2026-12-24 · V8-02 / 26 · 同一轮的声明级选证
+
+可选的 Claim.fragments 将每条经宿主审阅的声明绑定到原文区间。启用后每条声明都要有片段，并集须与审阅清单完全相同。按主体和属性选取时保留该字段在本来源中的全部版本、共享限定词及反证。跨来源依赖保留整份审阅证据，未审阅来源仍会触发全池保留。涉及绑定的实际输入及显式比较必须引齐所有必要区间。未入选的无关绑定不能改变普通查询引用规则。回退可撤销字段绑定，继续使用来源级清单。
+
+复现使用 #71 428cac4f 的 src，执行 python -W error -m unittest experiments.public_longmemeval.v8_reviewed_grouped_probe，38 通过。令 V8_QWEN_TOKENIZER 指向固定 Qwen HF 分词器执行 -k field_bound，4 通过。SQLite 合成混合更正场景的完整输入为 511→128 Token，127 预算下无模型调用，128 下双引提案通过且保留例外，漏引拒绝。另 8 个相关实验文件 69 通过。以上套件不相加。宿主须审阅完整的语义依赖，不能从区间并集推断事实充分性。非自动选证，使用模拟模型回复，实际 QA 仍待验证。
+
+### 2026-12-24 · V8-02 / 26 · 独立记录自动绑定
+
+在显式宿主声明 independent_lines=True 时，按已注册的主体与属性识别最多 16 行独立记录，中文值需给出受限的 chinese_values。按行绑定原文和更正前驱，同字段版本全部保留，跨轮同刻冲突拒绝。任意一行未解析则不提交该轮的局部审阅，交由原有全池保护。漏掉必要引文时拒绝提案。不开启这项选择即可回退。不能用该模式处理任意多说话人对话或推定业务生效日。
+
+沿用 #71 428cac4f 原生 src 和固定 V8_QWEN_TOKENIZER，执行 python -W error -m unittest experiments.public_longmemeval.v8_reviewed_grouped_probe，41 通过。相关实验八个文件 74 通过，范围有交叉。真实 SQLite 与 HF 分词下，英文 16 行合成样例完整聊天输入 495→126 Token。额外中文 16 行临时对照 328→127，地点原值、更正两条均需引用。输出使用模拟提案。开放对话泛化、真实模型及正式正确率待验。
+
+### 2026-12-24 · V8-02/26 · 原生路径的独立强制区间
+
+原先按查询字段筛选时，宿主无法额外指定一段必须交付的跨字段反证。新增可选 required 元组，按当次授权快照核验来源、修订、长度和坐标。锁定的审阅片段连带同一来源同字段的其他版本与限定，并递归保留来源依赖。锁整轮或遇到未审阅的间隙就保留整轮，不完整审阅仍退回全池。不能用强制项充当缺失字段的有效期证明。原生区间并集与完整输入共同计量，超 256 不调用，缺少必要引用时清空提案并保留调用回执。默认为空，不改变未指定锁定的调用。
+
+固定 native-work #71 428cac4f。两项新编译用例先失败，修复后按 v8-reviewed-grouped.yml 的 PYTHONPATH 与固定 Qwen 分词器执行 python -W error -m unittest experiments.public_longmemeval.tests.test_v8_reviewed_amendments experiments.public_longmemeval.v8_reviewed_grouped_probe，合计 59 通过（含继承用例）。未加载分词器时另跑两个新增调用链反例通过。含跨字段反证、前序依赖、限定、过期版本、长度漂移、间隙及缺引。长样例完整输入 511→128 Token，显式锁回长字段则拦截且 0 调用。调用使用模拟传输，未生成回答。此为功能验证，角色域试验须独立验收，不能通过撤掉必要锁来回退。恢复旧调用方时关闭试验并保留原完整审阅。
+
+### V8-26 / V8-03 · 已审核证据缺口接口（待验证）
+
+在有效且非空的候选清单内，主体/属性及业务时间的审核支持缺失时，`MissingReviewedField` 返回有序的宿主请求字段和 UTC 时间对，继承 `ValueError` 保持既有拒绝行为。它不代表事实不存在、不授权补查；外域、失效来源、重复清单仍按原校验失败。补查动作和完整预算守卫尚未接入。新增真实 SQLite 候选回归区分缺端点与外域/陈旧清单。复现：`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`（native-work 固定 #71 的 428cac4f）。本提交尚未验证，不改默认路径，无付费推理及留出输入。
+
+### V8-26 / V8-03 · 宿主端点绑定与部分 ReaderAssessment 桥接（待 CI）
+
+新增可选 `prepare_reviewed_research`：在同一授权候选包上编译，完整时返回原前提；仅明确缺端点时按宿主固定 QueryContract 指纹、字段/UTC 时刻到独立 fact 需求的一一映射，生成已获准 native/semantic 缺口提案。已有支持必须由宿主独立评估且引用当前包中实际 evidence_records 键，不自动推断支持；矛盾、漏支持、外域、失效和错误映射拒绝。部分提案清空答案并保留实际调用计量。复用现有循环规划和终验，不创建新检索器，不改默认路径。新增真实 SQLite 夹具测试：成功映射、保留支持和计量、错误绑定/陈旧合同/缺支持/矛盾/虚构键/外域拒绝以及完整编译路径。复现沿用 #71 固定 native-work，`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`。本提交未执行专项测试，完整回调接入、256 实际分词、真实 QA、成本与留出均待验证；回退此提交。
+
+### V8-26 / V8-03 · 补查完成轮的合同一致性与新来源复编译（待 CI）
+
+上一版完整编译路径提前返回，未核验宿主字段/时点绑定，可能与缺口轮采用不同合同约束。统一完整和缺口路径的绑定校验，仍保留已有编译错误及独立支持要求。新增完整路径非法映射回归，并用真实 SQLite 新写入来源、重新取得授权候选的独立快照验证缺口到完整前提、保留先前锁定反证及旧快照拒绝新来源。此测试不是生产多波回调，不重复检索来替代现有运行时累计快照。下一步由研究循环提供与累计 records 严格绑定的宿主授权证据视图。复现沿用 #71 固定 native-work，`PYTHONPATH=native-work/src:src python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments`。本提交尚未跑专项，真实分词、QA、成本、留出均待验证；回退此提交。默认路径不变。
+
+### V8-26 / V8-03 · 同一输入守卫的累计证据编译（待 CI）
+
+试验编译器接受可信宿主当前波次同一次终验返回的 FinalizedEvidence，而非合成 MemoryBundle。逐包要求原生交付已验证，只支持无闭集回执的整原文事件；按首次出现顺序去重相同来源，正文、版本、授权身份或发生时间冲突即拒绝，累计唯一来源仍限 16。部分支持键从同一累计包计算；单包调用兼容。FinalizedEvidence 不是可复用授权令牌，调用方不得跨快照拼装或由模型提供；生产 research loop 的输入守卫到宿主回调仍待接入。扩展真实 SQLite 新来源回归：实际 backend.finalize 在同一读事务重新核对两包，验证重叠来源去重、缺口补齐、反证锁和同 ID 时间冲突拒绝。复用固定 #71 native-work 专项工作流，尚未实测，不改默认路径，不访问留出或启动付费生成。回退本提交。
+
+### V8-26 / V8-03 · 跨 PR 原生两波补查组合回归（待 CI）
+
+固定 #80 的 fe30e3d087e596de6916814ef8e377ba699c0a36，使用真实 SQLiteResearchBackend 与 opt-in 宿主 Reader，在同一轮 FinalizedEvidence 内运行 #79 编译及缺口桥接。新增正常两波、交付前擦除两项组合回归；独立支持来自受控夹具的当前记录，保留锁定原文，最终答案是确定性夹具而非模型推理。无新增生产开关，既有 #71 原生验证仍独立保留。#71 minimum_evidence 仍只接受单个 MemoryBundle；累计精确求解、真实 256 Token、PG 组合、独立 QA 尚待验证，不伪造合成授权包。复现：`PYTHONPATH=research-work/src:src python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_research_loop_probe`。本提交尚未跑新组合回归；不访问留出及付费推理，回退本提交。
+
+独立组合测试仅适用于固定 #80 运行时。首次提交的专项工作流正常，但默认离线套件误发现了依赖未合入 #80 接口的两项测试，报 unexpected keyword argument；移到显式 probe 模块并继续由固定 #80 的只读专项步骤执行。旧离线测试、旧 #71 专项与 tokenizer 校验全部保留，不改任何 CI 门槛；新提交须重验。
+
+### 2026-12-25 · V8-26 / V8-03 · 累计授权视图内的最小充分证据
+
+在 #71 79b78f0c 与 #80 fe30e3d0 的隔离组合中，补查每轮使用当前 FinalizedEvidence 重新核对来源、独立支持和反证。按完整 Qwen 输入计费，强制引用全部区间并在交付前重新授权。两轮受控夹具从整轮 352 缩至 256，三处必引原文均保留；257 时提案零次。覆盖两轮间和交付前撤权、首轮旧快照、丢失支持、锁失效、例外漏引及重复引用。
+
+复现见 .github/workflows/v8-reviewed-grouped.yml。独立组 17+48 通过，固定分词器再跑 48 通过，组合 SQLite 12 通过。隔离 PostgreSQL 16.2 指定测试 DSN，在组合环境的 PYTHONPATH 加入 native-work/packages/postgres/src，运行 python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_research_postgres_probe 共 10 通过。PG 仅为测试适配，长窗口、闭集回执及独立语义 QA 待验证。无模型调用，未改生产路径；可回退本提交恢复原两波探针。
