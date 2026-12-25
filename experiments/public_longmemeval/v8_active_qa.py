@@ -21,6 +21,8 @@ from .v8_candidate_depth import _read_selected
 from .v8_preflight import PROTOCOL_DIR, verify_protocol
 
 ARMS = ("bm25", "bm25_full", "active")
+# These opt-in policies are not part of the frozen three-arm CLI experiment.
+MATCHED_POLICIES = ("review_only", "fixed_probe", "adaptive")
 INITIAL, INPUT, OUTPUT = 640, 1024, 64
 REVISION = "1379f25c6b505a3fc737bd7818cb09389cf807c1"
 MODEL = "Qwen3.5-9B-Q4_K_M.gguf"
@@ -149,6 +151,7 @@ class Snapshot:
         self.probe_ms = 0.0
         self.scanned = len(pool)
         self.state = Belief("baseline")
+        self.probe_policy = "adaptive"
 
     def item(self, key):
         from agent_memory.domain import MemoryItem, MemoryKind
@@ -172,16 +175,20 @@ class Snapshot:
             started = perf_counter()
             # Search only unseen turns within the already filtered, per-question history.
             unseen = [v for k, v in self.pool.items() if k not in self.initial]
-            focused = bm25(self.state.gap, unseen, 64)
-            joint = bm25(self.query["question"] + " " + self.state.gap, unseen, 64)
-            rank = Counter()
-            for ranking in (focused, joint):
-                for i, key in enumerate(ranking):
-                    rank[key] += 1 / (60 + i)
-            order = sorted(rank, key=lambda k: (-rank[k], k))
+            if self.probe_policy == "fixed_probe":
+                order = bm25(self.query["question"], unseen, 64)
+                self.scanned += len(unseen)
+            else:
+                focused = bm25(self.state.gap, unseen, 64)
+                joint = bm25(self.query["question"] + " " + self.state.gap, unseen, 64)
+                rank = Counter()
+                for ranking in (focused, joint):
+                    for i, key in enumerate(ranking):
+                        rank[key] += 1 / (60 + i)
+                order = sorted(rank, key=lambda k: (-rank[k], k))
+                self.scanned += 2 * len(unseen)
             expanded = pack(self.query, self.pool, order, self.count, INPUT, keys)
             keys = expanded[len(keys):]
-            self.scanned += 2 * len(unseen)
             self.probe_ms = 1000 * (perf_counter() - started)
         values = tuple(self.item(k) for k in keys)
         bundle = MemoryBundle((), values, (), (), tuple(Citation(k, (k,)) for k in keys),
@@ -197,7 +204,10 @@ class Snapshot:
         return FinalizedEvidence(bundles)
 
 
-async def run_arm(name, query, pool, count, predict):
+async def run_arm(name, query, pool, count, predict, *, matched_policy=None):
+    """Default behavior and frozen CLI remain unchanged; matched policies are opt-in."""
+    if matched_policy is not None and (name != "active" or matched_policy not in MATCHED_POLICIES):
+        raise ValueError("invalid matched policy")
     from agent_memory.domain import MemoryQuery, MemoryScope
     from agent_memory.retrieval.evidence_research import EvidenceResearchLoop
     from agent_memory.retrieval.evidence_research_contracts import (
@@ -215,6 +225,10 @@ async def run_arm(name, query, pool, count, predict):
     db = Snapshot(query, pool, initial, count, scope)
     output = dict(initial=list(initial), sent=[], cited=[], private_answer="", status="partial",
                   calls=0, input=0, output=0, dispatches=[])
+    if matched_policy is not None:
+        db.probe_policy = matched_policy
+        # The parsed pre-delivery proposal is private, not a coverage or correctness proof.
+        output.update(policy=matched_policy, proposal=None)
     active = name == "active"
     if active:
         db.state = Belief("unknown")
@@ -285,11 +299,17 @@ async def run_arm(name, query, pool, count, predict):
         if db.state.state == "unknown":
             output["status"] = "invalid"
             return end("review_invalid")
+        if matched_policy == "review_only":
+            db.state = Belief(db.state.state, db.state.anchors)
+        elif matched_policy == "fixed_probe":
+            db.state = Belief(db.state.state, db.state.anchors, question)
     result = await stage("answer")
     if result.status != "answered":
         return end(result.reason)
     if result.answer.casefold() == "abstain":
         output["status"] = "abstain"
+        if matched_policy is not None:
+            output["proposal"] = dict(status="abstain", cited=[], private_answer="")
         return end("abstain")
     label, sep, answer = result.answer.partition(":")
     try:
@@ -298,13 +318,29 @@ async def run_arm(name, query, pool, count, predict):
             raise ValueError("invalid answer")
     except ValueError:
         output["status"] = "invalid"
+        if matched_policy is not None:
+            output["proposal"] = dict(status="invalid", cited=[], private_answer="")
         return end("invalid")
+    if matched_policy is not None:
+        output["proposal"] = dict(status="hypothesis", cited=list(cited), private_answer=answer.strip())
     if db.state.state == "conflict" and not set(db.state.anchors) <= set(cited):
         return end("unverified_conflict")
     if db.probes and not set(cited).difference(initial):
         return end("unsupported")
     output.update(private_answer=answer.strip(), cited=list(cited), status="hypothesis")
     return end("answered")
+
+
+async def run_matched_arm(policy, query, pool, count, predict):
+    """Compare review-only, one fixed query, and adaptive using the same two-call cap.
+
+    A failed review or no-new-evidence stop can use fewer calls. Actual usage is
+    reported by run_arm; equal upper bounds do not imply equal observed cost.
+    This entry point does not launch a model or change the frozen evaluator.
+    """
+    if policy not in MATCHED_POLICIES:
+        raise ValueError("unknown matched policy")
+    return await run_arm("active", query, pool, count, predict, matched_policy=policy)
 
 
 def load_model(path):

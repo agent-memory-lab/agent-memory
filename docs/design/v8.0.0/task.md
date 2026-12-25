@@ -23,6 +23,8 @@
 
 ### R12-D / E 复核记录
 
+- 2026-12-25 17:50 CST：为 R12-E 接入调用上限匹配的 `review_only`、`fixed_probe`、`adaptive` 实验入口及四项受控 Reader 回归。原三组 CLI 和评分不变，不重复启动 [51746367897](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897)。本批新增测试待 CI；未执行匹配三组真实推理。已解析提案仅作为私有诊断，与交付分别计量，不证明前提级语义支持。仍需绑定主体、属性、时态、版本的前提级语义核验及匹配三组独立冻结评分。
+
 - [60bc745a 的 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730) 24/24 通过，[容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278675)两个架构通过。[双库归档](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730/artifacts/17835936544)共 8,947 项，8,946 通过，SQLite 跳过 1 项 PostgreSQL 专用锁交错测试，另有 2 项升级回滚演练通过。29 项新增回归在 Linux、Windows 和 macOS 分别通过。此处只记录该提交。
 - 接续[同成本对照复核](https://github.com/agent-memory-lab/agent-memory/pull/82#issuecomment-8060221500)。增加同一问题两属性、跨主体词义碰撞和缺口词退回原问题的受控反例。原生入口可阻断遗漏初始来源的提案。但两条引用齐全、模型错误合并不同主体时，仍可能产生未验证的候选答复。后续要检验前提与主体、时态及修订的对应关系。引用齐全不得记作语义支持。
 - 脱敏复盘增加 16 种两组裁判结果组合、单侧及双侧未决、预测摘要不一致和开发 ID 变动的验证。使用 `resolved_pairs` 和 `full_delta_pp` 并列汇报。首轮三组和下一轮匹配调用上限的检验分别登记，禁止混用。

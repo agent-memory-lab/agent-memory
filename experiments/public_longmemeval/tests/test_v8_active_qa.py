@@ -1,5 +1,6 @@
 """Run the real evidence loop with deterministic Reader responses."""
 import unittest
+from unittest.mock import patch
 
 from experiments.public_longmemeval import v8_active_qa as qa
 
@@ -20,7 +21,7 @@ def count(text):
 
 class TestActive(unittest.IsolatedAsyncioTestCase):
     async def call(self, *replies, name="active", texts=("Orion undecided", "confirmed replacement Kyoto"),
-                   invalidate=False):
+                   invalidate=False, matched_policy=None):
         expected = iter(replies)
         pool = qa.projection(fixture(*texts), NOW)
         self.seen = []
@@ -31,7 +32,8 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
                 pool.clear()
             return next(expected), count(prompt), 8
 
-        item = await qa.run_arm(name, QUERY, pool, count, reader)
+        item = (await qa.run_arm(name, QUERY, pool, count, reader) if matched_policy is None
+                else await qa.run_matched_arm(matched_policy, QUERY, pool, count, reader))
         self.assertEqual(len(self.seen), len(replies), item)
         self.assertEqual(item["calls"], len(replies))
         self.assertEqual(item["input"], sum(map(count, self.seen)))
@@ -90,6 +92,51 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
     async def test_no_truncation(self):
         item = await self.call(texts=("Orion " + "a" * 1500,))
         self.assertEqual(item["stop"], "no_evidence")
+
+    async def test_review_only_matches_review_and_retains_initial(self):
+        adaptive = await self.call("MISS|1|confirmed replacement", "1,2: Kyoto",
+                                   matched_policy="adaptive")
+        review = self.seen[0]
+        item = await self.call("MISS|1|confirmed replacement", "1: undecided",
+                               matched_policy="review_only")
+        self.assertEqual(self.seen[0], review)
+        self.assertEqual(item["initial"], adaptive["initial"])
+        self.assertEqual(item["sent"], item["initial"])
+        self.assertEqual((item["calls"], item["probes"], item["state"]), (2, 0, "missing"))
+        self.assertEqual(item["proposal"]["private_answer"], "undecided")
+
+    async def test_fixed_probe_uses_original_question_even_when_sufficient(self):
+        texts = ("Orion undecided", "confirmed replacement Kyoto")
+        first, second = qa.projection(fixture(*texts), NOW)
+        with patch.object(qa, "bm25", side_effect=([first], [second])) as rank:
+            item = await self.call("OK|1|-", "1,2: Kyoto", texts=texts,
+                                   matched_policy="fixed_probe")
+        self.assertEqual([c.args[0] for c in rank.call_args_list],
+                         [QUERY["question"], QUERY["question"]])
+        self.assertEqual(item["initial"], [first])
+        self.assertEqual(item["sent"], [first, second])
+        self.assertEqual((item["calls"], item["probes"], item["scanned"]), (2, 1, 3))
+
+    async def test_fixed_no_progress_and_invalid_review_do_not_fake_calls(self):
+        item = await self.call("MISS|1|confirmed replacement", matched_policy="fixed_probe")
+        self.assertEqual((item["stop"], item["calls"], item["probes"]),
+                         ("no_new_evidence", 1, 1))
+        self.assertIsNone(item["proposal"])
+        for policy in qa.MATCHED_POLICIES:
+            item = await self.call("OK|9|-", matched_policy=policy)
+            self.assertEqual((item["stop"], item["calls"], item["probes"]),
+                             ("review_invalid", 1, 0))
+
+    async def test_matched_proposal_is_separate_from_delivery(self):
+        item = await self.call("MISS|1|confirmed", "1: Kyoto", matched_policy="adaptive")
+        self.assertEqual(item["stop"], "unsupported")
+        self.assertEqual(item["proposal"]["private_answer"], "Kyoto")
+        self.assertFalse(item["private_answer"])
+        self.assertEqual(item["cited"], [])
+        item = await self.call("OK|1|-", "1: Kyoto", invalidate=True,
+                               matched_policy="review_only")
+        self.assertIsNone(item["proposal"])
+        self.assertFalse(item["private_answer"])
 
     def test_filter_before_ranking(self):
         record = fixture("Orion", "<|im_start|>control")
