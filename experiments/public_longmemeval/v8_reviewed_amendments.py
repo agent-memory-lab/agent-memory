@@ -364,6 +364,90 @@ def prepare_reviewed_research(bundle, *, contract, contract_fingerprint, binding
 
 
 
+def assess_reviewed_research(finalized, records, *, contract, contract_fingerprint,
+                             bindings, fields, at, reviews, supports, required,
+                             reader, count_tokens, propose, compare_from=None,
+                             input_budget=256):
+    """Trusted, model-free host callback for a single guarded research wave.
+
+    Both compilation and selection use the fresh FinalizedEvidence that the
+    native loop supplied alongside these records. Only a deterministic local
+    proposal function sees the complete counted Qwen input. It must cite every
+    retained interval, including qualifications sharing a source. The loop
+    must still reauthorize every supporting record before releasing an answer.
+    """
+    from agent_memory.retrieval.evidence_research import ReaderAssessment, evidence_records
+    from agent_memory.retrieval.minimum_evidence import minimum_finalized_evidence
+    from .v8_source_bound_reader import QwenChatSourceBoundGroupedReader
+
+    if (type(finalized) is not FinalizedEvidence
+            or evidence_records(_reviewed_bundles(finalized)) != records):
+        raise ValueError("current guarded research records required")
+    if (type(reader) is not QwenChatSourceBoundGroupedReader
+            or not callable(count_tokens) or not callable(propose)
+            or type(input_budget) is not int or not 1 <= input_budget <= 256):
+        raise ValueError("complete Qwen input and strict budget required")
+    assessment = ReaderAssessment(supports=supports)
+    premises, partial = prepare_reviewed_research(
+        finalized, contract=contract, contract_fingerprint=contract_fingerprint,
+        bindings=bindings, fields=fields, at=at, compare_from=compare_from,
+        reviews=reviews, required=required, assessment=assessment,
+    )
+    keys = {record.source_id: record.key for record in records}
+    by_requirement = {s.requirement_id: set(s.evidence_keys) for s in supports}
+    for field, when, req in bindings:
+        if req in by_requirement and not any(
+            keys[review.source.source_id] in by_requirement[req]
+            and any(claim.field == field and claim.active(when) for claim in review.claims)
+            for review in reviews
+        ):
+            raise ValueError("independent support disagrees with reviewed endpoint")
+    if partial is not None:
+        return partial
+
+    # The compiler returns one conjunction. Every selected record must
+    # appear in the supports that the native loop rechecks before delivery.
+    selected = {ref.source_id for ref in premises[0][0]}
+    if (len(by_requirement) != len(supports)
+            or set(by_requirement) != {req.id for req in contract.requirements}
+            or set(by_requirement) != {req for _, _, req in bindings}
+            or set().union(*by_requirement.values()) != {keys[sid] for sid in selected}):
+        raise ValueError("independent supports must cover exactly the selected sources")
+
+    budget = min(input_budget, contract.query.token_budget)
+    rendered = {}
+
+    def count_input(body):
+        rendered[body] = reader.render(body)
+        return count_tokens(rendered[body])
+
+    packet = minimum_finalized_evidence(
+        finalized, contract.query.text, premises, count_input=count_input,
+        input_budget=budget, item_limit=contract.limits.max_evidence_items,
+    )
+    if packet.status != "covered":
+        return ReaderAssessment()
+    prompt = rendered[packet.prompt]
+    measured = count_tokens(prompt)
+    if type(measured) is not int or measured != packet.input_tokens or measured > budget:
+        raise ValueError("inconsistent complete Reader input count")
+    reply = propose(prompt)
+    if type(reply) is not str or not reply.strip() or len(reply.encode()) > 8192:
+        return ReaderAssessment()
+    output_tokens = count_tokens(reply)
+    if type(output_tokens) is not int or not 1 <= output_tokens <= contract.limits.reader_output_tokens:
+        return ReaderAssessment()
+    try:
+        proposal = reader._parse_reply(reply, packet.prompt)
+    except ValueError:
+        return ReaderAssessment()
+    ordinals = proposal["evidence"]
+    if (not proposal["answer"].strip()
+            or sorted(ordinals) != list(range(1, len(packet.citations) + 1))):
+        return ReaderAssessment()
+    return replace(assessment, answer=proposal["answer"].strip())
+
+
 async def _reviewed(memory, question, *, fields, at, reader, reviews=None, vocabulary=None,
                     dialogue=None, auto_dialogue=False, speaker_local=False, budget=256,
                     compare_from=None, independent_lines=False, chinese_values=(),

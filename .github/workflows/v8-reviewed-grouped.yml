@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 428cac4f926cfad1e958fd9a867b9bbe9e90eafc
+          ref: 79b78f0ccd65abdaf29769bcba0ba5025a098198
           path: native-work
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -32,7 +32,7 @@ jobs:
           PYTHONPATH: native-work/src:src
         run: |
           set -euo pipefail
-          test "$(git -C native-work rev-parse HEAD)" = 428cac4f926cfad1e958fd9a867b9bbe9e90eafc
+          test "$(git -C native-work rev-parse HEAD)" = 79b78f0ccd65abdaf29769bcba0ba5025a098198
           python -W error -m unittest -v experiments.public_longmemeval.tests.test_v8_reviewed_amendments
           python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_grouped_probe
       - name: Verify the same complete raw Reader input with pinned Qwen tokenizer
@@ -52,8 +52,12 @@ jobs:
           persist-credentials: false
       - name: Verify the reviewed compiler in the actual native research loop
         env:
-          PYTHONPATH: research-work/src:src
+          PYTHONPATH: ${{ runner.temp }}/composed:src
+          V8_QWEN_TOKENIZER: ${{ runner.temp }}/v8-qwen-tokenizer.json
         run: |
           set -euo pipefail
           test "$(git -C research-work rev-parse HEAD)" = fe30e3d087e596de6916814ef8e377ba699c0a36
+          cmp native-work/src/agent_memory/retrieval/evidence_research_contracts.py research-work/src/agent_memory/retrieval/evidence_research_contracts.py
+          cp -R native-work/src "$RUNNER_TEMP/composed"
+          cp research-work/src/agent_memory/retrieval/evidence_research.py "$RUNNER_TEMP/composed/agent_memory/retrieval/"
           python -W error -m unittest -v experiments.public_longmemeval.v8_reviewed_research_loop_probe
