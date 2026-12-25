@@ -168,7 +168,7 @@ async def collect(queries, corpus, count, predict, physical):
     return seal, visible
 
 
-def reserve_output(output):
+def reserve_output(output, *, pins=PINS):
     """Claim the exact output path before model initialization, even on failure.
 
     The marker is retained for audit. This is a shared-filesystem local
@@ -179,7 +179,7 @@ def reserve_output(output):
     if output.exists():
         raise FileExistsError("matched prediction already exists")
     with os.fdopen(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
-        file.write(json.dumps(PINS, sort_keys=True).encode())
+        file.write(json.dumps(pins, sort_keys=True).encode())
         file.flush()
         os.fsync(file.fileno())
     if output.exists():

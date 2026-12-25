@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import v8_matched_qa as matched
 from . import v8_active_score as original
+from . import v8_shared_qa as shared
 
 CHANNELS = ("proposal", "delivery")
 # A delivered hypothesis/abstention must equal its private proposal in
@@ -98,8 +99,9 @@ def compare(candidate, baseline):
                 full_delta_bounds_pp=[100 * lower / n, 100 * upper / n])
 
 
-def evaluate(prediction, digest, cohort, data, classify=None):
-    seal = matched.read_seal(prediction, digest, cohort)
+def evaluate(prediction, digest, cohort, data, classify=None, *, shared_review=False):
+    source = shared if shared_review else matched
+    seal = source.read_seal(prediction, digest, cohort)
     truth = {}
     for g in data:
         k = "case-" + original.stable(g["question_id"])[:24]
@@ -108,7 +110,7 @@ def evaluate(prediction, digest, cohort, data, classify=None):
             truth[k] = g
     matched.require(set(truth) == cohort)
     visible = {k: original._visible(g) for k, g in truth.items()}
-    matched.validate_seal(seal, cohort, visible)
+    source.validate_seal(seal, cohort, visible)
     required = {}
     for k, g in truth.items():
         abstain = "_abs" in g["question_id"]
@@ -181,16 +183,18 @@ def summarize(rows, semantic):
     return summary
 
 
-def main(prediction, digest, data, *, upstream=None, judge_weights=None):
+def main(prediction, digest, data, *, upstream=None, judge_weights=None, shared_review=False):
     """Coverage by default; semantic diagnosis only with both explicit pins."""
     if (upstream is None) != (judge_weights is None):
         raise ValueError("both evaluator and judge weights are required")
     pins = original.verify_protocol(original.PROTOCOL_DIR)["artifacts"]
     cohort_file = "development.case-ids.json"
     cohort = set(original._sealed(original.PROTOCOL_DIR / cohort_file, pins[cohort_file]))
-    matched.read_seal(prediction, digest, cohort)
+    source = shared if shared_review else matched
+    source.read_seal(prediction, digest, cohort)
     judge = pinned_judge(upstream, judge_weights) if upstream is not None else None
-    rows, usage = evaluate(prediction, digest, cohort, original._sealed(data, original.DATASET_SHA256), judge)
+    rows, usage = evaluate(prediction, digest, cohort, original._sealed(data, original.DATASET_SHA256), judge,
+                           shared_review=shared_review)
     ledger = judge.ledger() if judge is not None else None
     for row in rows:
         print("MATCHED_VERDICT" if judge else "MATCHED_COVERAGE",
@@ -198,6 +202,12 @@ def main(prediction, digest, data, *, upstream=None, judge_weights=None):
     summary = summarize(rows, judge is not None)
     summary.update(prediction_sha=digest, reader_usage=usage, judge_usage=ledger,
                    dataset=original.DATASET_SHA256)
+    if shared_review:
+        summary.update(protocol=shared.PINS["schema"], reader_usage_scope="physical",
+                       arm_usage_scope="logical_standalone_tokens",
+                       latency_scope="observed_shared_execution_not_standalone_latency",
+                       logical_reader_usage={k: sum(a[k] for r in rows for a in r["arms"].values())
+                                             for k in matched.METERS})
     print("MATCHED_RESULT" if judge else "MATCHED_CONTROL", json.dumps(summary, allow_nan=False), flush=True)
 
 
@@ -208,5 +218,7 @@ if __name__ == "__main__":
     parser.add_argument("data", type=Path)
     parser.add_argument("--upstream", type=Path)
     parser.add_argument("--judge-weights", type=Path)
+    parser.add_argument("--shared-review", action="store_true")
     args = parser.parse_args()
-    main(args.prediction, args.digest, args.data, upstream=args.upstream, judge_weights=args.judge_weights)
+    main(args.prediction, args.digest, args.data, upstream=args.upstream, judge_weights=args.judge_weights,
+         shared_review=args.shared_review)
