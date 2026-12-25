@@ -16,7 +16,7 @@ class GapProbeTests(unittest.TestCase):
     date = "2025-01-02T10:20:00+00:00"
     failed = dict(coords=[], fit=False, tokens=400)
 
-    def plans(self, texts, anchors, *, budget=256, n=1, scope="personal", date=None):
+    def plans(self, texts, anchors, *, budget=256, n=1, scope="personal", date=None, audit=None):
         live = {
             f"s.t{i:04d}": BlindSession(f"s.t{i:04d}", date or self.date, t)
             for i, t in enumerate(texts)
@@ -31,6 +31,7 @@ class GapProbeTests(unittest.TestCase):
             self.failed,
             render,
             lambda wire: budget,
+            audit=audit,
         )
 
     def test_opt_in_only_and_no_new_evidence_on_admitted_or_missing(self):
@@ -121,3 +122,42 @@ class GapProbeTests(unittest.TestCase):
                 _, a, b, n = result["scope"]["coords"][0]
                 self.assertEqual(text[a:b], sentence)
                 self.assertLess(b, n)
+
+
+    def test_audit_distinguishes_budget_and_required_role_conflict(self):
+        texts = ["user: I finished the game yesterday."]
+        anchors = ("game", "finish")
+        audit = {}
+        original = self.plans(texts, anchors, budget=257)
+        self.assertEqual(self.plans(texts, anchors, budget=257, audit=audit), original)
+        self.assertEqual(audit["scope"]["reason"], "budget_blocked")
+        self.assertGreater(audit["scope"]["budget_rejections"], 0)
+        self.assertEqual(audit["wave"], audit["scope"])
+        texts.append("assistant: Correction, game finished last week.")
+        audit = {}
+        result = self.plans(texts, anchors, n=2, audit=audit)
+        self.assertEqual(result["wave"], self.failed)
+        self.assertEqual(audit["wave"]["reason"], "required_role_or_scope_conflict")
+        self.assertEqual(audit["wave"]["attempts"], 0)
+        self.assertEqual(audit["wave"]["required"], 1)
+
+    def test_audit_does_not_restore_pre_wave_plan_after_new_obligation(self):
+        texts = [
+            "user: I finished the first game yesterday.",
+            "user: Correction, I finished the first game last week.",
+        ]
+        live = {
+            f"s.t{i:04d}": BlindSession(f"s.t{i:04d}", self.date, t)
+            for i, t in enumerate(texts)
+        }
+        audit = {}
+        result = _plans(
+            "Which game did I finish first?", self.date, "personal",
+            {"game", "finish", "first"}, list(live)[:1], live, self.failed,
+            render, lambda wire: 257 if "Correction" in wire else 240, audit=audit,
+        )
+        self.assertTrue(result["scope"]["fit"])
+        self.assertEqual(result["wave"], self.failed)
+        self.assertEqual(audit["scope"]["reason"], "fit")
+        self.assertEqual(audit["wave"]["reason"], "budget_blocked")
+        self.assertGreater(audit["wave"]["required"], audit["scope"]["required"])

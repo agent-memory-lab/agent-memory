@@ -6,6 +6,7 @@ no-memory control is unchanged. Score new coordinates in a separate process.
 
 import json
 import sys
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -54,6 +55,7 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
     ordered = pools(prepared, artifact)
     rows = verify_controls(controls, [q["case_id"] for q, _ in cases], ordered)
     arms = {name: [] for name in ARMS if name != "no_memory"}
+    diagnostics = {name: Counter() for name in arms}
     for (query, record), ranked in zip(cases, artifact["rows"], strict=True):
         key = query["case_id"]
         if key != ranked["case_id"]:
@@ -61,7 +63,20 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
         for name, results in arms.items():
             ids = ranked["arms"]["8"][name]
             result = from_attempt(query, record, ids, rows[key][name], count, shorter, True)
-            extra = propose(query, record, ids, result["guarded"], shorter, count, exploratory=True)
+            audit = {}
+            extra = propose(
+                query, record, ids, result["guarded"], shorter, count,
+                exploratory=True, audit=audit,
+            )
+            counters = diagnostics[name]
+            counters[audit["status"]] += 1
+            if audit["status"] == "measured":
+                counters["scope:" + audit["scope"]["reason"]] += 1
+                counters["wave:" + audit["wave"]["reason"]] += 1
+                if extra["scope"]["fit"] and not extra["wave"]["fit"]:
+                    counters["lost_fit:" + audit["wave"]["reason"]] += 1
+                    if audit["wave"]["required"] > audit["scope"]["required"]:
+                        counters["lost_fit:more_required"] += 1
             results.append(dict(case_id=key, **result, **extra))
     if (
         sha(candidates) != digest
@@ -83,6 +98,7 @@ def replay(prepared, candidates, digest, tokenizer, controls, output):
             handle.write(wire)
         (output / (name + ".sha")).write_bytes(pin.encode())
         print("GAP_FROZEN", name, pin, len(results))
+        print("GAP_DIAGNOSTICS", name, json.dumps(diagnostics[name], sort_keys=True))
 
 
 if __name__ == "__main__":

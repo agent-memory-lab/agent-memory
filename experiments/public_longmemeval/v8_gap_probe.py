@@ -119,12 +119,28 @@ def _decision_pairs(ids, live):
             yield k, nxt
 
 
-def _select(question, date, scope, anchors, ids, live, render, count):
-    """Maximize complementary coverage, then prefer fewer original tokens."""
+def _select(question, date, scope, anchors, ids, live, render, count, *, audit=None):
+    """Maximize complementary coverage, then prefer fewer original tokens.
+
+    The optional audit is label-free and contains counts and reason codes only.
+    It cannot change a proposal or authorize dropping an obligation.
+    """
+    if audit is not None:
+        audit.update(attempts=0, budget_rejections=0, required=0, candidates=0)
+
+    def rejected(reason):
+        if audit is not None:
+            audit["reason"] = reason
+        return None
 
     def measure(refs):
         inventory = {r.source: live[r.source] for r in refs}
-        return locked_refill(question, date, refs, inventory, render, count, refill=False)
+        plan = locked_refill(question, date, refs, inventory, render, count, refill=False)
+        if audit is not None:
+            audit["attempts"] += 1
+            if not plan.refs and plan.tokens > 256:
+                audit["budget_rejections"] += 1
+        return plan
 
     def whole(k):
         return Fragment(k, live[k].revision, 0, len(live[k].text))
@@ -132,6 +148,8 @@ def _select(question, date, scope, anchors, ids, live, render, count):
     def emit(plan):
         if plan.tokens != count(plan.prompt) or plan.tokens > 256:
             raise ValueError("full input drift")
+        if audit is not None:
+            audit["reason"] = "fit"
         return dict(
             coords=[[r.source, r.start, r.end, len(live[r.source].text)] for r in plan.refs],
             tokens=plan.tokens,
@@ -140,10 +158,12 @@ def _select(question, date, scope, anchors, ids, live, render, count):
 
     if scope == "decision":
         pairs = list(_decision_pairs(ids, live))
-        if not pairs or any(
+        if not pairs:
+            return rejected("decision_pair_missing")
+        if any(
             _REVISION.search(live[k].text) for k in ids if k.split(".")[0] == ids[0].split(".")[0]
         ):
-            return None
+            return rejected("decision_revision_unresolved")
         origin, uptake = max(pairs)
         plan = measure((whole(origin), whole(uptake)))
         if plan.refs:
@@ -154,8 +174,8 @@ def _select(question, date, scope, anchors, ids, live, render, count):
             if names.intersection(re.findall(r"\b[A-Z][a-z]{3,}\b", live[uptake].text)):
                 part = Fragment(origin, live[origin].revision, line.start(), line.end())
                 plan = measure((part, whole(uptake)))
-                return emit(plan) if plan.refs else None
-        return None
+                return emit(plan) if plan.refs else rejected("budget_blocked")
+        return rejected("decision_excerpt_missing")
 
     role = "assistant" if scope == "document" else "user"
     hits = {k: _features(s.text, anchors) for k, s in live.items()}
@@ -165,13 +185,17 @@ def _select(question, date, scope, anchors, ids, live, render, count):
         if _REVISION.search(s.text) or (s.role == "user" and _CHANGE.search(s.text))
     }
     candidates = [k for k in ids if live[k].role == role and (hits[k][0] or k in must)]
+    if audit is not None:
+        audit.update(required=len(must), candidates=len(candidates))
     if not must.issubset(candidates):
-        return None
+        return rejected("required_role_or_scope_conflict")
     if scope == "document":
         # Never slice an exception. A numerical sentence must itself cite
         # query terms. Mid-source intervals retain speaker and date.
-        if must or not candidates:
-            return None
+        if must:
+            return rejected("document_revision_unresolved")
+        if not candidates:
+            return rejected("no_structural_plan")
         k = candidates[0]
         plan = measure((whole(k),))
         if plan.refs:
@@ -186,7 +210,7 @@ def _select(question, date, scope, anchors, ids, live, render, count):
             plan = measure((Fragment(k, live[k].revision, start, end),))
             if plan.refs:
                 return emit(plan)
-        return None
+        return rejected("document_excerpt_missing" if not sentences else "budget_blocked")
 
     compare = bool(_COMPARE.search(question))
     best = winner = None
@@ -218,10 +242,17 @@ def _select(question, date, scope, anchors, ids, live, render, count):
             plan = measure(tuple(map(whole, keys)))
             if plan.refs and (not best or (*score, -plan.tokens) > best):
                 best, winner = (*score, -plan.tokens), plan
-    return emit(winner) if winner else None
+    if winner:
+        return emit(winner)
+    if len(must) > 3:
+        return rejected("required_count_limit")
+    return rejected(
+        "budget_blocked" if audit is not None and audit["budget_rejections"]
+        else "no_structural_plan"
+    )
 
 
-def propose(query, record, ids, guarded, render, count, *, exploratory=False):
+def propose(query, record, ids, guarded, render, count, *, exploratory=False, audit=None):
     """No input for host locks. Only create alternatives for unapproved failures."""
     from agent_memory.retrieval.analyzer import query_content_anchors
 
@@ -233,20 +264,26 @@ def propose(query, record, ids, guarded, render, count, *, exploratory=False):
         or guarded["tokens"] is None
         or guarded["tokens"] <= 256
     ):
+        if audit is not None:
+            audit["status"] = "guarded_or_not_enabled"
         return same
     q, date = query["question"], query["question_date"]
     anchors = _terms(" ".join(query_content_anchors(q)))
     scope = _scope(q)
     if not scope or not anchors or not ids:
+        if audit is not None:
+            audit["status"] = "scope_or_anchors_missing"
         return same
     if query["case_id"] != record["case_id"] or not len(set(ids)) == len(ids) <= 8:
         raise ValueError("invalid scope")
     from .v8_reader_delivery import turns
 
-    return _plans(q, date, scope, anchors, ids, turns(record), guarded, render, count)
+    return _plans(
+        q, date, scope, anchors, ids, turns(record), guarded, render, count, audit=audit
+    )
 
 
-def _plans(q, date, scope, anchors, ids, sources, guarded, render, count):
+def _plans(q, date, scope, anchors, ids, sources, guarded, render, count, *, audit=None):
     if any(
         source.text.split(": ", 1)[0] not in ("user", "assistant") for source in sources.values()
     ):
@@ -254,7 +291,7 @@ def _plans(q, date, scope, anchors, ids, sources, guarded, render, count):
     first = list(ids)
     extra = _followup(scope, first, sources, anchors)
 
-    def run(keys):
+    def run(keys, trace):
         live = {}
         for k in keys:
             src = sources[k]
@@ -262,10 +299,20 @@ def _plans(q, date, scope, anchors, ids, sources, guarded, render, count):
                 raise ValueError("future source")
             role = src.text.split(": ", 1)[0]
             live[k] = Source(sha256(src.text.encode()).hexdigest(), src.occurred_at, role, src.text)
-        return _select(q, date, scope, anchors, keys, live, render, count) or guarded, live
+        return (
+            _select(q, date, scope, anchors, keys, live, render, count, audit=trace) or guarded,
+            live,
+        )
 
-    fixed, live = run(first)
-    wave, inventory = run(first + extra) if extra else (fixed, live)
+    fixed_trace = {} if audit is not None else None
+    wave_trace = {} if audit is not None else None
+    fixed, live = run(first, fixed_trace)
+    wave, inventory = run(first + extra, wave_trace) if extra else (fixed, live)
+    if audit is not None:
+        audit.update(
+            status="measured", extra=len(extra), scope=fixed_trace,
+            wave=wave_trace if extra else dict(fixed_trace),
+        )
     packed = (
         _extend(q, date, wave, inventory, anchors, render, count) if scope == "preference" else wave
     )
