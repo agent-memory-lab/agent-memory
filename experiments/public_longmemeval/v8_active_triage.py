@@ -155,6 +155,30 @@ def compare(coverage, verdicts, keys, new, base):
     return result
 
 
+def observed_envelope(verdicts, keys):
+    """Post-hoc envelope of existing predictions, never a deployable selector.
+
+    No delivery is a failed outcome, while unresolved judgment is unknown.
+    A known yes in any arm is sufficient for the observed lower envelope.
+    """
+    any_yes, unresolved_only = 0, 0
+    unique = Counter({arm: 0 for arm in ARMS})
+    for key in keys:
+        decisions = verdicts[key]
+        positive = [arm for arm in ARMS if decisions[arm] == "yes"]
+        if positive:
+            any_yes += 1
+            if len(positive) == 1:
+                unique[positive[0]] += 1
+        elif "unresolved" in decisions.values():
+            unresolved_only += 1
+    return dict(n=len(keys), any_yes=any_yes,
+                possible_any_yes=any_yes + unresolved_only,
+                no_observed_yes=len(keys) - any_yes,
+                resolved_without_yes=len(keys) - any_yes - unresolved_only,
+                unique_yes=dict(unique))
+
+
 def analyze(lines, coverage_only=False, cohort=None):
     coverage, verdicts, seal = read(lines, coverage_only, cohort)
     ids = sorted(coverage)
@@ -175,8 +199,20 @@ def analyze(lines, coverage_only=False, cohort=None):
                   counts={k: len(v) for k, v in groups.items()}, flags=dict(groups), pairs={})
     if verdicts:
         result["diagnostic"] = {a: dict(Counter(v[a] for v in verdicts.values())) for a in ARMS}
+    initial_groups = {
+        "initial_label_complete": [key for key in groups["answerable"]
+                                   if coverage[key]["arms"]["bm25"]["initial_complete"]],
+        "initial_label_incomplete": [key for key in groups["answerable"]
+                                     if not coverage[key]["arms"]["bm25"]["initial_complete"]],
+    }
+    subsets_common = {"all": ids, "answerable": groups["answerable"],
+                      "refusal": groups["refusal"], **initial_groups}
+    if verdicts:
+        result["observed_envelope"] = {
+            k: observed_envelope(verdicts, selected) for k, selected in subsets_common.items()
+        }
     for new, base in PAIRS:
-        subsets = {"all": ids, "answerable": groups["answerable"], "refusal": groups["refusal"]}
+        subsets = dict(subsets_common)
         if new == "active":
             subsets.update({k: v for k, v in groups.items() if k.startswith(("probe_", "premature_"))})
             if verdicts:

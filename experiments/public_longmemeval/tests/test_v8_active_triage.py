@@ -71,6 +71,29 @@ class TestTriage(unittest.TestCase):
         self.assertEqual(counts["active_no_delivery"], 1)
         self.assertEqual(counts["complete_but_rejected"], 1)
 
+    def test_observed_envelope_distinguishes_unresolved_from_non_delivery(self):
+        decisions = {
+            "a": dict(bm25="yes", bm25_full="no", active="unresolved"),
+            "b": dict(bm25="no", bm25_full="no_delivery", active="yes"),
+            "c": dict(bm25="no_delivery", bm25_full="no", active="unresolved"),
+            "d": dict(bm25="no", bm25_full="no_delivery", active="no"),
+            "e": dict(bm25="yes", bm25_full="yes", active="no"),
+        }
+        result = t.observed_envelope(decisions, list(decisions))
+        self.assertEqual(result, dict(n=5, any_yes=3, possible_any_yes=4,
+                                      no_observed_yes=2, resolved_without_yes=1,
+                                      unique_yes=dict(bm25=1, bm25_full=0, active=1)))
+        self.assertEqual(t.observed_envelope(decisions, [])["any_yes"], 0)
+
+    def test_initial_label_partition_and_envelope(self):
+        result = t.analyze(lines(fixture()))
+        envelope = result["observed_envelope"]
+        self.assertEqual(envelope["all"]["any_yes"], 50)
+        self.assertEqual(envelope["initial_label_complete"]["n"] +
+                         envelope["initial_label_incomplete"]["n"], 44)
+        pair = result["pairs"]["active_minus_bm25"]["initial_label_complete"]
+        self.assertEqual(pair["n"], envelope["initial_label_complete"]["n"])
+
     def test_one_or_both_unresolved(self):
         rows = fixture()
         for i in (0, 3):
@@ -119,6 +142,7 @@ class TestTriage(unittest.TestCase):
         result = t.analyze(coverage, coverage_only=True)
         self.assertFalse(result["judged"])
         self.assertNotIn("diagnostic", result)
+        self.assertNotIn("observed_envelope", result)
         self.assertNotIn("resolved_pairs", result["pairs"]["active_minus_bm25"]["all"])
         with self.assertRaises(ValueError):
             t.analyze(coverage)
