@@ -1,5 +1,7 @@
 """R12-F blind paired proposal seal regression; no model downloads."""
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from copy import deepcopy
 from collections import Counter
 from hashlib import sha256
@@ -65,3 +67,49 @@ class TestAnswerFirstSeal(unittest.TestCase):
         self.assertIsNone(result["qa_accuracy"])
         self.assertEqual(result["arms"]["answer_first"]["counts"]["delivery_partial"], 1)
         self.assertEqual(result["paired_proposals"]["full_delta_bounds_pp"], [100, 100])
+
+
+class TestAnswerFirstCollect(unittest.IsolatedAsyncioTestCase):
+    def cases(self):
+        now = "2026-03-31T00:00:00+00:00"
+        keys = [f"case-{i:024d}" for i in range(50)]
+        queries = {k: dict(case_id=k, question="Where will Orion meet?", question_date=now)
+                   for k in keys}
+        corpus = {k: dict(case_id=k, sessions=[dict(source_id="session-0000",
+                    occurred_at=now, turns=[dict(role="user", content="Orion meets in Kyoto")])])
+                  for k in keys}
+        return queries, corpus
+
+    async def test_real_collect_path_without_model(self):
+        queries, corpus = self.cases()
+        physical = Counter()
+        seen = []
+        def count(prompt):
+            return len(prompt.encode())
+        def reader(prompt):
+            seen.append(prompt)
+            inp = count(prompt)
+            physical.update(calls=1, input=inp, output=8)
+            return "1: Kyoto", inp, 8
+        with redirect_stdout(StringIO()):
+            seal, visible = await af.collect(queries, corpus, count, reader, physical)
+        self.assertEqual(len(seen), 100)
+        self.assertEqual(seal["usage"], dict(physical))
+        self.assertEqual(len(af.validate_seal(seal, set(queries), visible)), 50)
+        for row in seal["rows"]:
+            self.assertEqual(row["arms"]["bm25"]["private_answer"], "Kyoto")
+            self.assertEqual(row["arms"]["answer_first"]["proposal"]["private_answer"], "Kyoto")
+            self.assertEqual(row["arms"]["answer_first"]["status"], "partial")
+
+    async def test_bad_physical_receipt_stops_before_next_question(self):
+        queries, corpus = self.cases()
+        physical = Counter()
+        seen = []
+        def count(prompt):
+            return len(prompt.encode())
+        def reader(prompt):
+            seen.append(prompt)
+            return "1: Kyoto", count(prompt), 8  # intentionally missing physical debit
+        with redirect_stdout(StringIO()), self.assertRaises((ValueError, RuntimeError)):
+            await af.collect(queries, corpus, count, reader, physical)
+        self.assertEqual(len(seen), 1)

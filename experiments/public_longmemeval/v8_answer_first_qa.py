@@ -108,7 +108,8 @@ def read_seal(path, expected, cohort, visible_by_case=None):
 
 
 async def collect(queries, corpus, count, predict, physical):
-    matched.require(len(queries) == 50 and set(queries) == set(corpus))
+    matched.require(len(queries) == 50 and set(queries) == set(corpus)
+                    and not any(physical.get(k, 0) for k in matched.METERS))
     rows, visible = [], {}
     for index, key in enumerate(sorted(queries)):
         q = queries[key]
@@ -121,7 +122,10 @@ async def collect(queries, corpus, count, predict, physical):
             receipts = []
             def record(prompt):
                 matched.require(physical["calls"] < LIMIT)
+                before = {k: physical.get(k, 0) for k in matched.METERS}
                 raw, inp, out = predict(prompt)
+                matched.require({k: physical.get(k, 0) - before[k] for k in matched.METERS}
+                                == dict(calls=1, input=inp, output=out))
                 receipts.append(dict(prompt_sha256=digest(prompt), body_sha256=body_digest(prompt)))
                 return raw, inp, out
             item = await (qa.run_arm("bm25", q, pool, count, record) if name == "bm25" else
@@ -129,7 +133,12 @@ async def collect(queries, corpus, count, predict, physical):
             for step, receipt in zip(item["dispatches"], receipts, strict=True):
                 matched.require(step.get("prompt_sha256", receipt["prompt_sha256"]) == receipt["prompt_sha256"])
                 step.update(receipt)
+            validate_arm(name, item, visible[key])
             arms[name] = item
+        a, b = (arms[k] for k in ARMS)
+        matched.require(a["initial"] == b["initial"])
+        if a["calls"] and b["calls"]:
+            matched.require(a["dispatches"][0]["body_sha256"] == b["dispatches"][0]["body_sha256"])
         rows.append(dict(case_id=key, arms=arms))
         print("ANSWER_FIRST_FROZEN_CASE", index + 1,
               {k: physical[k] for k in matched.METERS}, flush=True)
@@ -141,8 +150,8 @@ async def collect(queries, corpus, count, predict, physical):
 async def main(prepared, weights, output):
     queries, corpus = qa.dev_inputs(prepared)
     output = matched.reserve_output(output, pins=PINS)
-    # The per-dispatch wrapper imposes the lower 150-call experiment limit.
-    count, predict, physical = qa.load_model(weights / qa.MODEL)
+    # Enforce the experiment limit in both the collector and physical backend.
+    count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=LIMIT)
     seal, visible = await collect(queries, corpus, count, predict, physical)
     raw = json.dumps(seal, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
     with os.fdopen(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:

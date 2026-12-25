@@ -426,7 +426,7 @@ async def run_answer_first(query, pool, count, predict):
 
 
 def load_model(path, *, max_calls=200):
-    if max_calls not in (200, 300):
+    if max_calls not in (150, 200, 300):
         raise ValueError("unsupported Reader allowance")
     import llama_cpp
     if (llama_cpp.__version__ != "0.3.23" or sha(path) != WEIGHTS
