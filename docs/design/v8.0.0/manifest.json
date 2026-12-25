@@ -15,6 +15,7 @@
   "historical_research_manifest": "wave-budget-research.json",
   "source_blobs": {
     ".github/workflows/v8-active-qa.yml": "bf836f260f5131372b5f2a077f29f43a32fefd84",
+    ".github/workflows/v8-answer-first-qa.yml": "cf428504757c267a64be6a4009aa35ea993ebd19",
     ".github/workflows/v8-candidate-depth.yml": "cd84ce7616a2289e275c9eeed5dd8e6be08cc47c",
     ".github/workflows/v8-e5-runtime.yml": "ecadba6bbc45e29f3cabc7f54cfcb0738d83aef0",
     ".github/workflows/v8-matched-preflight.yml": "485c967a3de9bdadb8147446bcbf1f06a7c18698",
@@ -32,6 +33,7 @@
     "experiments/public_longmemeval/tests/test_v8_active_score.py": "84d6b29e4969eb42252e462e3be2a8e0d104ef8c",
     "experiments/public_longmemeval/tests/test_v8_active_triage.py": "9175d9c6dbc2aa218f7815b868ce948ac070a9ec",
     "experiments/public_longmemeval/tests/test_v8_answer_first_qa.py": "2485661552b2849946b44bf9f50bf532196d06b2",
+    "experiments/public_longmemeval/tests/test_v8_answer_first_triage.py": "7bed10ec80c79cefd46d3b8800a08f7aa4a8c7e4",
     "experiments/public_longmemeval/tests/test_v8_candidate_depth.py": "3a9e9876cb57f618cbfa67f513849ab44c1ccb04",
     "experiments/public_longmemeval/tests/test_v8_day_selection.py": "6049ae0775ec3bbe2d774827e2294f7228d032cd",
     "experiments/public_longmemeval/tests/test_v8_matched_qa.py": "0e48ce61b7d77f3756c05d0efcaa69d522c05dae",
@@ -48,6 +50,7 @@
     "experiments/public_longmemeval/v8_active_triage.py": "193a068a530d959efc4c85eab442433c4c6dafe6",
     "experiments/public_longmemeval/v8_answer_first_qa.py": "b66dd0819d4600e13470ef0ebec7ead92d00aea2",
     "experiments/public_longmemeval/v8_answer_first_score.py": "81ce1620c0dc8228ef56212192316d9ea68a2ded",
+    "experiments/public_longmemeval/v8_answer_first_triage.py": "18885f752a9d01db37ab7eef1e2aae1cc112bcde",
     "experiments/public_longmemeval/v8_candidate_depth.py": "d84cc2a7712f69e8dbc8b7236331d3ed01285b29",
     "experiments/public_longmemeval/v8_day_selection.py": "c5299ddbb6152625cbabbdd73268f99e35b5967f",
     "experiments/public_longmemeval/v8_matched_qa.py": "cb1160e5af9eebb75e28d928047cd80c7f14a140",
@@ -202,8 +205,7 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
-    ".github/workflows/v8-answer-first-qa.yml": "cf428504757c267a64be6a4009aa35ea993ebd19"
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
   },
   "sha256": "078b36a96b0ab51e8417439dc084652a1a7971438a55e5ec954432177a9a56e4",
   "document_hashes": {
