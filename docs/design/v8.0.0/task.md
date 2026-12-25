@@ -181,3 +181,8 @@ V8-26 限定条件回归。真实 CPU Reader 的短答遗漏节假日例外。�
 ### V8-26 · 显式集合日期更正回归（待 CI）
 
 实际 #71 7a6b8ab3 Reader 工作流 [51400815806](https://github.com/agent-memory-lab/agent-memory/actions/runs/51400815806) 的固定16题门槛 selected_complete>=12 失败（11/16；supported_anchor_hit 11/16），唯一候选齐全但交付缺失为显式集合日期更正；上一SHA对应工作流通过。根因：更正前缀后的 all moved to Friday 不能通过纯日期后缀检查，且前文长干扰打断邻接。保留原邻接、主体与属性约束，仅对同一原始来源内显式集合更正、唯一前置复数属性且带日期的匹配句、无竞争上下文时提出候选；遇其他主体、可能复数指代、时间或限定、多个匹配前提即拒绝。新增正负例和跨来源拒绝；非语义证明、不改门槛或默认策略。复现 python -m pytest -q tests/test_v8_premise_discovery.py；原 Reader workflow、双库及同条件真实QA均待新SHA验证。回退本批代码、测试及台账指纹。未使用留出集或付费API。
+
+
+### V8-26 · 多波授权原文联合精确选证（待 CI）
+
+复用原 minimum_evidence 精确并集求解，新增显式宿主入口 minimum_finalized_evidence，只接受同一次原生输入守卫的 FinalizedEvidence；逐包沿用单包校验，不合成 MemoryBundle，不接受闭集回执或 excerpt。完整事件跨波重复必须具有一致授权证据键、时间、修订、长度与正文；全局按时间及 ID 排序，唯一来源上限 256、波次上限 16，原求解搜索、输入预算、输出可行性与拒绝语义不变。新测试检查两波联合、重复、顺序无关、精确预算边界、冲突及不支持输入；合成计数不等于模型分词或真实授权。复现 python -m pytest -q tests/test_v8_minimum_evidence.py。尚未接入 #79/#80 的真实组合 Reader，双库、多包真实 256 Token、独立 QA 与当前 SHA CI 待验；不改变生产默认、不使用留出集或付费推理。回退本批源码、测试及台账指纹。

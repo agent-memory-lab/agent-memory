@@ -10,7 +10,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from ..domain import MemoryBundle, MemoryKind, MemoryQuery, canonical_json
-from .delivery_guard import require_validated_delivery, snapshot_delivery_bundle
+from .delivery_guard import (
+    delivery_evidence_key, require_validated_delivery, snapshot_delivery_bundle,
+)
+from .evidence_research_contracts import FinalizedEvidence
 from .evidence import (
     MAX_SOURCE_WINDOW_CHARS, SourceEvidence, SourceSpan, complete_source_metadata_matches,
 )
@@ -111,6 +114,49 @@ def _sources(bundle):
     return sources, events
 
 
+def _finalized_sources(finalized):
+    """Read only complete events from the current host input guard.
+
+    A FinalizedEvidence value is not a portable authorization token. This
+    helper must run synchronously inside the trusted research Reader on the
+    fresh guard result; the research loop still owns the final delivery guard.
+    """
+    if (type(finalized) is not FinalizedEvidence
+            or type(finalized.bundles) is not tuple
+            or not 1 <= len(finalized.bundles) <= 16
+            or finalized.valid_receipts != ()):
+        raise ValueError("invalid finalized evidence inventory")
+    whole = {}
+    for bundle in finalized.bundles:
+        if type(bundle) is not MemoryBundle:
+            raise ValueError("expected original guarded bundle")
+        # Retain all original single-bundle checks. The first multi-wave
+        # version deliberately excludes excerpts and closed-set receipts.
+        sources, events = _sources(bundle)
+        for item in bundle.relevant_memories:
+            if item.metadata.get("excerpt"):
+                raise ValueError("multi-wave selection requires whole events")
+            key = delivery_evidence_key(item)
+            if key is None:
+                raise ValueError("unbound source")
+            revision, size, indices = sources[item.id]
+            index, = indices
+            event = events[index]
+            identity = (key, item.occurred_at, revision, size, event)
+            if item.id in whole and whole[item.id] != identity:
+                raise ValueError("conflicting repeated source")
+            whole[item.id] = identity
+            if len(whole) > 256:
+                raise ValueError("unbounded finalized evidence inventory")
+    events, sources = [], {}
+    for source_id, (_, _, revision, size, event) in sorted(
+        whole.items(), key=lambda row: (row[1][1], row[0])
+    ):
+        sources[source_id] = revision, size, range(len(events), len(events) + 1)
+        events.append(event)
+    return sources, events
+
+
 def _union(intervals):
     merged = []
     for index, start, end in sorted(intervals):
@@ -132,13 +178,41 @@ def minimum_evidence(
     Budget must already exclude reserved output. Send the returned string as-is.
     A stale span invalidates its entire alternative. No partial prompt on failure.
     """
+    return _minimum_evidence(
+        lambda: _sources(bundle), question, premises, count_input=count_input,
+        input_budget=input_budget, item_limit=item_limit, search_limit=search_limit,
+        fits_output=fits_output,
+    )
+
+
+def minimum_finalized_evidence(
+    finalized: FinalizedEvidence, question: str, premises: tuple[Premise, ...], *,
+    count_input: Callable[[str], int], input_budget: int, item_limit: int,
+    search_limit: int = 1024, fits_output: Callable[[str], bool] | None = None,
+) -> EvidencePacket:
+    """Opt-in host-only selection from one fresh research input guard result.
+
+    Do not construct a combined MemoryBundle or pass in a model-supplied view.
+    Selection does not verify entailment or replace final authorization.
+    """
+    return _minimum_evidence(
+        lambda: _finalized_sources(finalized), question, premises,
+        count_input=count_input, input_budget=input_budget, item_limit=item_limit,
+        search_limit=search_limit, fits_output=fits_output,
+    )
+
+
+def _minimum_evidence(
+    inventory, question, premises, *, count_input, input_budget, item_limit,
+    search_limit, fits_output,
+):
     if type(question) is not str or not question.strip() or len(question) > 8192:
         raise ValueError("invalid question")
     for value, maximum in ((input_budget, 2**31 - 1), (item_limit, 256), (search_limit, 4096)):
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError("invalid evidence limit")
     _bounded(premises, 16)
-    sources, events = _sources(bundle)
+    sources, events = inventory()
     plans = {()}
     work = 0
     for premise in premises:

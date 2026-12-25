@@ -239,3 +239,63 @@ def test_guard_requires_current_authoritative_validation():
         select(query)
     with pytest.raises(ValueError):
         select(replace(query, known_at=bundle.relevant_memories[0].occurred_at))
+
+
+def test_finalized_whole_event_union_preserves_exact_solver_and_budget():
+    from agent_memory.retrieval.evidence_research_contracts import FinalizedEvidence
+    from agent_memory.retrieval.minimum_evidence import minimum_finalized_evidence
+
+    texts = ("Atlas Friday only.", "Except holidays.", "Background.")
+    all_events = fixture(*texts)
+    a, b = tuple(source(str(i), text) for i, text in enumerate(texts[:2]))
+    need = (((a, b),),)
+
+    def wave(ids):
+        return replace(all_events,
+                       relevant_memories=tuple(m for m in all_events.relevant_memories
+                                               if m.id in ids),
+                       citations=tuple(c for c in all_events.citations if c.memory_id in ids))
+
+    def select(view, budget=4096, limit=8):
+        return minimum_finalized_evidence(view, "规则？", need, count_input=len,
+                                          input_budget=budget, item_limit=limit)
+
+    first, second = wave({"0", "2"}), wave({"0", "1"})
+    expected = solve(all_events, need)
+    assert select(FinalizedEvidence((first,))).status == "missing_premise"
+    view = FinalizedEvidence((first, second))
+    assert select(view) == expected
+    assert select(FinalizedEvidence((second, first))) == expected
+    assert select(view, expected.input_tokens) == expected
+    assert select(view, expected.input_tokens - 1).prompt is None
+    assert select(view, limit=1).prompt is None
+
+
+def test_finalized_whole_event_union_rejects_conflicting_or_unsupported_inputs():
+    from agent_memory.retrieval.evidence_research_contracts import FinalizedEvidence
+    from agent_memory.retrieval.minimum_evidence import minimum_finalized_evidence
+
+    original = fixture("Friday only")
+    item, = original.relevant_memories
+    need = (((source("0", "Friday only"),),),)
+
+    def select(view):
+        return minimum_finalized_evidence(view, "q", need, count_input=len,
+                                          input_budget=4096, item_limit=8)
+
+    # Synthetic views exercise solver invariants, not native authorization.
+    for bad in (
+        replace(original, relevant_memories=(replace(item, text="Monday only"),)),
+        replace(original, relevant_memories=(replace(item, metadata={
+            **item.metadata, "version": "different",
+        }),)),
+        replace(original, citations=()),
+        windows("Friday only", (0, 6)),
+    ):
+        with pytest.raises(ValueError):
+            select(FinalizedEvidence((original, bad)))
+    with pytest.raises(RuntimeError):
+        select(FinalizedEvidence((original, replace(original, retrieval_metadata={}))))
+    for view in (FinalizedEvidence(()), FinalizedEvidence((original,), (object(),))):
+        with pytest.raises(ValueError):
+            select(view)
