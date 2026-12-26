@@ -6,6 +6,7 @@ No evaluator inputs, hidden answer coordinates or question-type routing.
 """
 from collections import Counter
 from fractions import Fraction
+import re
 from time import perf_counter
 
 from . import v8_active_qa as qa
@@ -133,3 +134,109 @@ def run_case(query, record, count, predict, physical, semantic_rank, *,
         plans[name].setdefault("proposal", None)
     return dict(case_id=query["case_id"], input_limit=limit, arms=plans,
                 delivery_status="partial", usage={k: total[k] for k in matched.METERS})
+
+
+def cohort_pins(limit, with_rerank):
+    if type(limit) is not int or limit not in BUDGETS or type(with_rerank) is not bool:
+        raise ValueError("invalid retrieval cohort configuration")
+    names = ARMS if with_rerank else ARMS[:-1]
+    return dict(schema="v8-retrieval-qa/1", dataset=qa.DATASET_SHA256,
+                revision=qa.REVISION, weight_sha=qa.WEIGHTS, template_sha=qa.TEMPLATE,
+                input_limit=limit, output_limit=qa.OUTPUT,
+                arms=list(names), call_limit=50 * len(names))
+
+
+def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
+    """Rebuild visible scope, lexical/fused order and complete prompt from blind inputs.
+
+    This verifies execution receipts, not semantic ranking or answer correctness.
+    Caller must independently supply the frozen development cohort and tokenizer.
+    """
+    need = matched.require
+    pins = cohort_pins(limit, with_rerank)
+    need(all(seal.get(k) == v for k, v in pins.items()))
+    rows = seal["rows"]
+    need(len(queries) == len(corpus) == len(rows) == 50
+         and set(queries) == set(corpus)
+         and [r["case_id"] for r in rows] == sorted(queries))
+    total = Counter()
+    for row in rows:
+        key = row["case_id"]
+        q = queries[key]
+        need(set(q) == {"case_id", "question", "question_date"}
+             and q["case_id"] == corpus[key]["case_id"] == key
+             and row["input_limit"] == limit and row["delivery_status"] == "partial")
+        pool = qa.projection(corpus[key], q["question_date"])
+        arms = row["arms"]
+        need(set(arms) == set(pins["arms"]))
+        visible = tuple(pool[k] for k in sorted(pool))
+        lexical = checked_rank(qa.bm25(q["question"], visible, DEPTH), pool)
+        semantic = checked_rank(arms["e5"]["ranked"], pool)
+        hybrid = fuse(lexical, semantic)
+        need(tuple(arms["bm25"]["ranked"]) == lexical
+             and tuple(arms["rrf"]["ranked"]) == hybrid)
+        if with_rerank:
+            checked_rank(arms["reranked"]["ranked"], hybrid, exact=True)
+
+        def meter(prompt):
+            n = count(prompt)
+            need(type(n) is int and n > 0)
+            return n
+
+        empty_over = meter(qa.prompt(qa.ANSWER, q, [])) > limit
+        case_usage = Counter()
+        for name, a in arms.items():
+            ranked = checked_rank(a["ranked"], pool)
+            packet = () if empty_over else qa.pack(q, pool, ranked, meter, limit)
+            need(a["packet"] == list(packet))
+            prompt = qa.prompt(qa.ANSWER, q, [pool[k] for k in packet])
+            inp = meter(prompt)
+            status = "ready" if packet else ("over_budget" if empty_over or ranked else "no_evidence")
+            need(type(a["prompt_tokens"]) is int and a["prompt_tokens"] == inp
+                 and a["packet_status"] == status
+                 and matched.number(a["retrieval_ms"]) and matched.number(a["pack_ms"]))
+            p = a["proposal"]
+            if not packet:
+                need(p is None)
+                continue
+            need(p is not None and type(p["calls"]) is int and p["calls"] == 1
+                 and type(p["input"]) is int and p["input"] == inp <= limit
+                 and type(p["output"]) is int and 0 <= p["output"] <= qa.OUTPUT
+                 and matched.number(p["ms"])
+                 and p["prompt_sha256"] == probe.digest(prompt))
+            need(type(p["response_sha256"]) is str
+                 and re.fullmatch(r"[a-f0-9]{64}", p["response_sha256"]) is not None)
+            matched.answer_fields(p, set(packet), proposal=True)
+            case_usage.update({k: p[k] for k in matched.METERS})
+        need(set(row["usage"]) == set(matched.METERS)
+             and all(type(row["usage"][k]) is int and row["usage"][k] == case_usage[k]
+                     for k in matched.METERS))
+        total.update(case_usage)
+    need(set(seal["usage"]) == set(matched.METERS)
+         and all(type(seal["usage"][k]) is int and seal["usage"][k] == total[k]
+                 for k in matched.METERS)
+         and total["calls"] <= pins["call_limit"])
+    return rows
+
+
+def collect(queries, corpus, count, predict, physical, semantic_rank, *,
+            rerank=None, limit=1024):
+    """Collect all 50 blind cases with a cohort-wide cap and alternating arm order.
+
+    No persistence or evaluation labels here. A caller must reserve a private
+    output before model loading and hash the resulting validated seal.
+    """
+    need = matched.require
+    pins = cohort_pins(limit, rerank is not None)
+    need(len(queries) == len(corpus) == 50 and set(queries) == set(corpus)
+         and all(type(physical.get(k, 0)) is int and physical.get(k, 0) == 0
+                 for k in matched.METERS))
+    rows = []
+    for i, key in enumerate(sorted(queries)):
+        need(queries[key]["case_id"] == corpus[key]["case_id"] == key)
+        rows.append(run_case(queries[key], corpus[key], count, predict, physical,
+                             semantic_rank, rerank=rerank, limit=limit,
+                             reverse=bool(i % 2), max_calls=pins["call_limit"]))
+    seal = dict(pins, rows=rows, usage={k: physical.get(k, 0) for k in matched.METERS})
+    validate_seal(seal, queries, corpus, count, limit=limit, with_rerank=rerank is not None)
+    return seal

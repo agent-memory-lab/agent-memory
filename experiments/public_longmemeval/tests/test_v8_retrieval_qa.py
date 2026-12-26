@@ -83,3 +83,40 @@ class TestRetrievalQA(unittest.TestCase):
             k.run_case(self.q, self.record, self.count,
                        lambda p: ("ABSTAIN", self.count(p), 1),
                        self.physical, self.semantic)
+
+    def test_cohort_receipts_and_independent_prompt_validation(self):
+        import copy
+        queries = {f"case-{i:02}": dict(self.q, case_id=f"case-{i:02}") for i in range(50)}
+        corpus = {key: dict(self.record, case_id=key) for key in queries}
+        seal = k.collect(queries, corpus, self.count, self.predict, self.physical,
+                         self.semantic, rerank=self.rerank, limit=512)
+        self.assertEqual(seal["usage"]["calls"], 200)
+        self.assertEqual(seal["usage"], self.physical)
+        self.assertEqual(len(k.validate_seal(seal, queries, corpus, self.count,
+                                            limit=512, with_rerank=True)), 50)
+        for mutation in ("packet", "prompt", "receipt", "pool", "cohort"):
+            damaged = copy.deepcopy(seal)
+            row = damaged["rows"][0]
+            if mutation == "packet":
+                row["arms"]["rrf"]["packet"].reverse()
+            elif mutation == "prompt":
+                row["arms"]["bm25"]["proposal"]["prompt_sha256"] = "0" * 64
+            elif mutation == "receipt":
+                damaged["usage"]["calls"] -= 1
+            elif mutation == "pool":
+                row["arms"]["reranked"]["ranked"] = ["a.t0000"]
+            else:
+                damaged["rows"][0]["case_id"] = damaged["rows"][1]["case_id"]
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                k.validate_seal(damaged, queries, corpus, self.count,
+                                limit=512, with_rerank=True)
+
+    def test_cohort_over_budget_is_not_a_proposal(self):
+        queries = {f"case-{i:02}": dict(self.q, case_id=f"case-{i:02}") for i in range(50)}
+        corpus = {key: dict(self.record, case_id=key) for key in queries}
+        seal = k.collect(queries, corpus, lambda _: 257, self.predict, self.physical,
+                         self.semantic, limit=256)
+        self.assertEqual(seal["usage"], dict(calls=0, input=0, output=0))
+        self.assertTrue(all(a["packet_status"] == "over_budget" and a["proposal"] is None
+                            for row in seal["rows"] for a in row["arms"].values()))
+        self.assertEqual(seal["call_limit"], 150)
