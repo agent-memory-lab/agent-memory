@@ -251,3 +251,22 @@ class TestActive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bound.gap, "violet")
         changed = qa.bind_gap(qa.Belief("conflict", (one, two), "Amber"), QUERY, pool)
         self.assertIn("corrected", changed.gap)
+
+    def test_completion_receipt_preserves_guard_and_disambiguates_finish(self):
+        events = []
+        for finish, raw, expected, reason in (
+            ("stop", "INVALID", "INVALID", "stop"),
+            ("length", "private partial answer", "INVALID", "length"),
+            ("stop", "1: Alice", "1: Alice", "stop"),
+            ("other-private-status", "private text", "INVALID", "other"),
+        ):
+            index = len(events) + 1
+            item = dict(text=raw, finish_reason=finish)
+            expected_tuple = (expected, 100, qa.OUTPUT)
+            self.assertEqual(qa._completion_receipt(item, 100, qa.OUTPUT, index), expected_tuple)
+            self.assertEqual(qa._completion_receipt(item, 100, qa.OUTPUT, index,
+                                                     events.append), expected_tuple)
+            self.assertEqual(events[-1], dict(call_index=index, input=100, output=qa.OUTPUT,
+                                               finish_reason=reason,
+                                               adapter_discarded=finish != "stop"))
+        self.assertNotIn("private", repr(events))

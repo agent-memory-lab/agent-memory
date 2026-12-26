@@ -425,7 +425,21 @@ async def run_answer_first(query, pool, count, predict):
     return await run_arm("active", query, pool, count, predict, answer_first=True)
 
 
-def load_model(path, *, max_calls=200):
+def _completion_receipt(item, inp, out, call_index, observer=None):
+    """Report only the adapter finish state and physical counts, never text.
+
+    The legacy return value remains unchanged: non-stop completions are
+    discarded, even when the partial output might appear parseable.
+    """
+    finish = item["finish_reason"]
+    if observer is not None:
+        observer(dict(call_index=call_index, input=inp, output=out,
+                      finish_reason=finish if finish in ("stop", "length") else "other",
+                      adapter_discarded=finish != "stop"))
+    return item["text"] if finish == "stop" else "INVALID", inp, out
+
+
+def load_model(path, *, max_calls=200, receipt_observer=None):
     if max_calls not in (150, 200, 300):
         raise ValueError("unsupported Reader allowance")
     import llama_cpp
@@ -456,7 +470,7 @@ def load_model(path, *, max_calls=200):
         meter.update(calls=1, input=inp, output=out)
         # Do not accept truncated answers as complete claims.
         item = result["choices"][0]
-        return item["text"] if item["finish_reason"] == "stop" else "INVALID", inp, out
+        return _completion_receipt(item, inp, out, meter["calls"], receipt_observer)
 
     return lambda s: len(encode(s)), predict, meter
 
