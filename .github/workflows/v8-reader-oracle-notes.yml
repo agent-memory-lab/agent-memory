@@ -1,0 +1,172 @@
+name: V8 R12-J matched Oracle Reader notes diagnostic
+on:
+  push:
+    branches: [codex/v8-r12-active-qa]
+    paths: [.github/workflows/v8-reader-oracle-notes.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-j-oracle-notes-dev41-once-20261226
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    # One authorized ref transition, no manual/retry or paid runner.
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'd2a61567913cc985f3280b32784c9fd1168683f4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - name: Verify the single execution identity and free standard runner before work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-reader-oracle-notes.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("ORACLE_NOTES_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'RESOURCE_PREFLIGHT disk=%s ram=%s\n' "$disk" "$ram"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3271dc8898d173fbf861ba038d07783a7874fb03
+          path: judge-probe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9e0b455f4ef0e2ab8f2e582289761153549043fc
+          path: upstream
+          repository: xiaowu0162/LongMemEval
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Check isolated oracle-notes contracts and pinned judge
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/v8qa-private"
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py judge-work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py judge-work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
+          cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/{v8_active_score,v8_active_qa,v8_matched_qa,v8_shared_qa,v8_matched_score,v8_reader_blind,v8_reader_diagnostic,v8_reader_score,v8_reader_oracle_preflight,v8_reader_oracle_qa,v8_reader_notes,v8_reader_oracle_notes,v8_candidate_depth,v8_preflight,public_retrieval}.py judge-work/experiments/public_longmemeval/
+          cp -R experiments/public_longmemeval/protocol/. judge-work/experiments/public_longmemeval/protocol/
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_active_qa experiments.public_longmemeval.tests.test_v8_active_score experiments.public_longmemeval.tests.test_v8_reader_diagnostic experiments.public_longmemeval.tests.test_v8_reader_blind experiments.public_longmemeval.tests.test_v8_reader_score experiments.public_longmemeval.tests.test_v8_reader_oracle_preflight experiments.public_longmemeval.tests.test_v8_reader_oracle_qa experiments.public_longmemeval.tests.test_v8_reader_notes experiments.public_longmemeval.tests.test_v8_reader_oracle_notes
+          (cd judge-work && python -m experiments.public_longmemeval.v8_gpt_oss_official_probe ../upstream/src/evaluation/evaluate_qa.py)
+      - name: Prepare private coordinate-only oracle plan and remove evaluator labels
+        id: oracle_plan
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          umask 077
+          python -m experiments.public_longmemeval.v8_reader_oracle_qa prepare experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8qa-private/oracle-plan.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/v8qa-private/oracle-plan.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire pinned public Qwen Reader
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Run matched Repeat and Notes only on budget-feasible development oracle packets and seal proposals
+        id: predictions
+        env:
+          PLAN_SHA: ${{ steps.oracle_plan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          umask 077
+          python -m experiments.public_longmemeval.v8_reader_oracle_notes collect "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/v8qa-private/oracle-plan.json" "$RUNNER_TEMP/v8qa-private/predictions.json" "$PLAN_SHA"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/v8qa-private/predictions.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check commitments, source coverage and usage after freeze
+        env:
+          PREDICTION_SHA: ${{ steps.predictions.outputs.digest }}
+          PLAN_SHA: ${{ steps.oracle_plan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_reader_oracle_notes score experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8qa-private/oracle-plan.json" "$RUNNER_TEMP/v8qa-private/predictions.json" "$PLAN_SHA" "$PREDICTION_SHA"
+          rm -rf "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Check resources and acquire pinned independent local judge
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/v8qa-private"
+          disk=$(df -PB1 "$dir" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          printf 'RESOURCE_GATE disk=%s ram=%s cgroup=%s\n' "$disk" "$ram" "$limit"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+          if [[ "$limit" != max ]]; then test "$limit" -ge 14000000000; fi
+          f="$dir/gpt-oss-20b-mxfp4.gguf"
+          curl -fsSL --retry 1 --max-time 1000 --max-filesize 12500000000 "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/b148c1bccb1500267bc93c8c6976e58f48c23b5e/gpt-oss-20b-mxfp4.gguf" -o "$f"
+          echo "52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4  $f" | sha256sum -c -
+      - name: Judge only sealed development proposals in an isolated process
+        working-directory: judge-work
+        env:
+          PREDICTION_SHA: ${{ steps.predictions.outputs.digest }}
+          PLAN_SHA: ${{ steps.oracle_plan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.v8_reader_oracle_notes score experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$dir/oracle-plan.json" "$dir/predictions.json" "$PLAN_SHA" "$PREDICTION_SHA" --upstream ../upstream/src/evaluation/evaluate_qa.py --judge-weights "$dir/gpt-oss-20b-mxfp4.gguf"
+      - name: Remove temporary source, models and frozen answer commitments
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35"
+          rm -rf "$RUNNER_TEMP/v8qa-private"
+          rm -f judge-work/experiments/public_longmemeval/data/longmemeval_s_cleaned.json experiments/public_longmemeval/data/longmemeval_s_cleaned.json

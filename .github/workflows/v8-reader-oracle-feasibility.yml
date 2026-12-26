@@ -1,0 +1,89 @@
+name: V8 R12-H development oracle feasibility (zero generation)
+on:
+  push:
+    branches: [codex/v8-r12-active-qa]
+    paths: [.github/workflows/v8-reader-oracle-feasibility.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-h-oracle-feasibility-dev50-once-20261226
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    # One authorized ref transition, no manual/retry or paid runner.
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '51d1e228ddb5a9fd8ccca23aacefda14e152a265'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - name: Verify the single execution identity and free standard runner before work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-reader-oracle-feasibility.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("ORACLE_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'RESOURCE_PREFLIGHT disk=%s ram=%s\n' "$disk" "$ram"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify the evaluator-only preflight contracts
+        run: |
+          set -euo pipefail
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_reader_oracle_preflight experiments.public_longmemeval.tests.test_v8_reader_diagnostic
+      - name: Prepare frozen development projection in private temporary storage
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/v8qa-private"
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          mv experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/v8qa-private/source.json"
+          rm -f "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire pinned public Qwen Reader
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Measure complete development oracle packets without model generation
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_reader_oracle_preflight "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/v8qa-private/source.json"
+      - name: Remove temporary source and model
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/v8qa-private"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json

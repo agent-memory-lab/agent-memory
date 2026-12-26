@@ -1,6 +1,110 @@
-# V8.0.0 任务台账 · 修订 11
+# V8.0.0 任务台账 · 修订 12
 
-2026-12-16　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)
+2026-12-25　|　[需求与设计](requirements.md) · [实施计划](plan.md) · [架构](../AGENT_MEMORY_DESIGN_V8.0.0.md) · [PR #49](https://github.com/agent-memory-lab/agent-memory/pull/49) · [上次台账](https://github.com/agent-memory-lab/agent-memory/blob/4d2903f4056d5bc170fb24bb3fbc47b6fe43e5f0/docs/design/v8.0.0/task.md)
+
+## R12 当前任务 · 主动问答
+
+**第一优先级**　把认知状态、充分性判断与主动检索接入同一次真实问答。[架构](architecture-r12.md)规定责任边界，[计划](plan.md)规定对照。当前基线为 [4d2903f4](https://github.com/agent-memory-lab/agent-memory/tree/4d2903f4056d5bc170fb24bb3fbc47b6fe43e5f0)。阶段 01 保持开放，02 与 03 联合研发。未通过正式问答、质量和费用验收，保持默认行为。
+
+| 编号及关联项 | 状态 | 本轮交付与可核查的完成条件 |
+| --- | --- | --- |
+| R12-A · V8-01、02、28 | 复用冻结协议，待本版全量核对 | [协议](../../../experiments/public_longmemeval/protocol/manifest.json)与投影只提供开发 50 题，先过滤未来来源。逐题核对紧凑组与主动组首包一致，答案冻结前不可读取标签 |
+| R12-B · V8-06、12、13 | 实验接入，模型表现待验 | [真实问答](../../../experiments/public_longmemeval/v8_active_qa.py)记录初始支持、未决原因和补查选择。构造只改变主体、日期、更正或回答精度的配对反例，报告过早停止与无效补查 |
+| R12-C · V8-03、11、26 | 实验接入，生产双库待验 | 同一问题最多一次定向补查，按新材料复答。核对初始材料已经可装但缺前提的情况、无新增、过期、无预算与被撤权。逐轮记录真实调用与终验 |
+| R12-D · V8-09、26 | 首批真实诊断完成，负收益，正式验收未通过 | [工作流](../../../.github/workflows/v8-active-qa.yml)运行紧凑 BM25、主动决策、全预算 BM25。[评分](../../../experiments/public_longmemeval/v8_active_score.py)在冻结后执行。记录 50 题逐题增退、44/6 分项、引用、独立诊断与完整成本，未通过校准不得报告正式 QA |
+| R12-E · V8-02、03、28 | 后续对照 | 增加相同调用数无补查、固定补查、256 Token 压力档、无记忆、E5、RRF 和原文强基线。按来源缺失、冲突、压缩、阅读和评分归因，按同成本比较有据答案净收益 |
+| R12-F · V8-09、10、20 | 验收待条件满足 | 校准独立裁判，冻结方法和成本上限，再启用 450 题独立留出。学习只在独立任务族、时序和工具版本上评估。无净收益则保持停用 |
+
+### 修订 12 实施记录
+
+- [PR #82](https://github.com/agent-memory-lab/agent-memory/pull/82) 的 [ca6b4bce](https://github.com/agent-memory-lab/agent-memory/commit/ca6b4bcee719c9659dddec7b6140a010b7028e76) 已启动[三组真实问答](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)。评测按该提交冻结，结果按原运行登记。后续增加原生验证和日志复盘，不重复触发。计入真实模型预测前仍需核对 50 题封存清单、计量及独立判分。
+- R12-B、C 已另接[原生事件问答](../../../experiments/public_longmemeval/v8_active_native.py)。[SQLite 回归](../../../experiments/public_longmemeval/tests/test_v8_active_native.py)使用真实临时库和受控 Reader，核对补查、作用域、预算、冲突、回执、注册事实分流及引用与非引用材料的擦除。未跑原生 PostgreSQL 问答与原生模型质量验收。
+- R12-D 已有[配对复盘工具](../../../experiments/public_longmemeval/v8_active_triage.py)。先比较紧凑与全预算基线，再检查主动组何时过早停止、补查未增益或补证后仍误答。50 题配对以同一份预测为准，判分未决不算作修复或退化。首次提交后新增代码仅用于原生验证和离线分析，当前开发结果仍待核对。
+
+### R12-D / E 复核记录
+
+- 2026-12-25 21:55 CST：实现匹配对照的受控私有提案恢复，并补单元反例：无效评估、充分且固定补查无新增、恢复时拒答/无效引用、读后失效。保持原始交付门槛，记录原停止原因；未决缺证无进展仍停止。未改原三臂已封存实验。CI 与真实配对收益待验，不计为质量改善。
+
+- 2026-12-25 20:49 CST：固定 ca6b4bce 的[原三组真实问答](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)已成功结束。原日志 ACTIVE_CONTROL/RESULT 封存摘要一致（21ec53965c70237f9b17307be4d6e8cdaf5352f95443f95f5ba367d27defe512），数据 d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442；协议及开发 ID SHA256 一致，50/50 覆盖与 50/50 判分逐题匹配，44 可答/6 拒答/79 标注轮，未决 0。通过连接器复现 triage 的输入、边界及配对检查，未执行原 Python CLI（云端容器 DNS 受阻）。独立 GPT-OSS-20B 未正式校准，formal_gate=false、qa_accuracy=null、actual_cost=null。
+- **R12-D 负结果**：紧凑 BM25 / 全预算 BM25 / 主动组诊断 yes 为 17/16/7（50题）；可答 12/12/3（44题），拒答 5/4/4（6题），no_delivery 1/2/25；标注来源最终送齐 26/26/21，引用齐全 17/20/4（44题），yes且全部标注引用 10/9/2。主动对紧凑 +1/-11，差 -20pp，探索性配对 95% CI [-32,-8]；对全预算 +2/-11，-18pp [-32,-6]。Reader calls 50/50/89，input 31131/50304/72453，output 421/547/1210；每 yes token 1856/3178.19/10523.29；P50 63.80/102.39/171.21s、P95 67.78/112.78/178.20s，检索 P95 186.94/278.92/632.38ms。裁判 79 calls，19002/3236 input/output。以上为诊断和实际计量而非正式准确率、语义引用充分性或货币成本；非严格256档。
+- 失败归因（匿名评分后）：39/50补查，34/44可答，5/6拒答；可答补查中18题初始标注齐全，29/34未新增标注轮，5/34新增，3/34补齐。19 道初始标注齐全的可答题最终未交付；7 道最终送齐的可答题被裁判否定。停止为 review_invalid 11、unsupported 11、invalid 3、abstain 15、answered 10。主动相对紧凑唯一修复 case-0d03f8a5e6f40550a344546c（时间题，1→2/2），11 退化中 5 review_invalid、3 unsupported、1 abstain、2 answered；10 为可答且初始标注齐全，1 为拒答。标注齐全仅表示来源覆盖，不能证明前提充分，未公开原始问答。
+- R12-E 优先分离评估协议不可解析、补查是否有用、交付门槛及真实语义支持。冻结旧三组不重跑；先以配对反例复核 review_invalid 的受控恢复（同样的原始证据仍经授权终验，不把解析失败当作事实充分），以及 sufficient/no-progress 原包复答、无关新增来源不应被迫引用的匹配诊断；缺失/冲突未解决仍不得交付无据结论。用相同两次调用上限和模板比较 review_only/fixed_probe/adaptive 的原始提案与统一前提级门槛，记录真实用量、应拒误返、误拒、逐题增退；未核实时费用、裁判及新冻结协议，不启动新推理、不触碰450。当前 CI 51766364328 二次复测22/24（两个macOS再次cancelled），容器2/2；保持实验隔离和未合并。
+
+- 2026-12-25 17:50 CST：为 R12-E 接入调用上限匹配的 `review_only`、`fixed_probe`、`adaptive` 实验入口及四项受控 Reader 回归。原三组 CLI 和评分不变，不重复启动 [51746367897](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897)。本批新增测试待 CI；未执行匹配三组真实推理。已解析提案仅作为私有诊断，与交付分别计量，不证明前提级语义支持。仍需绑定主体、属性、时态、版本的前提级语义核验及匹配三组独立冻结评分。
+
+- [60bc745a 的 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730) 24/24 通过，[容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278675)两个架构通过。[双库归档](https://github.com/agent-memory-lab/agent-memory/actions/runs/51747278730/artifacts/17835936544)共 8,947 项，8,946 通过，SQLite 跳过 1 项 PostgreSQL 专用锁交错测试，另有 2 项升级回滚演练通过。29 项新增回归在 Linux、Windows 和 macOS 分别通过。此处只记录该提交。
+- 接续[同成本对照复核](https://github.com/agent-memory-lab/agent-memory/pull/82#issuecomment-8060221500)。增加同一问题两属性、跨主体词义碰撞和缺口词退回原问题的受控反例。原生入口可阻断遗漏初始来源的提案。但两条引用齐全、模型错误合并不同主体时，仍可能产生未验证的候选答复。后续要检验前提与主体、时态及修订的对应关系。引用齐全不得记作语义支持。
+- 脱敏复盘增加 16 种两组裁判结果组合、单侧及双侧未决、预测摘要不一致和开发 ID 变动的验证。使用 `resolved_pairs` 和 `full_delta_pp` 并列汇报。首轮三组和下一轮匹配调用上限的检验分别登记，禁止混用。
+
+### 诊断起点
+
+- [12 月 25 日预算与坐标回放](https://github.com/agent-memory-lab/agent-memory/actions/runs/51735285473/job/159933393550)的 `packed` 在 BM25、E5、RRF 上分别有 14、10、13 题保留全部标注整轮，分母为 44 道可答题。新增无损分组与原补查方案等分。此轮没有运行真实问答，不能转记到 R12-D。
+- 用匿名编号与[早期四路记录](https://github.com/agent-memory-lab/agent-memory/actions/runs/51234653392/job/158256139638)对齐题型、应拒答标志及可见性。BM25 初始能容纳的 33 道可答题中，26 道缺完整标注整轮，原补查未修复这些题。应盲跑全部 50 题，再在评分端分析这个子集。禁止在运行时使用匿名编号、题型或标注筛选策略。
+- 优先复核知识更新、跨会话及时间题。6 道历史标注均可见的知识更新题中，没有一个现成方案覆盖同一题两条标注来源。两条都命中也不保证知道哪一条有效，需按问题分别判定新值、历史值与变更解释。
+
+### 并行任务和交接
+
+[PR #78](https://github.com/agent-memory-lab/agent-memory/pull/78) 继续核对独立接收与恢复。[#71](https://github.com/agent-memory-lab/agent-memory/pull/71)、[#72](https://github.com/agent-memory-lab/agent-memory/pull/72)、[#79](https://github.com/agent-memory-lab/agent-memory/pull/79)、[#80](https://github.com/agent-memory-lab/agent-memory/pull/80)、[#81](https://github.com/agent-memory-lab/agent-memory/pull/81) 分别跟踪最小选证、候选预算、语义诊断、分波预留和补查实验。各分支能力在合入并复测前独立记录。每轮先查现有运行和提交，避免同分支并发修改、重复推理或覆盖结果。
+
+同一组实验结束后，登记基线和工作 SHA、处理协议、实际参数、运行链接、可判分分母、修复与退化、费用和 P95、CI 与审查、风险和回退。已实现、已验证、已合入、效果达标分别记录。缺证时将对应项标为待验证。
+
+**当前阶段 01 · 可信状态**。[dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8) 已接收 PR #49，后续按该分支核对。01F 和 01G 已覆盖 SQLite 与 PostgreSQL 原生恢复、现行来源修订、范围失效及受限登记。[联合回归](phase-01g-validation.json)按同一次测试运行计数。[01H](phase-01h-validation.json) 已验证同库单角色交接。[MVP 示例](../../../examples/v8_mvp.py)已接通写入、更正、历史引用、受限复核和撤权。V8-22 已将遗忘后写入引起的错误引用固定为回归。每批按[复核步骤](plan.md)复跑旧模块并检查新反例。01I 独立接收与恢复按在研分支单独复核。独立接收端、外部授权和真实效果仍待验收。历史结果见[前期验证](validation.md)与[12 月 12 日记录](followup-2026-12-12.md)。
+
+## 01　可信状态
+
+| ID | 批次 | 状态 | 验收范围与证据 |
+| --- | --- | --- | --- |
+| V8-22 | MVP 回放 | 双库功能回归通过 | [历史重启与 PR 回放](../../../tests/test_v8_mvp.py)和[双时态测试](../../../tests/test_bitemporal_claims.py)覆盖擦除、归档、重开、再次更正、部分来源清理和超限回滚。[本批记录](phase-01-replay-validation.json)包含分模块结果。真实业务对话效果待验。 |
+| V8-21 | MVP | 双库功能回归通过 | [可运行示例与双库契约](../../../tests/test_v8_mvp.py)核对更正、引文、跨分区隔离、回滚、重试、归档、擦除、授权与撤权。统计仅覆盖注册入口写入的更正来源。见[本批证据](phase-01-mvp-validation.json)。后续通过 V8-22 复核。 |
+| V8-04 | 01A | SQLite 通过 | 原生 SQLite 多轮预算、读取中擦除。正常交付和擦除阻断 2 例通过。 |
+| V8-11 | 01A | 回归通过 | 普通事实查询无图也要核对所有 Reader 输入。单轮、多轮删除未引用来源后均不得交付，保留引用丢失的错误原因。 |
+| V8-12 | 01A | 回归通过 | 同一需求同时出现在支持和缺口时，必须在规划、推理和发出答案前拒绝。不同需求允许正常补查。 |
+| V8-13 | 01A | 显式启用 | 已接入零模型 Reader、宿主声明的依赖图、请求级证明。覆盖限额、循环依赖、缺少前提和证据撤回。证明禁止作为跨请求授权。 |
+| V8-05 | 01B | 部分实现 | [时间连接](../../../src/agent_memory/retrieval/temporal_join.py)和[身份连接](../../../src/agent_memory/retrieval/identity_join.py)仅覆盖受限场景。[Orion 注册事实回放](../../../tests/test_v8_orion.py)覆盖更正、幂等重放、跨会话隔离和擦除。仍需通用四时态编译及全输入隔离。 |
+| V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
+| V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 [#52 基线探针](https://github.com/agent-memory-lab/agent-memory/pull/52) 已合入并验证 5 个真实存储用例；[原生成对读取](../../../tests/test_v8_native_fact_pair.py) [#53](https://github.com/agent-memory-lab/agent-memory/pull/53) 已合入，双库新增 6 项全部通过（V8 386/386），验证同一事务读取两个完整字段及并发后刷新。本批增加同快照[原生来源身份校验](../../../tests/test_v8_registered_source_origin.py)，待 CI 验证；区分普通事实 literal_value 与注册写入的真实字段绑定。尚未接入联合日期作答和最终证明。 |
+| V8-16 | 01C、01G | 双后端清单子集 | [共享规则](../../../src/agent_memory/retrieval/census.py)与[PG 清单测试](../../../tests/test_v8_postgres_census.py)覆盖显式来源、半开窗、空父分区、同值重建与预算。受审[身份索引](../../../tests/test_v8_identity_epoch.py)仍限 SQLite。 |
+| V8-17 | 01C、01D、01G | 双后端受限登记 | [SQLite](../../../src/agent_memory/retrieval/sqlite_census_delivery.py) 与 [PG](../../../packages/postgres/src/agent_memory_postgres/census.py) 对单项计数或空结果执行准备与提交。并发、撤权重授、失效票据、丢确认、重试均已覆盖。外部授权和自由文本交付待验收。 |
+| V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
+| V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
+| V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
+| V8-24 | 01 无词项查询隔离 | R11 独立迁移，真实双库 CI 待验 | 复用旧 [PR #59](https://github.com/agent-memory-lab/agent-memory/pull/59) 的最小检索边界；非空无词项不是浏览，保留显式状态、注册点读、独立语义通道。见[新基线验收](phase-01-lexical-boundary.md)。 |
+| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，精确块授权及回执见 V8-25b2 |
+| V8-25b1 | 01 删除选择器 | 已同步 e2b86fb9，当前提交 CI 待验 | [删除选择器及目标快照](phase-01-forget-selector.md)要求两类选择器互斥、严格布尔和不可变 ID 快照。双库真实路径、旧待办保护和调用方迁移须按新提交验收；跨范围块授权和回执见 [PR #62](https://github.com/agent-memory-lab/agent-memory/pull/62)。 |
+| V8-25b2 | 01 块授权与删除 | 旧基线双库及接口回归通过；R11 集成待验 | [精确分区、类型和审计](phase-01-block-authority.md)覆盖共享块授权、整域归档控制、零影响回执和输入边界。原批 13 个接口反例及 290 项回归通过；R11 同步后需重验完整 CI、历史备份及非块写入授权。 |
+
+## 02—04　质量、成本与迁移
+
+| ID | 阶段 | 状态 | 交付与验收 |
+| --- | --- | --- | --- |
+| V8-01 | 02 准备 | 对照复现，账本待核 | [初次预检](phase-02-preflight.json)后核实原始数据和无标签输入。50/50 组候选与 100/100 组交付匹配。保留[独立校验](../../../experiments/public_longmemeval/v8_selection.py)，不启用付费评测。 |
+| V8-02 | 02 | 开发集回放，效果待验收 | [可行上界与五组消融](phase-02-window-replay.md)表明 12 道题在现有预算内可交齐。交替选证使 35/44 题证据齐全，但知识更新题出现退化，较 BM25 的配对区间跨零。先核验候选再分配预算已通过合成日期冲突反例。真实来源选择与 Reader 待验收，默认策略不变。 |
+| V8-03 | 03 | 部分实现 | 现有按轮预算、准入和无进展恢复。仍需与单轮、固定多轮在同一全局预算比较正确率、调用和 P95。 |
+| V8-06 | 03 | 部分实现 | 测充分性、矛盾、精度、开放缺失、封闭枚举及拒答。补查必须可归因于缺失前提。 |
+| V8-07 | 03 | 待验收 | 长期问题按依赖失效，分开测原文、缓存、增量与仅刷新证明。纳入空范围、维护费用、撤权和过期发布。 |
+| V8-10 | 04 | 待实施 | 先回放，后分开测试技能、写入蒸馏、检索 GRPO 和动态记忆向量。越权动作不可选，版本可停用、删除后可重建。 |
+| V8-20 | 04 | 待实施 | 冻结历史对与无关变化对照。分别测成对记忆、成对行动、误翻转和净收益，按用户、任务族、时间和工具版本留出。 |
+| V8-09 | 02—04 | 待独立验收 | 同协议比较 BM25、Hindsight、Mem0、Graphiti 与强基线。记录 LongMemEval、LoCoMo、BEAM 两档原分、成本、P95。内部目标为 LongMemEval、LoCoMo 各 97%，BEAM 1M ≥93%、10M ≥88%（分档原始平均分）。达标后仍须同协议独立验证领先性。 |
+
+## 登记规则
+
+新增项从 V8-11 起编号。保留原 V8-01 至 V8-10 的工作范围和[历史状态](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)。每次提交同步补充对应测试、实际运行环境与失败样本。局部通过、完整 CI、真实后端并发和独立质量验收分别记录。当前没有本次修订的端到端质量或成本数据。
+
+### V8-26 · Reader 开发诊断补充（历史记录）
+
+基于 `f31d9e8b`（#69 已合入）。旧报告先计输入超限再跳过候选及交付归因。`reader-probe/2` 保留旧互斥计数供历史对照，新增独立观察、逐题匿名序号、首个可观察失败、所有尝试的 prompt token 与实际生成输入 token。候选未交齐不代表预算内可行；未运行 Reader 的词项命中记 null，词项命中不是语义 QA。存储保真、预算可行性、正式答案正确率仍未观察。无默认策略变更，无留出集或付费调用。新增反例见 `tests/test_v8_reader_probe_observations.py`，待 core / postgres-live / 完整 CI 验证；真实 Reader 重跑及同池选证与排序消融另验。回退本批仅还原诊断与对应测试、台账清单。
+
+### V8-02 · 候选深度与长轮次准入诊断（历史记录）
+
+[诊断协议与回退](phase-02-candidate-depth.md)。同一 BM25 排名按 8/16/32/64 深度比较原始候选、4096 字符静态准入、有限补位。冻结后才评分，明确区分召回缺失、长度排除和补位收益。云端局部专项 6/6；真实开发集、原生存储校验、Reader 与完整 CI 仍待验收。无模型调用，无默认策略变更。
+
+追加：5ab6dde1 专用工作流通过，Top-64 排名覆盖 76/79、41/44，四档长度过滤未损失标注轮次。下一步 [原生候选阶段追踪](phase-02-candidate-depth.md) 比较默认 1200 估算 token 组包与显式独立候选 cap；真实 SQLite 回放待新提交 CI。
+
+2026-12-21 同步 `9c3fcb35`：保留 #73 的 BEAM 分档目标与 #62 的块授权条目。历史专用工作流 50063812891 已完成 50 道开发题原生 SQLite 回放（44 道非拒答、79 个标注轮次）：默认 Top-8 候选 60/79，组包与终验 57/79；显式候选 Top-8 为 60/79，Top-64 为 76/79，完整 41/44。均非严格 256 Token 的问答正确率。新 SHA 的 CI、容器及专用回归待验；不启用默认策略，不访问留出答案或进行付费模型调用。
+
+
+<details>
+<summary>R11 预算、索引、历史交付记录和 R10 工作包</summary>
 
 ## 预算选证和模型诊断
 
@@ -46,56 +150,61 @@
 
 台账中的“已交付”只覆盖上列范围。旧批次的双库成绩和本批的 SQLite 结果分别记录。
 
-**当前阶段 01 · 可信状态**。[dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8) 已接收 PR #49，后续按该分支核对。01F 和 01G 已覆盖 SQLite 与 PostgreSQL 原生恢复、现行来源修订、范围失效及受限登记。[联合回归](phase-01g-validation.json)按同一次测试运行计数。[01H](phase-01h-validation.json) 已验证同库单角色交接。[MVP 示例](../../../examples/v8_mvp.py)已接通写入、更正、历史引用、受限复核和撤权。V8-22 已将遗忘后写入引起的错误引用固定为回归。每批按[复核步骤](plan.md)复跑旧模块并检查新反例。01I 独立接收库后移。独立接收端、外部授权和真实效果仍待验收。历史结果见[前期验证](validation.md)与[12 月 12 日记录](followup-2026-12-12.md)。
+</details>
 
-## 01　可信状态
+- R12-E 独立预测封存准备：新增 `v8_matched_qa.py` 与 `test_v8_matched_qa.py`，共享冻结 Reader pin 和盲开发输入；显式 300 调用上限、原 R12-D 默认 200 不变。三臂逐题身份、首包、评估输入长度、dispatch 总账、可见来源、引用子集、恢复提案与交付分离均进入封存验证。离线测试覆盖篡改账本、跨来源、重复 ID、恢复越权交付和摘要漂移；本提交待 CI 验证。独立评分/裁判校准、真实 QA、费用账本及原生双库 QA 未验，450 留出不动，不发起模型实验。
 
-| ID | 批次 | 状态 | 验收范围与证据 |
-| --- | --- | --- | --- |
-| V8-22 | MVP 回放 | 双库功能回归通过 | [历史重启与 PR 回放](../../../tests/test_v8_mvp.py)和[双时态测试](../../../tests/test_bitemporal_claims.py)覆盖擦除、归档、重开、再次更正、部分来源清理和超限回滚。[本批记录](phase-01-replay-validation.json)包含分模块结果。真实业务对话效果待验。 |
-| V8-21 | MVP | 双库功能回归通过 | [可运行示例与双库契约](../../../tests/test_v8_mvp.py)核对更正、引文、跨分区隔离、回滚、重试、归档、擦除、授权与撤权。统计仅覆盖注册入口写入的更正来源。见[本批证据](phase-01-mvp-validation.json)。后续通过 V8-22 复核。 |
-| V8-04 | 01A | SQLite 通过 | 原生 SQLite 多轮预算、读取中擦除。正常交付和擦除阻断 2 例通过。 |
-| V8-11 | 01A | 回归通过 | 普通事实查询无图也要核对所有 Reader 输入。单轮、多轮删除未引用来源后均不得交付，保留引用丢失的错误原因。 |
-| V8-12 | 01A | 回归通过 | 同一需求同时出现在支持和缺口时，必须在规划、推理和发出答案前拒绝。不同需求允许正常补查。 |
-| V8-13 | 01A | 显式启用 | 已接入零模型 Reader、宿主声明的依赖图、请求级证明。覆盖限额、循环依赖、缺少前提和证据撤回。证明禁止作为跨请求授权。 |
-| V8-05 | 01B | 部分实现 | [时间连接](../../../src/agent_memory/retrieval/temporal_join.py)和[身份连接](../../../src/agent_memory/retrieval/identity_join.py)仅覆盖受限场景。[Orion 注册事实回放](../../../tests/test_v8_orion.py)覆盖更正、幂等重放、跨会话隔离和擦除。仍需通用四时态编译及全输入隔离。 |
-| V8-14 | 01B | 部分实现 | [日期复算](../../../tests/test_v8_verified_days.py)显式启用后逐项绑定日期前提，拒绝交换引用、缺失日期与错误的 999 天。待扩展至其他算子和完整历史链路。 |
-| V8-15 | 01B | 部分实现 | [SQLite 三库输入与交付检查](../../../src/agent_memory/retrieval/sqlite_identity_guard.py)、[历史输入隔离](../../../tests/test_v8_historical_projection.py)及[视图路由](../../../tests/test_v8_history_routing.py)通过本轮验证。尚缺外部审批活性、摘要与缓存历史隔离、其他后端对等覆盖。 [#52 基线探针](https://github.com/agent-memory-lab/agent-memory/pull/52) 已合入并验证 5 个真实存储用例；[原生成对读取](../../../tests/test_v8_native_fact_pair.py) [#53](https://github.com/agent-memory-lab/agent-memory/pull/53) 已合入，双库新增 6 项全部通过（V8 386/386），验证同一事务读取两个完整字段及并发后刷新。本批增加同快照[原生来源身份校验](../../../tests/test_v8_registered_source_origin.py)，待 CI 验证；区分普通事实 literal_value 与注册写入的真实字段绑定。尚未接入联合日期作答和最终证明。 |
-| V8-16 | 01C、01G | 双后端清单子集 | [共享规则](../../../src/agent_memory/retrieval/census.py)与[PG 清单测试](../../../tests/test_v8_postgres_census.py)覆盖显式来源、半开窗、空父分区、同值重建与预算。受审[身份索引](../../../tests/test_v8_identity_epoch.py)仍限 SQLite。 |
-| V8-17 | 01C、01D、01G | 双后端受限登记 | [SQLite](../../../src/agent_memory/retrieval/sqlite_census_delivery.py) 与 [PG](../../../packages/postgres/src/agent_memory_postgres/census.py) 对单项计数或空结果执行准备与提交。并发、撤权重授、失效票据、丢确认、重试均已覆盖。外部授权和自由文本交付待验收。 |
-| V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
-| V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
-| V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
-| V8-24 | 01 无词项查询隔离 | R11 独立迁移，真实双库 CI 待验 | 复用旧 [PR #59](https://github.com/agent-memory-lab/agent-memory/pull/59) 的最小检索边界；非空无词项不是浏览，保留显式状态、注册点读、独立语义通道。见[新基线验收](phase-01-lexical-boundary.md)。 |
-| V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，精确块授权及回执见 V8-25b2 |
-| V8-25b1 | 01 删除选择器 | 已同步 e2b86fb9，当前提交 CI 待验 | [删除选择器及目标快照](phase-01-forget-selector.md)要求两类选择器互斥、严格布尔和不可变 ID 快照。双库真实路径、旧待办保护和调用方迁移须按新提交验收；跨范围块授权和回执见 [PR #62](https://github.com/agent-memory-lab/agent-memory/pull/62)。 |
-| V8-25b2 | 01 块授权与删除 | 旧基线双库及接口回归通过；R11 集成待验 | [精确分区、类型和审计](phase-01-block-authority.md)覆盖共享块授权、整域归档控制、零影响回执和输入边界。原批 13 个接口反例及 290 项回归通过；R11 同步后需重验完整 CI、历史备份及非块写入授权。 |
+**R12-E 运行预占与独立诊断（2026-12-25）**：匹配入口在盲输入核验后、Reader 初始化前按输出路径独占创建 `.attempted`，即使崩溃也保留，已有预测或已尝试路径禁止重新推理。此机制只覆盖同一共享文件系统同一规范化输出路径，跨 runner 仍需工作流身份、预算账本和预占协调；不能借换路径重复实验。新增 `v8_matched_score` 校验封存摘要、固定开发集合、可见来源、44/6 与 79 标注轮次；同题私有 proposal 和原守卫 delivery 分开诊断，同题同状态/文本复用裁判，未决单列且报告配对上下界。当前仅提供离线覆盖 CLI 和注入裁判接口，真实裁判适配、校准及工作流待接入。六项新增专项测试待 CI。无真实 QA 质量提升声明，旧 R12-D 协议和默认策略不变。
 
-## 02—04　质量、成本与迁移
+**R12-E 固定裁判接口**：在第一批独立封存评分基础上复用 R12-D 的固定 GPT-OSS 裁判与官方评价提示；真实裁判依赖仍从原工作流所列的固定历史 SHA 组装。仅显式同时提供 `--upstream` 与 `--judge-weights` 后启用，输入封存、标签集合和可见来源全部通过后才懒加载。封存约束保证交付答案等于对应提案，同题状态/文本去重后至多 150 次裁判请求，实际物理调用、预填与生成账本单列校验；提前拒绝及未决不伪造调用。正式 QA、引用语义充分性和货币成本仍未知。本批只接诊断接口及离线反例，不修改或触发真实实验工作流；待核验跨 runner 防重复、预算与裁判校准。
 
-| ID | 阶段 | 状态 | 交付与验收 |
-| --- | --- | --- | --- |
-| V8-01 | 02 准备 | 对照复现，账本待核 | [初次预检](phase-02-preflight.json)后核实原始数据和无标签输入。50/50 组候选与 100/100 组交付匹配。保留[独立校验](../../../experiments/public_longmemeval/v8_selection.py)，不启用付费评测。 |
-| V8-02 | 02 | 开发集回放，效果待验收 | [可行上界与五组消融](phase-02-window-replay.md)表明 12 道题在现有预算内可交齐。交替选证使 35/44 题证据齐全，但知识更新题出现退化，较 BM25 的配对区间跨零。先核验候选再分配预算已通过合成日期冲突反例。真实来源选择与 Reader 待验收，默认策略不变。 |
-| V8-03 | 03 | 部分实现 | 现有按轮预算、准入和无进展恢复。仍需与单轮、固定多轮在同一全局预算比较正确率、调用和 P95。 |
-| V8-06 | 03 | 部分实现 | 测充分性、矛盾、精度、开放缺失、封闭枚举及拒答。补查必须可归因于缺失前提。 |
-| V8-07 | 03 | 待验收 | 长期问题按依赖失效，分开测原文、缓存、增量与仅刷新证明。纳入空范围、维护费用、撤权和过期发布。 |
-| V8-10 | 04 | 待实施 | 先回放，后分开测试技能、写入蒸馏、检索 GRPO 和动态记忆向量。越权动作不可选，版本可停用、删除后可重建。 |
-| V8-20 | 04 | 待实施 | 冻结历史对与无关变化对照。分别测成对记忆、成对行动、误翻转和净收益，按用户、任务族、时间和工具版本留出。 |
-| V8-09 | 02—04 | 待独立验收 | 同协议比较 BM25、Hindsight、Mem0、Graphiti 与强基线。记录 LongMemEval、LoCoMo、BEAM 两档原分、成本、P95。内部目标为 LongMemEval、LoCoMo 各 97%，BEAM 1M ≥93%、10M ≥88%（分档原始平均分）。达标后仍须同协议独立验证领先性。 |
+**R12-E 同首包精确核验与离线组装（2026-12-26）**：匹配封存升级为 `v8-matched-qa/2`，逐次物理回执绑定实际渲染 prompt 的 SHA256，三臂首轮同时核对长度和摘要，拒绝同长度异内容及缺失/非法摘要。摘要仅保留在私有封存内，不输出原文。新增独立 `v8-matched-preflight.yml`，复用历史固定裁判依赖与官方提示，使用替身后端验证签名、提示构建、懒加载和计量；不下载数据、权重、不进行模型推理，不改变原三组工作流。待 CI 和离线组装结果；正式运行仍需跨 Runner 唯一预占、实际预算和裁判验收。
 
-## 登记规则
+**R12-D 后验输出包络与 R12-E 运行时限（2026-12-26）**：回读 [原始真实作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)，50 道开发 ID 完整、44 可答/6 拒答、79 标注轮、CONTROL/RESULT 预测摘要一致。对已经生成并诊断判分的三个输出取逐题 yes 并集：21/50（可答 16/44），29 题无一臂判 yes；不是正式准确率、不是可部署选择器或未来算法上界。26 道紧凑 BM25 初包标注齐题中，三臂并集 13/26；18 道不齐题并集 3/18。全预算 BM25 相对紧凑增加 19299 Reader tokens，修复 3、退化 4；主动增加 42111，修复 1、退化 11。表明不能只靠路由既有策略或扩大输入解决质量。新增离线 triage 包络与初包分层，区分 no_delivery 与 unresolved；测试待 CI。不得以金标选择运行策略。
+ 
+原作业实际 Reader review 50 次共 3461.242s、33838 tokens，主动 answer 39 次共 4016.102s、39825 tokens。按历史均值估算，三臂分别 150 次 review 与 150 次 answer 单 runner 模型时间约 7.17h，超过原 330min 工作流限制（未含裁判和准备）；同题精确首包、固定种子下共享一次评估可将上限物理 Reader 从 300 降至 200，估算约 5.25h，仍需独立验证与分段资源规划。共享须记录实际物理用量及每臂独立部署逻辑用量、同一评估输出摘要与授权终验，不直接改变现有 R12-E 封存协议。先验证按需 Answer-first/原包提案和前提级语义支持，再安排真实同调用对照；450 留出隔离，未启动新推理。
 
-新增项从 V8-11 起编号。保留原 V8-01 至 V8-10 的工作范围和[历史状态](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/task.md)。每次提交同步补充对应测试、实际运行环境与失败样本。局部通过、完整 CI、真实后端并发和独立质量验收分别记录。当前没有本次修订的端到端质量或成本数据。
+**R12-E 共享首轮 REVIEW 独立实验入口（2026-12-26）**：新增 `v8_shared_qa`，仅在同一题内共享实际渲染内容完全相同的首次 REVIEW 与原始输出；每臂仍重新读取、终验并单独生成 ANSWER，保留原冲突、撤权和恢复提案不交付的约束。新 schema `v8-matched-qa/shared-review/1` 物理 Reader 上限 200、每臂两次及总逻辑上限 300；首轮绑定输入/输出摘要和首个实际执行者回执，封存独立核算物理与逻辑用量。独立评分显式 `--shared-review` 才接收此 schema；报告真实实验物理用量、各臂逻辑独立部署 token，复用后的实测时延不得充当独立部署时延。原 R12-D/E 独立调用模式、数据/Reader pin、默认策略不变。三项新增离线测试覆盖真实守卫路径、同题精确首包漂移和账本篡改；待 CI。当前无真实新 QA、无权重下载或付费调用、450 留出不动。仍需跨 Runner 唯一预占、实际资源与裁判校准、分段时限和独立效果验收，方可运行；本批不触发新推理。下一批验证 Answer-first、前提级语义支持与强同池交叉编码器对照，不能用共享计算代替质量提升。
 
-### V8-26 · Reader 开发诊断补充（待 CI）
+### R12-F · Answer-first 首轮有据提案与有限补查（2026-12-26）
 
-基于 `f31d9e8b`（#69 已合入）。旧报告先计输入超限再跳过候选及交付归因。`reader-probe/2` 保留旧互斥计数供历史对照，新增独立观察、逐题匿名序号、首个可观察失败、所有尝试的 prompt token 与实际生成输入 token。候选未交齐不代表预算内可行；未运行 Reader 的词项命中记 null，词项命中不是语义 QA。存储保真、预算可行性、正式答案正确率仍未观察。无默认策略变更，无留出集或付费调用。新增反例见 `tests/test_v8_reader_probe_observations.py`，待 core / postgres-live / 完整 CI 验证；真实 Reader 重跑及同池选证与排序消融另验。回退本批仅还原诊断与对应测试、台账清单。
+- 实验入口 `run_answer_first`：保留原紧凑首包，首轮直接提出引用答案或缺口/冲突；仅显式、合法绑定缺口触发至多一次补查。原研究循环与读取终验继续有效。私有提案不交付、不判定语义充分；格式失败/拒答不补查。新增5项离线测试，待新 SHA CI。未修改原 CLI 及评分协议。
+- 固定裁判离线组装曾遗漏 `v8_shared_qa`（`v8_matched_score` 顶层导入），本批补复制并加入共享测试，待预检实际运行；无新模型推理。
+- 下一步：独立封存和判分接线；前提级语义支持/反证核验、与 BM25 及 R12-E 同条件真实对照。跨 Runner 唯一预占、实际资源与裁判校准仍待验证，450 留出不动，不改变生产默认策略。
 
-### V8-02 · 候选深度与长轮次准入诊断（待真实评测）
+**R12-F 两臂盲封存与独立诊断接口（2026-12-26）**：新增 `v8_answer_first_qa.py` / `v8_answer_first_score.py`，固定50开发题，BM25与Answer-first同首包及实际user body摘要核验、完整prompt摘要与调用回执、物理150次上限、原守卫状态与私有提案分离。独立评分复用固定裁判、来源可见性和44/6、79轮标签检查，提案正确率仅诊断，不把Answer-first私有提案提升为交付。三个离线测试方法待CI；未运行模型或450留出，未改变生产默认或冻结R12-D/E。真实日志新增按补查实际标注收益分层：18道初包齐且最终齐、无新增标注轮，全部补查耗30610 Reader tokens，BM25判yes7/18、主动2/18；8道初包齐后未ANSWER耗5431，BM25 5/8、主动0/8；13道初包不齐且无新增耗20051，两臂均0/13（11道触发补查）；5道新增标注耗8473，BM25 0/5、主动1/5；6拒答耗9098，BM25 5/6、主动4/6。均为历史后验诊断，不得据标注在线路由或推断新增标注必然语义有效。下一项优先真实配对QA、前提语义验证；跨runner唯一执行、实际账本、裁判校准仍待验。
 
-[诊断协议与回退](phase-02-candidate-depth.md)。同一 BM25 排名按 8/16/32/64 深度比较原始候选、4096 字符静态准入、有限补位。冻结后才评分，明确区分召回缺失、长度排除和补位收益。云端局部专项 6/6；真实开发集、原生存储校验、Reader 与完整 CI 仍待验收。无模型调用，无默认策略变更。
+**R12-F 真实收集入口预检（2026-12-26 05:56 CST）**：Answer-first 收集器逐调用核对物理回执增量，逐题校验来源、两臂首包与实际 user body 摘要，遇到不一致立即停止而不是等50题全部推理完成。底层 Reader 显式150次限额，原200/300上限不变；新增50个合成盲问题真实 collect 路径和缺失物理回执的早停回归，固定裁判工作区复制 Answer-first 模块并验证 CLI 可导入。只做离线预检，无模型下载或真实推理；CI、真实裁判校准、跨 runner 唯一预占、实际账本、前提语义验证及效果均待验。生产默认及冻结 R12-D/E 不变。
 
-追加：5ab6dde1 专用工作流通过，Top-64 排名覆盖 76/79、41/44，四档长度过滤未损失标注轮次。下一步 [原生候选阶段追踪](phase-02-candidate-depth.md) 比较默认 1200 估算 token 组包与显式独立候选 cap；真实 SQLite 回放待新提交 CI。
+**R12-F 一次性免费真实诊断（2026-12-26 05:56轮次）**：前一提交离线预检49/49通过（51854091901），确认当前公开仓库仅使用免费标准 GitHub Ubuntu runner、固定公开本地模型、不上传模型/预测/数据/缓存、不调用付费 API。新增独立工作流 `v8-answer-first-qa.yml`，仅允许从 ac1dacbf 的一次 ref transition、首个 attempt，检查同一工作流/提交唯一 run ID、仓库公开性、runner身份、磁盘和内存，失败即停止且不自动重跑；不承诺跨任意工作流的全局锁。基于既有 R12-D 固定公开依赖和数据摘要，只对固定50开发题实际预测和独立评分，150 Reader /100诊断裁判请求的上限，330分钟，450留出不预测不判分；未校准裁判结果仅诊断，私有提案不得对外交付，不改变默认策略或已有实验。真实运行、实际账本、前提语义验证与正式质量均待验。
 
-2026-12-21 同步 `9c3fcb35`：保留 #73 的 BEAM 分档目标与 #62 的块授权条目。历史专用工作流 50063812891 已完成 50 道开发题原生 SQLite 回放（44 道非拒答、79 个标注轮次）：默认 Top-8 候选 60/79，组包与终验 57/79；显式候选 Top-8 为 60/79，Top-64 为 76/79，完整 41/44。均非严格 256 Token 的问答正确率。新 SHA 的 CI、容器及专用回归待验；不启用默认策略，不访问留出答案或进行付费模型调用。
+
+### R12-F · 真实负结果（2026-12-26 08:54 CST）
+[冻结运行 51854466814 / job 160314727028](https://github.com/agent-memory-lab/agent-memory/actions/runs/51854466814/job/160314727028)，代码 8a802a92，完成50开发题双臂预测封存、覆盖核验与 GPT-OSS-20B 独立诊断；CONTROL/RESULT 同预测 SHA256 `91cc569659489647d73cc8e11a6e08bab10f87a59457bfeff8e1c92be51ba9a9`、数据 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`。通过连接器独立重算：两组各50条，开发ID与固定列表相同，覆盖/判分去除判分字段逐题相等，44可答/6拒答/79标注轮；Python triage CLI 因容器 DNS 受阻未直接执行。BM25 / Answer-first 提案诊断 yes 18/50、13/50；0修复5退化、未决0，差值−10pp，原作业探索性配对95%区间[−20,−2]pp。可答13/44、8/44；拒答5/6、5/6。送齐标注26/44、29/44；正确且全标注来源引用11/44、6/44，不是语义支持。物理Reader 134次（50/84）、98,238输入+1,285输出 tokens（两臂合计31,574/67,949），独立裁判70次请求/70调用、16,945输入+3,199输出；各臂Reader-path P50 42.837/112.746s、P95 47.971/120.887s。每个诊断判对提案1754.11/5226.85 Reader tokens。34题补查，0修复3退化；16题未补查，0修复2退化；14道初包齐且补查7→4，15道初包不齐且补查0→0，其中3道补齐标注仍均错；初包齐26题13→8，初包不齐18题0→0。50个Answer-first交付均partial，严禁把私有提案算最终交付。formal_gate=false、qa_accuracy=null、actual_cost=null；裁判未正式校准，历史累计费用账本未核实，原工作流免费标准Runner无新增付费API调用，450留出不预测不判分。
+结论：当前 Answer-first 整体诊断相对同轮 BM25 负收益，不能默认启用，保持实验隔离。补查与提示变化均可能导致退化；两臂系统指令有意不同且调用上限不同，不能用该结果独立估计补查因果效果。下一路径保留直接回答为低成本控制，优先 Reader 能力诊断及前提语义支持：在50开发题的隔离后验诊断比较原首包、标注证据的诊断上界（不用于路由、不作为正常基线）与更强原文混合检索；用同一答案格式及实际模板预算控制提示变化，逐题核对跨主体、有效时间、版本、限定与反证。仅当冻结新策略在正常盲输入有独立净收益才进入后续验收，不将标注注入在线策略。
+原生可信、增量性能及经验学习门未解除。当前 #82 7d763527 CI 20/24（四macOS取消、日志404）、双容器2/2，未合。实际成本未知；SOTA未验证。
+
+## R12-G/H · 2026-12-26 真实 Reader 诊断与 Oracle 预检
+
+- G：[冻结实验日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51899968835/job/160460932514)，fd9bf7f6。50 题，Direct 17/50、Guided 16/50；可答 12/44、11/44，标注整题齐全均 26/44；增退 2/3，探索性差值区间 [-10,+6]pp；可答误拒 10/44、19/44。Reader 各 50 次、31574/33228 tokens，P95 28.33/27.76 s；独立裁判请求 67 次。formal_gate=false，qa_accuracy=null，actual_cost=null。禁用 Guided 默认策略。
+- H：新增专用 [Oracle 可行性工作流](../../../.github/workflows/v8-reader-oracle-feasibility.yml)，沿用 51d1e228 的预检实现。唯一 ref 迁移、公开标准 Runner、固定模型及数据摘要；真实模板计量，禁止生成及裁判，只有聚合输出；本批待实际运行验证。没有正式 QA、未启动 450 留出。回退为停用专用工作流，默认策略不变。
+
+## R12-H/I · 2026-12-26 15:52 CST：真实预算结果与独立 Oracle Direct
+
+[H 冻结作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51911791212/job/160498535212)（2c06c6aa）成功，固定数据摘要、50/44/6/79 校验通过，实际 GGUF 完整 Direct/Guided 模板均可容纳的题数：256 = 5/44，512 = 37/44，1024 = 41/44。41 道标注全部可见题在 1024 均可容纳；3 道 not_visible，6 道拒答隔离，零 Reader 生成，formal_gate=false、qa_accuracy=null。仅为完整标注轮次原文的可行性，非准确率上界或盲检索分数。不能据此推断更短的合法片段不可行。
+
+回读 [D](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008) 50条 ACTIVE_COVERAGE 及 [G](https://github.com/agent-memory-lab/agent-memory/actions/runs/51899968835/job/160460932514) 50条 READER_BLIND_VERDICT，逐题核对身份、类别、44/6 与标注数：D 的原始日期可见性缺失恰为 3 题（2 时间、1 知识更新，每题 2 标注仅 1 可见），与 H 汇总相符；D/G 联合分层为：26 初包标注齐（G Direct 12、Guided 11 判 yes），15 标注全可见但初包未齐（均 0，7 多会话、4 时间、2 偏好、1 用户、1 助手），3 标注不可见（均 0）。因此 15 道可见缺证题的完整标注原文在 H 的 1024 cap 下可行；512 下至少 11 道可行（仅聚合下界，不能定位题号）。保持截止时间，不允许读未来材料或把未见证据当成拒答标签。仅后验开发诊断，不用于在线路由。
+
+I 新增隔离 `v8_reader_oracle_qa.py`：评测器只导出固定开发集的44个来源坐标集合（79轮），排除6拒答；独立收集进程只接触坐标计划及盲投影，预先核对 H 的 41 ready / 3 not_visible，严格1024输入、64输出，单 Direct 调用且最多41次；不重复 G Guided 或 BM25。实际 Prompt/Response 摘要及物理回执封存，评分进程再核验坐标、可见性、覆盖、封存与用量，最多41裁判请求。报告41可推理题、44可答题分母及排除原因；不将标注诊断冒充正常盲检索/最终交付/正式QA。新增3个受控测试待 CI。下一步先核对 CI，再按唯一免费工作流和独立评分条件冻结真实 Oracle Direct 诊断；与 G 的同题比较仅作跨轮后验诊断，不声称严格配对因果。同一 Reader/预算强原文混合检索及真实前提语义验证并行推进，256压力档另做片段保真研究。450留出不预测、不评分、不调参；默认策略与冻结 D/F/G/H 不变。
+
+## R12-I/J · 2026-12-26 17:54 CST：推理诊断与两次调用对照
+
+I [冻结真实实验](https://github.com/agent-memory-lab/agent-memory/actions/runs/51919044517/job/160521670415) 已完成：41 道标注全可见题中 18 yes、17 no、6 no_delivery；3 不可见、6 拒答排除。Reader 41 次、13419 输入/436 输出，裁判 35 次。G 同题跨轮后验 12→18（9 修复/3 退化，非同轮因果）；15 可见缺证题 0→6，26 已齐题 12→12。I 的 13 个错误答案中 12 个仍引用全部标注来源，时间题 0/9（5 错答、1 误拒、3 格式无效）。引用齐全与算术正确均不等于语义支持。裁判未校准，formal_gate=false，qa_accuracy=null；450 留出未运行，累计实际费用未知。详见[检查点](https://github.com/agent-memory-lab/agent-memory/pull/82#issuecomment-8089125410)。
+
+J 新增实验内核 `v8_reader_notes.py` 与 5 项测试（本次提交后 CI 待核）。同一有序原文包，repeat 与 notes 各两次调用，每次真实完整模板 1024 输入 / 64 输出上限；共同最终格式。notes 只绑定唯一原文子串和字符区间，选配两条显式 ISO 日期的带符号自然日差；跨主体或事件关系仍未验证，不将其视为支持证明。原文不裁剪，错误/超预算中间结果降级为同包直接回答，保留状态及两次物理回执。中间数据进入 user JSON，不是系统指令。默认策略不变，实验提案不交付、不写记忆。待接入独立盲收集、全局调用限额、冻结封存及评分，再以 matched repeat、notes、notes+计算进行消融；两次调用总上限相同但实际 token 分开计量。（后续更正：适配器支持 150/200/300 档，J 采用200档、收集器独立硬限164；必须预先冻结物理总账，不可隐式重试或按金标挑题。）暂不启动真实 J 或复跑 I。并行推进强原文混合检索与前提语义支持。
+
+## R12-K · 2026-12-26 20:53 CST 检查点
+
+- J：冻结 ae3594e6 的 [真实实验](https://github.com/agent-memory-lab/agent-memory/actions/runs/51943582386/job/160599435065) 已完成权重获取并在真实生成，判分待验证。J 收集器使用适配器 200 档、独立硬限164，纠正此前150为最高档的表述。
+- K：[e1f0085d](https://github.com/agent-memory-lab/agent-memory/commit/e1f0085dc6117229283d19bdc2d5f6d6d2a4dbf2) 新增 v8_retrieval_qa.py 与3个回归测试；可见范围、候选/交付分离、同池置换、完整模板预算、单调用私有提案、回执早停。 [Ubuntu 日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51950390760/job/160620761062) 229项运行记录：227通过、2个历史可选全量数据测试跳过；新增3项全部通过。上一 J 226 项同为224通过、2跳过。不可把跳过算通过或正式真实QA。K 实际 E5/重排接线、50题封存及独立评分尚未实现或验收，未启用默认策略。
+- 01 独立故障域待验；02/03 优先真实J结果、K固定语义/重排部署及前提语义证明；04 学习继续关闭，独立净收益待验证。正式 QA、累计货币账本、450 留出及 SOTA 门保持关闭。12/27 23:59 冲刺节点保持。
