@@ -16,6 +16,7 @@ from . import v8_reader_diagnostic as probe
 DEPTH = 64
 BUDGETS = (256, 512, 1024)
 ARMS = ("bm25", "e5", "rrf", "reranked")
+RELATED_ARMS = ("bm25", "relational")
 
 
 def checked_rank(values, allowed, *, exact=False):
@@ -35,7 +36,66 @@ def fuse(lexical, semantic):
     return tuple(sorted(scores, key=lambda k: (-scores[k], k))[:DEPTH])
 
 
-def plan_case(query, record, count, semantic_rank, *, rerank=None, limit=1024):
+def relational_pack(query, record, pool, order, count, limit):
+    """Prefer one original adjacent user/assistant pair per ranked seed.
+
+    Only the caller's visible projection is eligible. Never bridge a missing
+    occurrence or a session boundary. Adjacency is context, not entailment.
+    Admit pairs atomically or fall back to the original seed. Existing
+    evidence is never removed during a packing pass.
+    """
+    pairs = {}
+    seen = set()
+    for session in record["sessions"]:
+        source = session["source_id"]
+        if source in seen:
+            raise ValueError("ambiguous session identity")
+        seen.add(source)
+        turns = session["turns"]
+        for i in range(len(turns) - 1):
+            if (turns[i]["role"], turns[i + 1]["role"]) != ("user", "assistant"):
+                continue
+            left, right = f"{source}.t{i:04d}", f"{source}.t{i + 1:04d}"
+            if left in pool and right in pool:
+                pairs[left] = pairs[right] = (left, right)
+
+    chosen = []
+
+    def fits(trial):
+        return (len(trial) <= 24
+                and all(len(pool[k].text) <= 4096 for k in trial)
+                and count(qa.prompt(qa.ANSWER, query, [pool[k] for k in trial])) <= limit)
+
+    for seed in checked_rank(order, pool):
+        if len(chosen) >= 24:
+            break
+        if seed in chosen or len(pool[seed].text) > 4096:
+            continue
+        pair = pairs.get(seed)
+        if pair:
+            left, right = pair
+            partner = right if seed == left else left
+            if partner in chosen:
+                pos = chosen.index(partner) + int(seed == right)
+                trial = chosen[:pos] + [seed] + chosen[pos:]
+            else:
+                trial = chosen + [left, right]
+            if fits(trial):
+                chosen = trial
+                continue
+        if fits(chosen + [seed]):
+            chosen.append(seed)
+    return tuple(chosen)
+
+
+def relation_delta(plans):
+    control, related = plans["bm25"]["packet"], plans["relational"]["packet"]
+    return dict(added=[k for k in related if k not in control],
+                displaced=[k for k in control if k not in related])
+
+
+def plan_case(query, record, count, semantic_rank, *, rerank=None, limit=1024,
+              relational=False):
     """Use one visible history, frozen candidate cap and exact full prompt meter.
 
     The same-pool comparison is RRF versus a permutation of its exact top-64.
@@ -45,7 +105,9 @@ def plan_case(query, record, count, semantic_rank, *, rerank=None, limit=1024):
     """
     if (set(query) != {"case_id", "question", "question_date"}
             or query["case_id"] != record.get("case_id")
-            or type(limit) is not int or limit not in BUDGETS):
+            or type(limit) is not int or limit not in BUDGETS
+            or type(relational) is not bool
+            or (relational and (rerank is not None or semantic_rank is not None))):
         raise ValueError("invalid blind case or input budget")
 
     def tokens(prompt):
@@ -61,27 +123,36 @@ def plan_case(query, record, count, semantic_rank, *, rerank=None, limit=1024):
     t = perf_counter()
     lexical = checked_rank(qa.bm25(query["question"], visible, DEPTH), pool)
     lexical_ms = 1000 * (perf_counter() - t)
-    t = perf_counter()
-    semantic = checked_rank(semantic_rank(query["question"], visible, DEPTH), pool) if visible else ()
-    semantic_ms = 1000 * (perf_counter() - t)
-    t = perf_counter()
-    hybrid = fuse(lexical, semantic)
-    fusion_ms = 1000 * (perf_counter() - t)
-    rankings = dict(bm25=lexical, e5=semantic, rrf=hybrid)
-    costs = dict(bm25=lexical_ms, e5=semantic_ms,
-                 rrf=lexical_ms + semantic_ms + fusion_ms)
-    if rerank is not None:
+    if relational:
+        rankings = dict(bm25=lexical, relational=lexical)
+        costs = dict(bm25=lexical_ms, relational=lexical_ms)
+    else:
         t = perf_counter()
-        rankings["reranked"] = checked_rank(
-            rerank(query["question"], tuple(pool[k] for k in hybrid)), hybrid,
-            exact=True) if hybrid else ()
-        costs["reranked"] = costs["rrf"] + 1000 * (perf_counter() - t)
+        semantic = checked_rank(semantic_rank(query["question"], visible, DEPTH), pool) if visible else ()
+        semantic_ms = 1000 * (perf_counter() - t)
+        t = perf_counter()
+        hybrid = fuse(lexical, semantic)
+        fusion_ms = 1000 * (perf_counter() - t)
+        rankings = dict(bm25=lexical, e5=semantic, rrf=hybrid)
+        costs = dict(bm25=lexical_ms, e5=semantic_ms,
+                     rrf=lexical_ms + semantic_ms + fusion_ms)
+        if rerank is not None:
+            t = perf_counter()
+            rankings["reranked"] = checked_rank(
+                rerank(query["question"], tuple(pool[k] for k in hybrid)), hybrid,
+                exact=True) if hybrid else ()
+            costs["reranked"] = costs["rrf"] + 1000 * (perf_counter() - t)
 
     plans, requests = {}, {}
     empty_over = tokens(qa.prompt(qa.ANSWER, query, [])) > limit
     for name, ranked in rankings.items():
         t = perf_counter()
-        keys = () if empty_over else qa.pack(query, pool, ranked, tokens, limit)
+        if empty_over:
+            keys = ()
+        elif name == "relational":
+            keys = relational_pack(query, record, pool, ranked, tokens, limit)
+        else:
+            keys = qa.pack(query, pool, ranked, tokens, limit)
         prompt = qa.prompt(qa.ANSWER, query, [pool[k] for k in keys])
         inp = tokens(prompt)
         if keys and inp > limit:
@@ -92,11 +163,13 @@ def plan_case(query, record, count, semantic_rank, *, rerank=None, limit=1024):
                            pack_ms=1000 * (perf_counter() - t))
         if keys:
             requests[name] = (prompt, inp)
+    if relational:
+        plans["relational"]["delta"] = relation_delta(plans)
     return plans, requests
 
 
 def run_case(query, record, count, predict, physical, semantic_rank, *,
-             rerank=None, limit=1024, reverse=False, max_calls=200):
+             rerank=None, limit=1024, reverse=False, max_calls=200, relational=False):
     """Freeze all packets before generation and execute identical Reader grammar.
 
     A missing packet consumes zero Reader calls and is not a correct refusal.
@@ -104,7 +177,7 @@ def run_case(query, record, count, predict, physical, semantic_rank, *,
     private proposals require independent sealing, scoring and semantic review.
     """
     plans, requests = plan_case(query, record, count, semantic_rank,
-                                rerank=rerank, limit=limit)
+                                rerank=rerank, limit=limit, relational=relational)
     need = matched.require
     need(type(max_calls) is int and 0 <= max_calls <= 200
          and all(type(physical.get(k, 0)) is int and physical.get(k, 0) >= 0
@@ -136,24 +209,27 @@ def run_case(query, record, count, predict, physical, semantic_rank, *,
                 delivery_status="partial", usage={k: total[k] for k in matched.METERS})
 
 
-def cohort_pins(limit, with_rerank):
-    if type(limit) is not int or limit not in BUDGETS or type(with_rerank) is not bool:
+def cohort_pins(limit, with_rerank, *, relational=False):
+    if (type(limit) is not int or limit not in BUDGETS or type(with_rerank) is not bool
+            or type(relational) is not bool or (relational and with_rerank)):
         raise ValueError("invalid retrieval cohort configuration")
-    names = ARMS if with_rerank else ARMS[:-1]
-    return dict(schema="v8-retrieval-qa/1", dataset=qa.DATASET_SHA256,
+    names = RELATED_ARMS if relational else (ARMS if with_rerank else ARMS[:-1])
+    schema = "v8-relational-qa/1" if relational else "v8-retrieval-qa/1"
+    return dict(schema=schema, dataset=qa.DATASET_SHA256,
                 revision=qa.REVISION, weight_sha=qa.WEIGHTS, template_sha=qa.TEMPLATE,
                 input_limit=limit, output_limit=qa.OUTPUT,
                 arms=list(names), call_limit=50 * len(names))
 
 
-def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
+def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False,
+                  relational=False):
     """Rebuild visible scope, lexical/fused order and complete prompt from blind inputs.
 
     This verifies execution receipts, not semantic ranking or answer correctness.
     Caller must independently supply the frozen development cohort and tokenizer.
     """
     need = matched.require
-    pins = cohort_pins(limit, with_rerank)
+    pins = cohort_pins(limit, with_rerank, relational=relational)
     need(all(seal.get(k) == v for k, v in pins.items()))
     rows = seal["rows"]
     need(len(queries) == len(corpus) == len(rows) == 50
@@ -171,12 +247,16 @@ def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
         need(set(arms) == set(pins["arms"]))
         visible = tuple(pool[k] for k in sorted(pool))
         lexical = checked_rank(qa.bm25(q["question"], visible, DEPTH), pool)
-        semantic = checked_rank(arms["e5"]["ranked"], pool)
-        hybrid = fuse(lexical, semantic)
-        need(tuple(arms["bm25"]["ranked"]) == lexical
-             and tuple(arms["rrf"]["ranked"]) == hybrid)
-        if with_rerank:
-            checked_rank(arms["reranked"]["ranked"], hybrid, exact=True)
+        need(tuple(arms["bm25"]["ranked"]) == lexical)
+        if relational:
+            need(tuple(arms["relational"]["ranked"]) == lexical
+                 and arms["relational"]["delta"] == relation_delta(arms))
+        else:
+            semantic = checked_rank(arms["e5"]["ranked"], pool)
+            hybrid = fuse(lexical, semantic)
+            need(tuple(arms["rrf"]["ranked"]) == hybrid)
+            if with_rerank:
+                checked_rank(arms["reranked"]["ranked"], hybrid, exact=True)
 
         def meter(prompt):
             n = count(prompt)
@@ -187,7 +267,12 @@ def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
         case_usage = Counter()
         for name, a in arms.items():
             ranked = checked_rank(a["ranked"], pool)
-            packet = () if empty_over else qa.pack(q, pool, ranked, meter, limit)
+            if empty_over:
+                packet = ()
+            elif name == "relational":
+                packet = relational_pack(q, corpus[key], pool, ranked, meter, limit)
+            else:
+                packet = qa.pack(q, pool, ranked, meter, limit)
             need(a["packet"] == list(packet))
             prompt = qa.prompt(qa.ANSWER, q, [pool[k] for k in packet])
             inp = meter(prompt)
@@ -220,14 +305,14 @@ def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
 
 
 def collect(queries, corpus, count, predict, physical, semantic_rank, *,
-            rerank=None, limit=1024, progress=None):
+            rerank=None, limit=1024, progress=None, relational=False):
     """Collect all 50 blind cases with a cohort-wide cap and alternating arm order.
 
     No persistence or evaluation labels here. A caller must reserve a private
     output before model loading and hash the resulting validated seal.
     """
     need = matched.require
-    pins = cohort_pins(limit, rerank is not None)
+    pins = cohort_pins(limit, rerank is not None, relational=relational)
     need(len(queries) == len(corpus) == 50 and set(queries) == set(corpus)
          and all(type(physical.get(k, 0)) is int and physical.get(k, 0) == 0
                  for k in matched.METERS))
@@ -236,9 +321,11 @@ def collect(queries, corpus, count, predict, physical, semantic_rank, *,
         need(queries[key]["case_id"] == corpus[key]["case_id"] == key)
         rows.append(run_case(queries[key], corpus[key], count, predict, physical,
                              semantic_rank, rerank=rerank, limit=limit,
-                             reverse=bool(i % 2), max_calls=pins["call_limit"]))
+                             reverse=bool(i % 2), max_calls=pins["call_limit"],
+                             relational=relational))
         if progress is not None:
             progress(i + 1, {k: physical.get(k, 0) for k in matched.METERS})
     seal = dict(pins, rows=rows, usage={k: physical.get(k, 0) for k in matched.METERS})
-    validate_seal(seal, queries, corpus, count, limit=limit, with_rerank=rerank is not None)
+    validate_seal(seal, queries, corpus, count, limit=limit,
+                  with_rerank=rerank is not None, relational=relational)
     return seal
