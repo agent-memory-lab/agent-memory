@@ -220,7 +220,7 @@ def validate_seal(seal, queries, corpus, count, *, limit, with_rerank=False):
 
 
 def collect(queries, corpus, count, predict, physical, semantic_rank, *,
-            rerank=None, limit=1024):
+            rerank=None, limit=1024, progress=None):
     """Collect all 50 blind cases with a cohort-wide cap and alternating arm order.
 
     No persistence or evaluation labels here. A caller must reserve a private
@@ -237,6 +237,8 @@ def collect(queries, corpus, count, predict, physical, semantic_rank, *,
         rows.append(run_case(queries[key], corpus[key], count, predict, physical,
                              semantic_rank, rerank=rerank, limit=limit,
                              reverse=bool(i % 2), max_calls=pins["call_limit"]))
+        if progress is not None:
+            progress(i + 1, {k: physical.get(k, 0) for k in matched.METERS})
     seal = dict(pins, rows=rows, usage={k: physical.get(k, 0) for k in matched.METERS})
     validate_seal(seal, queries, corpus, count, limit=limit, with_rerank=rerank is not None)
     return seal

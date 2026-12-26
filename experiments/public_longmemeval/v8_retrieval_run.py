@@ -59,7 +59,9 @@ def collect_file(prepared, weights, e5_dir, output, *, limit, max_e5_calls, max_
     output = matched.reserve_output(output, pins=dict(pins, e5=semantic_pins))
     rank = e5.E5Ranker.pinned(e5_dir, max_calls=max_e5_calls, max_input=max_e5_input)
     count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=pins["call_limit"])
-    seal = k.collect(queries, corpus, count, predict, physical, rank, limit=limit)
+    seal = k.collect(queries, corpus, count, predict, physical, rank, limit=limit,
+                     progress=lambda n, usage: print("RETRIEVAL_FROZEN_CASE", n, usage,
+                                                     dict(rank.usage), flush=True))
     seal["e5"] = dict(semantic_pins, usage=dict(rank.usage))
     validate_e5(seal)
     return private.write_private(output, seal), seal["usage"], seal["e5"]["usage"]
@@ -71,6 +73,13 @@ def verify(seal, queries, corpus, count, keys, data):
     rows = k.validate_seal(seal, queries, corpus, count,
                            limit=seal["input_limit"], with_rerank=False)
     validate_e5(seal)
+    return truth_and_coverage(seal, keys, data)
+
+
+def truth_and_coverage(seal, keys, data):
+    """Evaluator-only source scope and label denominators; no model input."""
+    rows = seal["rows"]
+    need(len(keys) == len(rows) == 50 and [r["case_id"] for r in rows] == sorted(keys))
     truth, required = {}, {}
     for g in data:
         key = "case-" + original.stable(g["question_id"])[:24]
@@ -90,6 +99,28 @@ def verify(seal, queries, corpus, count, keys, data):
         for a in r["arms"].values():
             need(set(a["ranked"]) <= visible and set(a["packet"]) <= visible)
     return truth, required
+
+
+def verification_receipt(seal, prediction_sha):
+    """Bind the completed independent replay to a private same-run handoff.
+
+    The receipt is an integrity commitment, not a proof against a malicious
+    runner. Its digest must be obtained from the successful verifier step.
+    """
+    import re
+    need(type(prediction_sha) is str and re.fullmatch(r"[a-f0-9]{64}", prediction_sha) is not None)
+    pins = k.cohort_pins(seal["input_limit"], False)
+    need(all(seal.get(f) == v for f, v in pins.items()))
+    return dict(schema="v8-retrieval-verified/1", prediction_sha=prediction_sha,
+                dataset=original.DATASET_SHA256, pins=pins,
+                cohort=[r["case_id"] for r in seal["rows"]])
+
+
+def verify_receipt(seal, prediction_sha, receipt, keys, data):
+    need(receipt == verification_receipt(seal, prediction_sha)
+         and receipt["cohort"] == sorted(keys))
+    validate_e5(seal)
+    return truth_and_coverage(seal, keys, data)
 
 
 def evaluate(seal, truth, required, judge=None):
@@ -186,6 +217,14 @@ def main():
     p.add_argument("digest")
     p.add_argument("--upstream", type=Path)
     p.add_argument("--judge-weights", type=Path)
+    p.add_argument("--receipt", type=Path)
+    p = sub.add_parser("judge")
+    for field in ("prediction", "data", "receipt"):
+        p.add_argument(field, type=Path)
+    p.add_argument("digest")
+    p.add_argument("receipt_digest")
+    p.add_argument("--upstream", type=Path, required=True)
+    p.add_argument("--judge-weights", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "collect":
         print("RETRIEVAL_PREDICTIONS", *collect_file(
@@ -194,12 +233,20 @@ def main():
         return
     need((args.upstream is None) == (args.judge_weights is None))
     seal = original._sealed(args.prediction, args.digest)
-    queries, corpus = qa.dev_inputs(args.prepared)
-    count, predict, physical = qa.load_model(args.weights / qa.MODEL, max_calls=150)
-    truth, required = verify(seal, queries, corpus, count, private.cohort(),
-                             original._sealed(args.data, original.DATASET_SHA256))
-    need(not physical)
-    del count, predict
+    data = original._sealed(args.data, original.DATASET_SHA256)
+    if args.mode == "judge":
+        receipt = original._sealed(args.receipt, args.receipt_digest)
+        truth, required = verify_receipt(seal, args.digest, receipt, private.cohort(), data)
+    else:
+        queries, corpus = qa.dev_inputs(args.prepared)
+        count, predict, physical = qa.load_model(args.weights / qa.MODEL, max_calls=150)
+        truth, required = verify(seal, queries, corpus, count, private.cohort(), data)
+        need(not physical)
+        del count, predict
+        if args.receipt is not None:
+            need(args.upstream is None)
+            print("RETRIEVAL_VERIFICATION", private.write_private(
+                args.receipt, verification_receipt(seal, args.digest)), flush=True)
     judge = scoring.pinned_judge(args.upstream, args.judge_weights) if args.upstream is not None else None
     rows = evaluate(seal, truth, required, judge)
     result = summarize(rows, judge is not None)

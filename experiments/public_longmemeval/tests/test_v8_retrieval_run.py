@@ -1,7 +1,6 @@
 """R12-K independent score diagnostics (no real model or benchmark labels)."""
 import unittest
 from unittest.mock import patch
-from collections import Counter
 
 from experiments.public_longmemeval import v8_retrieval_run as run
 
@@ -39,3 +38,17 @@ class TestRetrievalRun(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run.verify({}, {"fake": {}}, {"fake": {}}, None, {"real"}, [])
             validate.assert_not_called()
+
+    def test_receipt_binds_exact_seal_and_development_order(self):
+        keys = {f"case-{i:02}" for i in range(50)}
+        seal = dict(run.k.cohort_pins(1024, False),
+                    rows=[dict(case_id=k) for k in sorted(keys)])
+        receipt = run.verification_receipt(seal, "a" * 64)
+        with patch.object(run, "validate_e5") as ledger, patch.object(run, "truth_and_coverage") as coverage:
+            with self.assertRaises(ValueError):
+                run.verify_receipt(seal, "b" * 64, receipt, keys, [])
+            ledger.assert_not_called()
+            coverage.assert_not_called()
+            run.verify_receipt(seal, "a" * 64, receipt, keys, [])
+            ledger.assert_called_once_with(seal)
+            coverage.assert_called_once_with(seal, keys, [])

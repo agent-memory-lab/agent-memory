@@ -214,3 +214,9 @@ J 新增实验内核 `v8_reader_notes.py` 与 5 项测试（本次提交后 CI �
 - J [实际结果](https://github.com/agent-memory-lab/agent-memory/actions/runs/51943582386/job/160599435065)：41 可行、3 不可见、6 拒答隔离；Repeat 17/41、Notes 14/41，2 修复、5 退化，差 −7.317pp，探索性区间 [−19.512,+4.878]pp；164 Reader 调用、58870 输入/1811 输出，49 裁判调用。Notes 17 empty、24 invalid、0 bound，正式 QA 与实际货币成本未核。不能将失败链路当作有效笔记消融。
 - J 新增 `diagnose_notes` 及可选 `note_observer`：仅枚举首个失败原因、输出数、是否到达输出上限、是否实际进入最终包；不泄露原文、不放宽原绑定或计算限制。三项新增测试待本提交 CI。先验证小规模非留出格式能力，不重复旧 J。
 - K [1b9821d9](https://github.com/agent-memory-lab/agent-memory/commit/1b9821d93eb2b43836535624b83d94f99b744297) E5 原文窗口及物理预检已提交，[专项](https://github.com/agent-memory-lab/agent-memory/actions/runs/51960801337/job/160653383705) 230通过/2历史可选项跳过/0失败；真实 E5、同池重排、50题封存评分待验证。
+
+
+### R12-K 2026-12-27 00时续跑
+
+- 607526c0 上一轮全队列回执与受控回归；CI 19/24，5 macOS 取消且 steps=[]、日志 404，Core/PG 和双架构通过。#50/#74 已合，其余在途未合。
+- 67d74f77 新增 v8_retrieval_run.py、两项测试和 manifest，固定50题、实际 E5 与 Reader 接线、独立重放和三路诊断汇总。Ubuntu [240项记录](https://github.com/agent-memory-lab/agent-memory/actions/runs/51978446549/job/160709127680)：238通过、2历史可选项跳过。新批增加验证回执、逐题脱敏进展和一次性工作流；新批 CI 及真实模型待验。三路 BM25/E5/RRF、完整1024/64、Reader≤150、裁判≤150、E5≤40000批/12000000输入；无默认策略改变，无付费调用、450留出不动。实际时间、费用、同池重排、前提语义验证及正式 SOTA 均待验证。
