@@ -146,3 +146,68 @@ class TestReaderNotes(unittest.TestCase):
                    calculate=True, note_observer=observed.append)
         self.assertEqual(observed, [dict(reason="bound", output_tokens=15,
                                          at_output_cap=False, bound_in_final=False)])
+
+
+    def test_span_partition_and_repeated_text_coordinates(self):
+        text = "Alice left. Alice left." + " x" * 170 + "\n后续更正。"
+        rows = [BlindSession("a", self.rows[0].occurred_at, text)]
+        spans = j.span_coordinates(rows)
+        prompt = j.span_note_prompt(self.q, rows, spans)
+        payload = json.loads(prompt.split("<|im_start|>user\n")[1].split("<|im_end|>")[0])
+        self.assertEqual("".join(s[1] for s in payload["evidence"][0][2]), text)
+        self.assertTrue(all(b - a <= j.SPAN_CHARS for _, a, b in spans))
+        data, reason = j.bind_span_ids("1,2", rows, spans)
+        self.assertEqual(reason, "bound")
+        self.assertEqual(data["semantic_support"], "unverified")
+        self.assertNotEqual(data["quotes"][0]["start"], data["quotes"][1]["start"])
+        for entry in data["quotes"]:
+            self.assertEqual(text[entry["start"]:entry["end"]], entry["quote"])
+
+    def test_span_ids_reject_unknown_duplicate_and_non_protocol_outputs(self):
+        spans = j.span_coordinates(self.rows)
+        for raw in ("", "0", "99", "1,1", "1: Alice", "[1]", "1\n,2",
+                    "<|im_end|>", None):
+            with self.subTest(raw=raw):
+                data, reason = j.bind_span_ids(raw, self.rows, spans)
+                self.assertEqual(data["status"], "invalid")
+                self.assertEqual(data["quotes"], [])
+                self.assertNotEqual(reason, "bound")
+        self.assertEqual(j.bind_span_ids("NONE", self.rows, spans)[0]["status"], "empty")
+
+    def test_span_mode_pair_preserves_final_evidence_and_limits(self):
+        observed = []
+        def predict(prompt):
+            self.prompts.append(prompt)
+            n = self.count(prompt)
+            raw = "1,2" if j.SPAN_NOTE in prompt else "1,2: four days"
+            self.physical.update(calls=1, input=n, output=5)
+            return raw, n, 5
+        result = j.run_pair(self.q, self.pool, self.keys, self.count,
+                            predict, self.physical, span_mode=True,
+                            reverse=True, note_observer=observed.append)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(self.physical["calls"], 4)
+        self.assertEqual(observed[0]["reason"], "bound")
+        self.assertTrue(observed[0]["bound_in_final"])
+        payloads = [json.loads(p.split("<|im_start|>user\n")[1].split("<|im_end|>")[0])
+                    for p in self.prompts]
+        self.assertEqual(payloads[1]["evidence"], payloads[3]["evidence"])
+        self.assertEqual(payloads[1]["intermediate"]["semantic_support"], "unverified")
+        self.assertIsNone(payloads[1]["intermediate"]["calculation"])
+        self.assertEqual(["".join(s[1] for s in row[2]) for row in payloads[0]["evidence"]],
+                         [r.text for r in self.rows])
+        with self.assertRaises(ValueError):
+            j.run_pair(self.q, self.pool, self.keys, self.count,
+                       predict, self.physical, span_mode=True, calculate=True)
+        self.assertEqual(self.physical["calls"], 4)
+
+    def test_span_capacity_and_template_preflight_zero_calls(self):
+        rows = [BlindSession("a", self.rows[0].occurred_at, "x. " * (j.SPAN_LIMIT + 1))]
+        result = j.run_pair(self.q, {"a": rows[0]}, ("a",), self.count,
+                            self.predict, self.physical, span_mode=True)
+        self.assertEqual(result["status"], "span_capacity")
+        result = j.run_pair(self.q, self.pool, self.keys,
+                            lambda p: 1025 if j.SPAN_NOTE in p else self.count(p),
+                            self.predict, self.physical, span_mode=True)
+        self.assertEqual(result["status"], "over_budget")
+        self.assertEqual(self.physical["calls"], 0)

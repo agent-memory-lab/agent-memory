@@ -28,6 +28,15 @@ FINAL = qa.ANSWER + (
     "not event identity, temporal applicability or the answer."
 )
 ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+SPAN_NOTE = qa.SYSTEM + (
+    "Evidence entries contain source number, date, and numbered original text spans. "
+    "Select up to four span numbers relevant to the necessary premises, even if "
+    "some premises remain missing. Return only comma-separated span numbers "
+    "such as 2,5, or NONE. Do not copy text or invent facts."
+)
+SPAN_LIMIT = 96
+SPAN_CHARS = 160
+SPAN_BREAK = re.compile(r"[.!?](?=\s|$)|[。！？]|\n+")
 
 
 def diagnose_notes(raw, rows, *, calculate=False):
@@ -109,6 +118,74 @@ def parse_notes(raw, rows, *, calculate=False):
     return diagnose_notes(raw, rows, calculate=calculate)[0]
 
 
+def span_coordinates(rows):
+    """Losslessly partition the already admitted packet; not semantic facts."""
+    spans = []
+    for source, row in enumerate(rows, 1):
+        text = row.text
+        start = 0
+        ends = [m.end() for m in SPAN_BREAK.finditer(text)]
+        if not ends or ends[-1] != len(text):
+            ends.append(len(text))
+        for end in ends:
+            while start < end:
+                stop = min(end, start + SPAN_CHARS)
+                if stop < end:
+                    space = text.rfind(" ", start + SPAN_CHARS // 2, stop)
+                    if space >= 0:
+                        stop = space + 1
+                spans.append((source, start, stop))
+                if len(spans) > SPAN_LIMIT:
+                    return None
+                start = stop
+    return tuple(spans)
+
+
+def span_note_prompt(query, rows, spans):
+    """Relabel exactly the same evidence without dropping or copying text."""
+    prompt = qa.prompt(SPAN_NOTE, query, rows)
+    prefix, marker, tail = prompt.partition("<|im_start|>user\n")
+    body, end, suffix = tail.partition("<|im_end|>")
+    if not marker or not end:
+        raise ValueError("unexpected template")
+    payload = json.loads(body)
+    evidence = [[i, row.occurred_at, []] for i, row in enumerate(rows, 1)]
+    for number, (source, start, stop) in enumerate(spans, 1):
+        evidence[source - 1][2].append([number, rows[source - 1].text[start:stop]])
+    payload["evidence"] = evidence
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if qa.CONTROL.search(body):
+        raise ValueError("reserved control token")
+    return prefix + marker + body + end + suffix
+
+
+def bind_span_ids(raw, rows, spans):
+    """Resolve model choices to host coordinates, not entailment proofs."""
+    invalid = dict(status="invalid", quotes=[], calculation=None)
+    if type(raw) is not str or len(raw) > 64 or qa.CONTROL.search(raw):
+        return invalid, "span_output"
+    raw = raw.strip()
+    if raw == "NONE":
+        return dict(status="empty", quotes=[], calculation=None), "empty"
+    if not raw or "\n" in raw or "\r" in raw:
+        return invalid, "span_syntax"
+    try:
+        selected = qa.refs(raw, tuple(range(1, len(spans) + 1)))
+    except ValueError:
+        return invalid, "span_reference"
+    if len(selected) > 4:
+        return invalid, "span_count"
+    quotes = []
+    for number in selected:
+        source, start, stop = spans[number - 1]
+        quote = rows[source - 1].text[start:stop]
+        if not quote.strip():
+            return invalid, "span_blank"
+        quotes.append(dict(source=source, start=start, end=stop, quote=quote))
+    return dict(status="bound", quotes=quotes, calculation=None,
+                semantic_support="unverified"), "bound"
+
+
 def final_prompt(query, rows, intermediate):
     """Keep the original ordered evidence, with intermediate data in the user JSON."""
     prompt = qa.prompt(FINAL, query, rows)
@@ -125,7 +202,7 @@ def final_prompt(query, rows, intermediate):
 
 
 def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
-             limit=qa.INPUT, reverse=False, note_observer=None):
+             limit=qa.INPUT, reverse=False, note_observer=None, span_mode=False):
     """Compare two calls per arm on the same packet; no implicit retries.
 
     The first call of repeat is a direct proposal; notes instead extracts
@@ -133,17 +210,24 @@ def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
     Extra data that cannot fit is discarded as a whole; the raw evidence is
     never trimmed. Actual physical input/output and elapsed time are reported.
     The caller must enforce the experiment-wide call cap and private sealing.
+    span_mode is an isolated opt-in choice protocol; it never changes the default.
     An optional observer receives only a reason code, output count, and whether
     the bound notes fit the final prompt. Reaching the cap is not proof of truncation.
     """
+    if span_mode and calculate:
+        raise ValueError("isolate span selection from calendar calculation")
     need = matched.require
     packet = probe.prepare_packet(query, pool, keys, count, limit)
     if packet["status"] != "ready":
         return dict(status=packet["status"], arms={}, delivery_status="partial")
     keys = packet["keys"]
     rows = [pool[k] for k in keys]
+    spans = span_coordinates(rows) if span_mode else ()
+    if spans is None:
+        return dict(status="span_capacity", arms={}, delivery_status="partial")
     first = {"repeat": packet["requests"]["direct"][0],
-             "notes": qa.prompt(NOTE, query, rows)}
+             "notes": (span_note_prompt(query, rows, spans) if span_mode
+                       else qa.prompt(NOTE, query, rows))}
     empty_final = final_prompt(query, rows, None)
 
     def meter(prompt):
@@ -173,7 +257,8 @@ def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
     for arm in (ARMS[::-1] if reverse else ARMS):
         raw, a = invoke(first[arm])
         if arm == "notes":
-            data, note_reason = diagnose_notes(raw, rows, calculate=calculate)
+            data, note_reason = (bind_span_ids(raw, rows, spans) if span_mode
+                                 else diagnose_notes(raw, rows, calculate=calculate))
             state = data["status"]
             intermediate = data if state == "bound" else None
         else:
