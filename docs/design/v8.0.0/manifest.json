@@ -230,7 +230,10 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
+    "experiments/public_longmemeval/v8_reader_span_probe.py": "431902a8926aab2b14490f46be9baec6bb389303",
+    "experiments/public_longmemeval/tests/test_v8_reader_span_probe.py": "f22842cf944071b3baf02fb06f1a113a6ce89902",
+    ".github/workflows/v8-reader-span-probe.yml": "fce968e0cbb1ae1c64cfc7135f3f99179db579bd"
   },
   "sha256": "078b36a96b0ab51e8417439dc084652a1a7971438a55e5ec954432177a9a56e4",
   "document_hashes": {
