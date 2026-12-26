@@ -208,3 +208,9 @@ J 新增实验内核 `v8_reader_notes.py` 与 5 项测试（本次提交后 CI �
 - J：冻结 ae3594e6 的 [真实实验](https://github.com/agent-memory-lab/agent-memory/actions/runs/51943582386/job/160599435065) 已完成权重获取并在真实生成，判分待验证。J 收集器使用适配器 200 档、独立硬限164，纠正此前150为最高档的表述。
 - K：[e1f0085d](https://github.com/agent-memory-lab/agent-memory/commit/e1f0085dc6117229283d19bdc2d5f6d6d2a4dbf2) 新增 v8_retrieval_qa.py 与3个回归测试；可见范围、候选/交付分离、同池置换、完整模板预算、单调用私有提案、回执早停。 [Ubuntu 日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51950390760/job/160620761062) 229项运行记录：227通过、2个历史可选全量数据测试跳过；新增3项全部通过。上一 J 226 项同为224通过、2跳过。不可把跳过算通过或正式真实QA。K 实际 E5/重排接线、50题封存及独立评分尚未实现或验收，未启用默认策略。
 - 01 独立故障域待验；02/03 优先真实J结果、K固定语义/重排部署及前提语义证明；04 学习继续关闭，独立净收益待验证。正式 QA、累计货币账本、450 留出及 SOTA 门保持关闭。12/27 23:59 冲刺节点保持。
+
+### R12-J / K 续跑检查点（2026-12-26）
+
+- J [实际结果](https://github.com/agent-memory-lab/agent-memory/actions/runs/51943582386/job/160599435065)：41 可行、3 不可见、6 拒答隔离；Repeat 17/41、Notes 14/41，2 修复、5 退化，差 −7.317pp，探索性区间 [−19.512,+4.878]pp；164 Reader 调用、58870 输入/1811 输出，49 裁判调用。Notes 17 empty、24 invalid、0 bound，正式 QA 与实际货币成本未核。不能将失败链路当作有效笔记消融。
+- J 新增 `diagnose_notes` 及可选 `note_observer`：仅枚举首个失败原因、输出数、是否到达输出上限、是否实际进入最终包；不泄露原文、不放宽原绑定或计算限制。三项新增测试待本提交 CI。先验证小规模非留出格式能力，不重复旧 J。
+- K [1b9821d9](https://github.com/agent-memory-lab/agent-memory/commit/1b9821d93eb2b43836535624b83d94f99b744297) E5 原文窗口及物理预检已提交，[专项](https://github.com/agent-memory-lab/agent-memory/actions/runs/51960801337/job/160653383705) 230通过/2历史可选项跳过/0失败；真实 E5、同池重排、50题封存评分待验证。

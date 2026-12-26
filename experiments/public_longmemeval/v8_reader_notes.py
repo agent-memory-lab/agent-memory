@@ -30,66 +30,83 @@ FINAL = qa.ANSWER + (
 ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
-def parse_notes(raw, rows, *, calculate=False):
-    """Atomic validation: any malformed or ambiguous span discards the proposal.
+def diagnose_notes(raw, rows, *, calculate=False):
+    """Return the atomic parse result and one bounded, text-free reason code.
 
-    Date subtraction is signed elapsed calendar days, not inclusive counts.
-    Only exact ISO date strings are executable; no inferred relative dates.
+    This describes the first validation failure, not its causal explanation.
+    Exact span binding does not establish semantic support.
     """
     invalid = {"status": "invalid", "quotes": [], "calculation": None}
-    if type(raw) is not str or len(raw) > 2048 or qa.CONTROL.search(raw):
-        return invalid
+    if type(raw) is not str:
+        return invalid, "invalid_type"
+    if len(raw) > 2048:
+        return invalid, "raw_limit"
+    if qa.CONTROL.search(raw):
+        return invalid, "control_token"
+    if not raw.strip():
+        return invalid, "blank_output"
     try:
         items = json.loads(raw)
-        if type(items) is not list or len(items) > 5:
-            raise ValueError
-        quotes, request = [], None
-        for item in items:
-            if type(item) is not list:
-                raise ValueError
-            if len(item) == 3 and item[0] == "days":
-                if request is not None or not quotes:
-                    raise ValueError
-                a, b = item[1:]
-                if (type(a) is not int or type(b) is not int or a == b
-                        or not 1 <= a <= len(quotes) or not 1 <= b <= len(quotes)):
-                    raise ValueError
-                request = (a, b)
-                continue
-            if len(item) != 2 or request is not None or len(quotes) >= 4:
-                raise ValueError
-            source, quote = item
-            if (type(source) is not int or not 1 <= source <= len(rows)
-                    or type(quote) is not str or not quote.strip() or len(quote) > 160):
-                raise ValueError
-            text = rows[source - 1].text
-            start = text.find(quote)
-            if start < 0 or text.find(quote, start + 1) >= 0:
-                raise ValueError
-            # A matching prefix of a longer digit string is not a date literal.
-            if ISO.fullmatch(quote) and (
-                (start and text[start - 1].isdigit()) or
-                (start + len(quote) < len(text) and text[start + len(quote)].isdigit())
-            ):
-                raise ValueError
-            entry = dict(source=source, start=start, end=start + len(quote), quote=quote)
-            if entry in quotes:
-                raise ValueError
-            quotes.append(entry)
-        result = None
-        if request is not None:
-            a, b = request
-            start, end = quotes[a - 1]["quote"], quotes[b - 1]["quote"]
-            if not ISO.fullmatch(start) or not ISO.fullmatch(end):
-                raise ValueError
-            difference = (date.fromisoformat(end) - date.fromisoformat(start)).days
-            if calculate:
-                result = dict(operation="signed_elapsed_calendar_days",
-                              start_note=a, end_note=b, days=difference,
-                              semantic_support="unverified")
-        return dict(status="bound" if quotes else "empty", quotes=quotes, calculation=result)
     except (ValueError, TypeError, RecursionError):
-        return invalid
+        return invalid, "json_decode"
+    if type(items) is not list or len(items) > 5:
+        return invalid, "list_shape"
+    quotes, request = [], None
+    for item in items:
+        if type(item) is not list:
+            return invalid, "item_shape"
+        if len(item) == 3 and item[0] == "days":
+            if request is not None or not quotes:
+                return invalid, "calculation_order"
+            a, b = item[1:]
+            if (type(a) is not int or type(b) is not int or a == b
+                    or not 1 <= a <= len(quotes) or not 1 <= b <= len(quotes)):
+                return invalid, "calculation_reference"
+            request = (a, b)
+            continue
+        if len(item) != 2 or request is not None or len(quotes) >= 4:
+            return invalid, "item_shape"
+        source, quote = item
+        if type(source) is not int or not 1 <= source <= len(rows):
+            return invalid, "source_reference"
+        if type(quote) is not str or not quote.strip() or len(quote) > 160:
+            return invalid, "quote_shape"
+        text = rows[source - 1].text
+        start = text.find(quote)
+        if start < 0:
+            return invalid, "quote_absent"
+        if text.find(quote, start + 1) >= 0:
+            return invalid, "quote_ambiguous"
+        if ISO.fullmatch(quote) and (
+            (start and text[start - 1].isdigit()) or
+            (start + len(quote) < len(text) and text[start + len(quote)].isdigit())
+        ):
+            return invalid, "date_boundary"
+        entry = dict(source=source, start=start, end=start + len(quote), quote=quote)
+        if entry in quotes:
+            return invalid, "duplicate_quote"
+        quotes.append(entry)
+    result = None
+    if request is not None:
+        a, b = request
+        start, end = quotes[a - 1]["quote"], quotes[b - 1]["quote"]
+        if not ISO.fullmatch(start) or not ISO.fullmatch(end):
+            return invalid, "date_shape"
+        try:
+            difference = (date.fromisoformat(end) - date.fromisoformat(start)).days
+        except ValueError:
+            return invalid, "date_value"
+        if calculate:
+            result = dict(operation="signed_elapsed_calendar_days",
+                          start_note=a, end_note=b, days=difference,
+                          semantic_support="unverified")
+    state = "bound" if quotes else "empty"
+    return dict(status=state, quotes=quotes, calculation=result), state
+
+
+def parse_notes(raw, rows, *, calculate=False):
+    """Preserve the original fail-closed parse contract without telemetry."""
+    return diagnose_notes(raw, rows, calculate=calculate)[0]
 
 
 def final_prompt(query, rows, intermediate):
@@ -108,7 +125,7 @@ def final_prompt(query, rows, intermediate):
 
 
 def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
-             limit=qa.INPUT, reverse=False):
+             limit=qa.INPUT, reverse=False, note_observer=None):
     """Compare two calls per arm on the same packet; no implicit retries.
 
     The first call of repeat is a direct proposal; notes instead extracts
@@ -116,6 +133,8 @@ def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
     Extra data that cannot fit is discarded as a whole; the raw evidence is
     never trimmed. Actual physical input/output and elapsed time are reported.
     The caller must enforce the experiment-wide call cap and private sealing.
+    An optional observer receives only a reason code, output count, and whether
+    the bound notes fit the final prompt. Reaching the cap is not proof of truncation.
     """
     need = matched.require
     packet = probe.prepare_packet(query, pool, keys, count, limit)
@@ -154,7 +173,7 @@ def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
     for arm in (ARMS[::-1] if reverse else ARMS):
         raw, a = invoke(first[arm])
         if arm == "notes":
-            data = parse_notes(raw, rows, calculate=calculate)
+            data, note_reason = diagnose_notes(raw, rows, calculate=calculate)
             state = data["status"]
             intermediate = data if state == "bound" else None
         else:
@@ -167,6 +186,10 @@ def run_pair(query, pool, keys, count, predict, physical, *, calculate=False,
         prompt = final_prompt(query, rows, intermediate)
         if meter(prompt) > limit:
             state, prompt = "budget_fallback", empty_final
+        if arm == "notes" and note_observer is not None:
+            note_observer(dict(reason=note_reason, output_tokens=a["output"],
+                               at_output_cap=a["output"] == qa.OUTPUT,
+                               bound_in_final=state == "bound"))
         final, b = invoke(prompt)
         totals = Counter({k: a[k] for k in matched.METERS})
         totals.update({k: b[k] for k in matched.METERS})

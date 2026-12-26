@@ -98,3 +98,51 @@ class TestReaderNotes(unittest.TestCase):
                             self.predict, self.physical)
         self.assertEqual(result["status"], "over_budget")
         self.assertEqual(self.physical["calls"], 0)
+
+    def test_diagnostics_preserve_fail_closed_contract(self):
+        cases = [
+            ("", "blank_output"), ("[]", "empty"), ("[[1,", "json_decode"),
+            ('{"secret":"not a list"}', "list_shape"),
+            ('[[9,"Alice"]]', "source_reference"),
+            ('[[1,"secret absent"]]', "quote_absent"),
+            ('[[1,"Alice"],[1,"Alice"]]', "duplicate_quote"),
+            ('[[1,"Alice"],["days",1,2]]', "calculation_reference"),
+            ('[[1,"Alice"]]', "bound"),
+        ]
+        for raw, reason in cases:
+            with self.subTest(reason=reason):
+                data, actual = j.diagnose_notes(raw, self.rows)
+                self.assertEqual(actual, reason)
+                self.assertEqual(data, j.parse_notes(raw, self.rows))
+                if reason not in ("bound", "empty"):
+                    self.assertEqual(data, dict(status="invalid", quotes=[], calculation=None))
+        ambiguous = [BlindSession("a", self.rows[0].occurred_at, "Alice Alice")]
+        self.assertEqual(j.diagnose_notes('[[1,"Alice"]]', ambiguous)[1], "quote_ambiguous")
+
+    def test_note_observer_reports_cap_without_raw_text(self):
+        observed = []
+        def predict(prompt):
+            raw = '[[1,"private absent"]]' if j.NOTE in prompt else "1: Alice"
+            n = self.count(prompt)
+            out = j.qa.OUTPUT if j.NOTE in prompt else 2
+            self.physical.update(calls=1, input=n, output=out)
+            return raw, n, out
+        result = j.run_pair(self.q, self.pool, self.keys, self.count, predict,
+                            self.physical, note_observer=observed.append)
+        self.assertEqual(observed, [dict(reason="quote_absent", output_tokens=j.qa.OUTPUT,
+                                         at_output_cap=True, bound_in_final=False)])
+        self.assertEqual(result["arms"]["notes"]["intermediate_status"], "invalid")
+        self.assertEqual(self.physical["calls"], 4)
+        self.assertNotIn("private absent", repr(observed))
+
+    def test_note_observer_distinguishes_bound_from_budget_fallback(self):
+        observed = []
+        def count(prompt):
+            return j.qa.INPUT + 1 if '"semantic_support"' in prompt else self.count(prompt)
+        def predict(prompt):
+            raw, _, out = self.predict(prompt)
+            return raw, count(prompt), out
+        j.run_pair(self.q, self.pool, self.keys, count, predict, self.physical,
+                   calculate=True, note_observer=observed.append)
+        self.assertEqual(observed, [dict(reason="bound", output_tokens=15,
+                                         at_output_cap=False, bound_in_final=False)])
