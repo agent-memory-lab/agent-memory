@@ -158,3 +158,7 @@ K 复用 R12 可见历史 projection、BM25、完整模板 pack、相同 Direct 
 J2 [真实探针](https://github.com/agent-memory-lab/agent-memory/actions/runs/51987158637/job/160736751678) 已完成：6 个自编样例全部可行，12 次调用全部正常 stop；quote 0/6 非空绑定（source_reference 1、item_shape 2、json_decode 2、empty 1），span ID 5/6 绑定且最终模板均可容纳，第6个缺证样例两臂均空。quote 1392/165 输入/输出，ID 1318/12。只验证协议生效，不验证所选片段的语义或答案正确性，不是 QA。
 
 J3 复用已冻结 Oracle 坐标诊断协议，以显式 --span-mode 区分新旧预测 schema。同一原文、同一真实 Qwen、同一完整 1024/64 单调用上限；Repeat / span IDs 各两次调用，按题交替，最多164 Reader、82裁判请求，实际可行分母按两臂共同预检；span_capacity、over_budget、not_visible 分列且不算正确拒答。独立校验封存 schema、诊断状态及回执，输出 bound_in_final、实际 token、配对增退和覆盖。J2 通过能力门，不代表 J3 必然提升；不改默认路径、不加入日期计算、不读450留出答案。K 继续使用冻结08be4ff0，不取消、不重复。
+
+### R12-J3 真实结果与架构取舍（2026-12-27 04:55 CST）
+
+[冻结实验](https://github.com/agent-memory-lab/agent-memory/actions/runs/51993192042/job/160755962972) 已成功结束，44条覆盖与44条判分逐题一致；41共同可行、3不可见、6拒答隔离。短ID Notes 的30/41有效绑定全部实际进入最终模板（10 empty、1 span_blank），但同轮 Repeat 18/41 与 Notes 17/41，3修复、4退化，差−2.439pp，探索性95%区间[−14.634,+9.756]pp。仅在30道绑定成功题中两臂均14/30判对（后验分层，非随机消融）。引用齐全且判对18→16，不能代替语义支持。总Reader token 29756→33893，P50 31.217→34.890s，P95 50.133→58.704s。能力门通过、质量门未通过；保留实验能力，不默认启用，不再为绑定格式追加真实推理。下一机制验证以完整原文关系为单位，先分离相邻问答扩展、前提语义支持与显式日期操作数验证；绑定不能替代语义支持，也不能把多次模型调用当成充分性证明。固定盲输入、真实模板和调用预算，K原作业仍运行，禁止重复；不动450留出，formal_gate=false、qa_accuracy=null、actual_cost=null。

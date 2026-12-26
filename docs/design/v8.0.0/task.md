@@ -231,3 +231,9 @@ J 新增实验内核 `v8_reader_notes.py` 与 5 项测试（本次提交后 CI �
 J2 [真实探针](https://github.com/agent-memory-lab/agent-memory/actions/runs/51987158637/job/160736751678) 已完成：6 个自编样例全部可行，12 次调用全部正常 stop；quote 0/6 非空绑定（source_reference 1、item_shape 2、json_decode 2、empty 1），span ID 5/6 绑定且最终模板均可容纳，第6个缺证样例两臂均空。quote 1392/165 输入/输出，ID 1318/12。只验证协议生效，不验证所选片段的语义或答案正确性，不是 QA。
 
 `ea59c323` 已接通新模式、独立 schema 及脱敏诊断、容量与预算零调用；[Ubuntu](https://github.com/agent-memory-lab/agent-memory/actions/runs/51992862259/job/160754906054) 新增2测试成功，249条记录=247通过/2历史可选跳过。新增一次性 J3 工作流待当前提交实际执行；K 仍在原作业生成，完整日志暂404，无新评分。#81 上轮单项重试已成功、24/24。#82 仍草稿；不合并未验收的效果改动。累计货币账本未知，不增加付费 API；450 留出未运行。
+
+### R12-J3 · 2026-12-27 04:55 CST 结果检查点
+
+- 基线R11 4d2903f4、冻结R12 J3 fa6b5286。[真实日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51993192042/job/160755962972)：44 COVERAGE/44 VERDICT唯一且字段逐题对齐，41 ready/3 not_visible，6拒答隔离；计划SHA 432746e0f25d1e68fa1ed128c2458b5ffd7a5db022f040486d2085a6e32dce84，预测SHA c2ec865a6c218e1034db2d207d1e404093ec8113bf6e489e5393b97b3f29e7e7，数据SHA d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442。
+- Repeat 18/41，Span IDs 17/41；3修复/4退化，差−2.439pp，探索性95%区间[−14.634,+9.756]pp，41对均已决。短ID 30 bound（全部进入最终模板）、10 empty、1 span_blank；30 bound后验分层两臂各14/30。题型Repeat→IDs：多会话6/11→5/11，时间2/9→3/9，助手事实2/6→2/6，知识更新2/6→3/6，用户事实6/6→4/6，偏好0/3→0/3。引用齐且判对18→16；误拒5→6、无效7→4。真实Reader各82次，输入29000→33420，输出756→473；P50 31.217→34.890s，P95 50.133→58.704s。总164次，62420输入/1229输出；独立裁判51次，12263输入/1988输出。formal_gate=false，qa_accuracy=null，actual_cost=null。负结果保留，不启用，不重跑。下一步优先原文关系扩展、前提语义支持、确定性时间计算的独立净收益及裁判校准。K冻结08be4ff0仍在生成封存，[原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51979203316/job/160711531199)，不重复。
+- 01：冻结头Core/PG和双架构容器通过；最新CI重试后仍21/24，3项macOS取消、0步骤、日志404，不继续盲重试。独立故障域待验。02：J3真实负结果已复核；03：K盲QA在途，增量维护净收益待验；04：学习关闭。未新增付费调用，累计账本未核实，450留出不预测不判分；未合并PR，SOTA待验证。此次仅更新研究文档与摘要，不修改源码、工作流、默认策略或已有预测。
