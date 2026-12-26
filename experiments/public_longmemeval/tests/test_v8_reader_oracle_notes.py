@@ -14,22 +14,23 @@ class TestOracleNotes(unittest.TestCase):
         self.f.setUp()
         self.plan = self.f.plan()
 
-    def collect(self, count=lambda _: 100):
+    def collect(self, count=lambda _: 100, *, span_mode=False):
         f = self.f
         def predict(prompt):
             f.prompts.append(prompt)
             n = count(prompt)
             f.physical.update(calls=1, input=n, output=4)
-            raw = '[[1,"Friday"]]' if driver.notes.NOTE in prompt else "1: Friday"
+            raw = ("1" if driver.notes.SPAN_NOTE in prompt else
+                   '[[1,"Friday"]]' if driver.notes.NOTE in prompt else "1: Friday")
             return raw, n, 4
         with patch.object(driver.qa, "projection", side_effect=f.pool):
-            return driver.collect(f.queries, f.corpus, self.plan, count, predict, f.physical)
+            return driver.collect(f.queries, f.corpus, self.plan, count, predict, f.physical, span_mode=span_mode)
 
-    def evaluate(self, seal):
+    def evaluate(self, seal, *, span_mode=False):
         f = self.f
         with patch.object(driver.original, "labelled_turn_ids", side_effect=f.labelled), \
              patch.object(driver.original, "_visible", side_effect=lambda g: set(f.pool(f.data.index(g), None))):
-            return driver.evaluate(seal, self.plan, set(f.keys), f.data, f.judge)
+            return driver.evaluate(seal, self.plan, set(f.keys), f.data, f.judge, span_mode=span_mode)
 
     def test_matched_caps_and_private_scoring(self):
         seal = self.collect()
@@ -60,3 +61,33 @@ class TestOracleNotes(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate(forged)
         self.assertEqual(self.f.judge_calls, [])
+
+    def test_span_mode_separate_seal_and_bound_delivery(self):
+        seal = self.collect(span_mode=True)
+        self.assertEqual(seal["schema"], driver.SPAN_PINS["schema"])
+        self.assertEqual(seal["usage"]["calls"], 164)
+        self.assertEqual(sum(r["arms"]["notes"]["note_diagnostic"]["bound_in_final"]
+                             for r in seal["rows"] if r["status"] == "ready"), 41)
+        with self.assertRaises(ValueError):
+            self.evaluate(seal)
+        forged = deepcopy(seal)
+        next(r for r in forged["rows"] if r["status"] == "ready")["arms"]["notes"]["note_diagnostic"]["bound_in_final"] = False
+        with self.assertRaises(ValueError):
+            self.evaluate(forged, span_mode=True)
+        self.assertEqual(self.f.judge_calls, [])
+        rows = self.evaluate(seal, span_mode=True)
+        result = driver.summarize(rows, seal["usage"], {"requested": 41}, span_mode=True)
+        self.assertEqual(result["arms"]["notes"]["bound_in_final"], 41)
+        self.assertIsNone(result["qa_accuracy"])
+
+    def test_span_mode_capacity_and_budget_are_not_refusals(self):
+        with patch.object(driver.notes, "span_coordinates", return_value=None):
+            seal = self.collect(span_mode=True)
+        self.assertEqual(seal["usage"]["calls"], 0)
+        self.assertEqual(sum(r["status"] == "span_capacity" for r in seal["rows"]), 41)
+        self.assertTrue(all(not r["arms"] for r in self.evaluate(seal, span_mode=True)))
+        self.assertEqual(self.f.judge_calls, [])
+        seal = self.collect(lambda p: 1025 if driver.notes.SPAN_NOTE in p else 100,
+                            span_mode=True)
+        self.assertEqual(seal["usage"]["calls"], 0)
+        self.assertEqual(sum(r["status"] == "over_budget" for r in seal["rows"]), 41)
