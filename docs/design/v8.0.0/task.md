@@ -188,3 +188,11 @@
 
 - G：[冻结实验日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51899968835/job/160460932514)，fd9bf7f6。50 题，Direct 17/50、Guided 16/50；可答 12/44、11/44，标注整题齐全均 26/44；增退 2/3，探索性差值区间 [-10,+6]pp；可答误拒 10/44、19/44。Reader 各 50 次、31574/33228 tokens，P95 28.33/27.76 s；独立裁判请求 67 次。formal_gate=false，qa_accuracy=null，actual_cost=null。禁用 Guided 默认策略。
 - H：新增专用 [Oracle 可行性工作流](../../../.github/workflows/v8-reader-oracle-feasibility.yml)，沿用 51d1e228 的预检实现。唯一 ref 迁移、公开标准 Runner、固定模型及数据摘要；真实模板计量，禁止生成及裁判，只有聚合输出；本批待实际运行验证。没有正式 QA、未启动 450 留出。回退为停用专用工作流，默认策略不变。
+
+## R12-H/I · 2026-12-26 15:52 CST：真实预算结果与独立 Oracle Direct
+
+[H 冻结作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51911791212/job/160498535212)（2c06c6aa）成功，固定数据摘要、50/44/6/79 校验通过，实际 GGUF 完整 Direct/Guided 模板均可容纳的题数：256 = 5/44，512 = 37/44，1024 = 41/44。41 道标注全部可见题在 1024 均可容纳；3 道 not_visible，6 道拒答隔离，零 Reader 生成，formal_gate=false、qa_accuracy=null。仅为完整标注轮次原文的可行性，非准确率上界或盲检索分数。不能据此推断更短的合法片段不可行。
+
+回读 [D](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008) 50条 ACTIVE_COVERAGE 及 [G](https://github.com/agent-memory-lab/agent-memory/actions/runs/51899968835/job/160460932514) 50条 READER_BLIND_VERDICT，逐题核对身份、类别、44/6 与标注数：D 的原始日期可见性缺失恰为 3 题（2 时间、1 知识更新，每题 2 标注仅 1 可见），与 H 汇总相符；D/G 联合分层为：26 初包标注齐（G Direct 12、Guided 11 判 yes），15 标注全可见但初包未齐（均 0，7 多会话、4 时间、2 偏好、1 用户、1 助手），3 标注不可见（均 0）。因此 15 道可见缺证题的完整标注原文在 H 的 1024 cap 下可行；512 下至少 11 道可行（仅聚合下界，不能定位题号）。保持截止时间，不允许读未来材料或把未见证据当成拒答标签。仅后验开发诊断，不用于在线路由。
+
+I 新增隔离 `v8_reader_oracle_qa.py`：评测器只导出固定开发集的44个来源坐标集合（79轮），排除6拒答；独立收集进程只接触坐标计划及盲投影，预先核对 H 的 41 ready / 3 not_visible，严格1024输入、64输出，单 Direct 调用且最多41次；不重复 G Guided 或 BM25。实际 Prompt/Response 摘要及物理回执封存，评分进程再核验坐标、可见性、覆盖、封存与用量，最多41裁判请求。报告41可推理题、44可答题分母及排除原因；不将标注诊断冒充正常盲检索/最终交付/正式QA。新增3个受控测试待 CI。下一步先核对 CI，再按唯一免费工作流和独立评分条件冻结真实 Oracle Direct 诊断；与 G 的同题比较仅作跨轮后验诊断，不声称严格配对因果。同一 Reader/预算强原文混合检索及真实前提语义验证并行推进，256压力档另做片段保真研究。450留出不预测、不评分、不调参；默认策略与冻结 D/F/G/H 不变。
