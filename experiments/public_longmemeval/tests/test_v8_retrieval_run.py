@@ -52,3 +52,39 @@ class TestRetrievalRun(unittest.TestCase):
             run.verify_receipt(seal, "a" * 64, receipt, keys, [])
             ledger.assert_called_once_with(seal)
             coverage.assert_called_once_with(seal, keys, [])
+
+    def test_relational_receipt_isolated_from_k_and_e5(self):
+        keys = {f"case-{i:02}" for i in range(50)}
+        seal = dict(run.k.cohort_pins(1024, False, relational=True),
+                    rows=[dict(case_id=k) for k in sorted(keys)])
+        receipt = run.verification_receipt(seal, "a" * 64, relational=True)
+        self.assertEqual(receipt["schema"], "v8-relational-verified/1")
+        with patch.object(run, "validate_e5") as ledger, patch.object(run, "truth_and_coverage") as coverage:
+            with self.assertRaises(ValueError):
+                run.verify_receipt(seal, "a" * 64, receipt, keys, [])
+            with self.assertRaises(ValueError):
+                run.verify_receipt(seal, "b" * 64, receipt, keys, [], relational=True)
+            coverage.assert_not_called()
+            run.verify_receipt(seal, "a" * 64, receipt, keys, [], relational=True)
+            coverage.assert_called_once_with(seal, keys, [])
+            ledger.assert_not_called()
+
+    def test_relational_score_reports_additions_and_displaced_evidence(self):
+        def arm(packet, cited):
+            return dict(packet_status="ready", ranked=["a", "b"], packet=packet,
+                        proposal=dict(status="hypothesis", private_answer="Rome", cited=cited,
+                                      calls=1, input=100, output=4, ms=10),
+                        retrieval_ms=2, pack_ms=3)
+        bm25 = arm(["a", "b"], ["a"])
+        related = dict(arm(["a", "c"], ["c"]),
+                       delta=dict(added=["c"], displaced=["b"]))
+        seal = dict(rows=[dict(case_id="q", arms=dict(bm25=bm25, relational=related))])
+        truth = {"q":dict(question_id="q", question_type="test", question="Where?", answer="Rome")}
+        report = run.evaluate(seal, truth, {"q":{"c"}}, lambda *a: (True, "valid"),
+                              relational=True)
+        result = run.summarize(report, True, relational=True)
+        self.assertEqual(result["arms"]["relational"]["counts"]["added_hits"], 1)
+        self.assertEqual(result["arms"]["relational"]["counts"]["displaced"], 1)
+        self.assertEqual(result["arms"]["relational"]["counts"]["packed_complete"], 1)
+        self.assertEqual(result["arms"]["relational"]["counts"]["ranked_complete"], 0)
+        self.assertFalse(result["formal_gate"])

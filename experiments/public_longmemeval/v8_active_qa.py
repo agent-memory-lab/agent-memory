@@ -440,7 +440,7 @@ def _completion_receipt(item, inp, out, call_index, observer=None):
 
 
 def load_model(path, *, max_calls=200, receipt_observer=None):
-    if max_calls not in (150, 200, 300):
+    if max_calls not in (100, 150, 200, 300):
         raise ValueError("unsupported Reader allowance")
     import llama_cpp
     if (llama_cpp.__version__ != "0.3.23" or sha(path) != WEIGHTS

@@ -67,12 +67,27 @@ def collect_file(prepared, weights, e5_dir, output, *, limit, max_e5_calls, max_
     return private.write_private(output, seal), seal["usage"], seal["e5"]["usage"]
 
 
-def verify(seal, queries, corpus, count, keys, data):
+def collect_relational_file(prepared, weights, output, *, limit):
+    queries, corpus = qa.dev_inputs(prepared)
+    need(set(queries) == set(corpus) == private.cohort())
+    pins = k.cohort_pins(limit, False, relational=True)
+    output = matched.reserve_output(output, pins=pins)
+    count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=pins["call_limit"])
+    seal = k.collect(queries, corpus, count, predict, physical, None, limit=limit,
+                     relational=True,
+                     progress=lambda n, usage: print("RELATIONAL_FROZEN_CASE", n, usage, flush=True))
+    return private.write_private(output, seal), seal["usage"]
+
+
+def verify(seal, queries, corpus, count, keys, data, *, relational=False):
     """Complete independent preflight before any judge invocation."""
     need(set(queries) == set(corpus) == keys and len(keys) == 50)
     rows = k.validate_seal(seal, queries, corpus, count,
-                           limit=seal["input_limit"], with_rerank=False)
-    validate_e5(seal)
+                           limit=seal["input_limit"], with_rerank=False, relational=relational)
+    if relational:
+        need("e5" not in seal)
+    else:
+        validate_e5(seal)
     return truth_and_coverage(seal, keys, data)
 
 
@@ -101,7 +116,7 @@ def truth_and_coverage(seal, keys, data):
     return truth, required
 
 
-def verification_receipt(seal, prediction_sha):
+def verification_receipt(seal, prediction_sha, *, relational=False):
     """Bind the completed independent replay to a private same-run handoff.
 
     The receipt is an integrity commitment, not a proof against a malicious
@@ -109,22 +124,27 @@ def verification_receipt(seal, prediction_sha):
     """
     import re
     need(type(prediction_sha) is str and re.fullmatch(r"[a-f0-9]{64}", prediction_sha) is not None)
-    pins = k.cohort_pins(seal["input_limit"], False)
+    pins = k.cohort_pins(seal["input_limit"], False, relational=relational)
     need(all(seal.get(f) == v for f, v in pins.items()))
-    return dict(schema="v8-retrieval-verified/1", prediction_sha=prediction_sha,
+    schema = "v8-relational-verified/1" if relational else "v8-retrieval-verified/1"
+    return dict(schema=schema, prediction_sha=prediction_sha,
                 dataset=original.DATASET_SHA256, pins=pins,
                 cohort=[r["case_id"] for r in seal["rows"]])
 
 
-def verify_receipt(seal, prediction_sha, receipt, keys, data):
-    need(receipt == verification_receipt(seal, prediction_sha)
+def verify_receipt(seal, prediction_sha, receipt, keys, data, *, relational=False):
+    need(receipt == verification_receipt(seal, prediction_sha, relational=relational)
          and receipt["cohort"] == sorted(keys))
-    validate_e5(seal)
+    if relational:
+        need("e5" not in seal)
+    else:
+        validate_e5(seal)
     return truth_and_coverage(seal, keys, data)
 
 
-def evaluate(seal, truth, required, judge=None):
+def evaluate(seal, truth, required, judge=None, *, relational=False):
     """Only call after verify. Report source coverage, not entailment."""
+    names = k.RELATED_ARMS if relational else ARMS
     rows = []
     for row in seal["rows"]:
         key, arms = row["case_id"], row["arms"]
@@ -133,7 +153,7 @@ def evaluate(seal, truth, required, judge=None):
         out = dict(case_id=key, category=g["question_type"], abstain=refusal,
                    required=len(ids), arms={})
         cache = {}
-        for name in ARMS:
+        for name in names:
             a = arms[name]
             p = a["proposal"]
             cited = set(p["cited"]) if p else set()
@@ -143,6 +163,11 @@ def evaluate(seal, truth, required, judge=None):
                         retrieval_ms=a["retrieval_ms"], pack_ms=a["pack_ms"],
                         reader_ms=p["ms"] if p else 0,
                         **{m:p[m] if p else 0 for m in matched.METERS})
+            if relational and name == "relational":
+                delta = a["delta"]
+                diag.update(added=len(delta["added"]), displaced=len(delta["displaced"]),
+                            added_hits=len(ids.intersection(delta["added"])),
+                            displaced_hits=len(ids.intersection(delta["displaced"])))
             if judge is not None:
                 verdict = "no_delivery"
                 if p and p["status"] in ("hypothesis", "abstain"):
@@ -164,14 +189,17 @@ def evaluate(seal, truth, required, judge=None):
     return rows
 
 
-def summarize(rows, semantic):
+def summarize(rows, semantic, *, relational=False):
+    names = k.RELATED_ARMS if relational else ARMS
     summary = dict(n=len(rows), answerable=sum(not r["abstain"] for r in rows),
                    formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={})
-    for name in ARMS:
+    for name in names:
         counts = Counter()
         for r in rows:
             a = r["arms"][name]
             counts.update({f:a[f] for f in (*matched.METERS, "ranked_hits", "packed_hits", "cited_hits")})
+            if relational and name == "relational":
+                counts.update({f:a[f] for f in ("added", "displaced", "added_hits", "displaced_hits")})
             for f in ("ranked", "packed", "cited"):
                 counts[f + "_complete"] += int(bool(r["required"]) and a[f + "_hits"] == r["required"])
             counts["packet_" + a["packet_status"]] += 1
@@ -194,7 +222,7 @@ def summarize(rows, semantic):
             stats["tokens_per_yes"] = (counts["input"] + counts["output"]) / yes if yes else None
         summary["arms"][name] = stats
     if semantic:
-        for name in ARMS[1:]:
+        for name in names[1:]:
             for subset, selected in (("all", rows), ("answerable", [r for r in rows if not r["abstain"]])):
                 summary["paired"][name + "_minus_bm25/" + subset] = scoring.compare(
                     [r["arms"][name]["verdict"] for r in selected],
@@ -211,7 +239,12 @@ def main():
     p.add_argument("--limit", type=int, choices=k.BUDGETS, required=True)
     p.add_argument("--max-e5-calls", type=int, required=True)
     p.add_argument("--max-e5-input", type=int, required=True)
+    p = sub.add_parser("collect-relational")
+    for field in ("prepared", "weights", "prediction"):
+        p.add_argument(field, type=Path)
+    p.add_argument("--limit", type=int, choices=k.BUDGETS, required=True)
     p = sub.add_parser("score")
+    p.add_argument("--relational", action="store_true")
     for field in ("prepared", "weights", "prediction", "data"):
         p.add_argument(field, type=Path)
     p.add_argument("digest")
@@ -219,6 +252,7 @@ def main():
     p.add_argument("--judge-weights", type=Path)
     p.add_argument("--receipt", type=Path)
     p = sub.add_parser("judge")
+    p.add_argument("--relational", action="store_true")
     for field in ("prediction", "data", "receipt"):
         p.add_argument(field, type=Path)
     p.add_argument("digest")
@@ -231,32 +265,43 @@ def main():
             args.prepared, args.weights, args.e5_dir, args.prediction, limit=args.limit,
             max_e5_calls=args.max_e5_calls, max_e5_input=args.max_e5_input), flush=True)
         return
+    if args.mode == "collect-relational":
+        print("RELATIONAL_PREDICTIONS", *collect_relational_file(
+            args.prepared, args.weights, args.prediction, limit=args.limit), flush=True)
+        return
+    tag = "RELATIONAL" if args.relational else "RETRIEVAL"
     need((args.upstream is None) == (args.judge_weights is None))
     seal = original._sealed(args.prediction, args.digest)
     data = original._sealed(args.data, original.DATASET_SHA256)
     if args.mode == "judge":
         receipt = original._sealed(args.receipt, args.receipt_digest)
-        truth, required = verify_receipt(seal, args.digest, receipt, private.cohort(), data)
+        truth, required = verify_receipt(seal, args.digest, receipt, private.cohort(), data,
+                                         relational=args.relational)
     else:
         queries, corpus = qa.dev_inputs(args.prepared)
-        count, predict, physical = qa.load_model(args.weights / qa.MODEL, max_calls=150)
-        truth, required = verify(seal, queries, corpus, count, private.cohort(), data)
+        count, predict, physical = qa.load_model(args.weights / qa.MODEL,
+                                                 max_calls=100 if args.relational else 150)
+        truth, required = verify(seal, queries, corpus, count, private.cohort(), data,
+                                 relational=args.relational)
         need(not physical)
         del count, predict
         if args.receipt is not None:
             need(args.upstream is None)
-            print("RETRIEVAL_VERIFICATION", private.write_private(
-                args.receipt, verification_receipt(seal, args.digest)), flush=True)
+            print(tag + "_VERIFICATION", private.write_private(
+                args.receipt, verification_receipt(seal, args.digest,
+                                                   relational=args.relational)), flush=True)
     judge = scoring.pinned_judge(args.upstream, args.judge_weights) if args.upstream is not None else None
-    rows = evaluate(seal, truth, required, judge)
-    result = summarize(rows, judge is not None)
+    rows = evaluate(seal, truth, required, judge, relational=args.relational)
+    result = summarize(rows, judge is not None, relational=args.relational)
     result.update(prediction_sha=args.digest, dataset=original.DATASET_SHA256,
-                  reader_usage=seal["usage"], e5=seal["e5"],
+                  reader_usage=seal["usage"],
                   judge_usage=judge.ledger() if judge else None,
                   latency_scope="logical_standalone_path_not_end_to_end_wall_clock")
+    if not args.relational:
+        result["e5"] = seal["e5"]
     for row in rows:
-        print("RETRIEVAL_VERDICT" if judge else "RETRIEVAL_COVERAGE", json.dumps(row, allow_nan=False), flush=True)
-    print("RETRIEVAL_RESULT" if judge else "RETRIEVAL_CONTROL", json.dumps(result, allow_nan=False), flush=True)
+        print(tag + ("_VERDICT" if judge else "_COVERAGE"), json.dumps(row, allow_nan=False), flush=True)
+    print(tag + ("_RESULT" if judge else "_CONTROL"), json.dumps(result, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":
