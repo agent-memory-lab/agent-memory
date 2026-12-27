@@ -3,8 +3,8 @@ import copy
 import json
 import unittest
 
-from .. import v8_premise_triage as triage
-from .. import v8_shared_shard as shards
+from experiments.public_longmemeval import v8_premise_triage as triage
+from experiments.public_longmemeval import v8_shared_shard as shards
 
 
 class TestPremiseTriage(unittest.TestCase):
