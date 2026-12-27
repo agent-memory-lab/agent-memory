@@ -192,3 +192,77 @@ def strict_diagnostic(row, policy, channel="delivery"):
         return verdict
     expected = "abstain" if row["abstain"] else "hypothesis"
     return "yes" if arm[channel + "_status"] == expected else "no"
+
+def validate_relations(req, report):
+    """N3 opt-in evidence relation review; state is derived, never trusted.
+
+    Review every sent source for each planned premise. Missing is local to
+    this visible evidence, not proof of absence from memory. Relations are
+    model hypotheses; exact spans do not establish semantic truth.
+    """
+    if (type(report) is not dict or set(report) != {"request_sha256", "premises"}
+            or report["request_sha256"] != fingerprint(req)):
+        raise ValueError("relation report binding mismatch")
+    rows = report["premises"]
+    expected = {p["id"] for p in req["premises"]}
+    if (type(rows) is not list or len(rows) != len(expected)
+            or any(type(r) is not dict or set(r) != {"id", "relations"}
+                   or type(r["id"]) is not str for r in rows)
+            or {r["id"] for r in rows} != expected):
+        raise ValueError("incomplete relation report")
+    sources = {r["id"]: r for r in req["sources"]}
+    results, counts = [], dict.fromkeys(STATES, 0)
+    for row in rows:
+        spans = row["relations"]
+        if type(spans) is not list or len(spans) > 24:
+            raise ValueError("invalid relation list")
+        groups = {k: set() for k in ("support", "counter", "irrelevant", "uncertain")}
+        seen = set()
+        for span in spans:
+            if (type(span) is not dict or set(span) !=
+                    {"source", "revision", "start", "end", "quote", "relation"}
+                    or type(span["source"]) is not str
+                    or span["relation"] not in groups):
+                raise ValueError("invalid relation span")
+            source = sources.get(span["source"])
+            a, b = span["start"], span["end"]
+            if (source is None or span["revision"] != source["revision"]
+                    or type(a) is not int or type(b) is not int
+                    or not 0 <= a < b <= len(source["text"])
+                    or span["quote"] != source["text"][a:b]
+                    or not _text(span["quote"], 4096)):
+                raise ValueError("unbound relation span")
+            key = (span["source"], a, b)
+            if key in seen:
+                raise ValueError("duplicate relation span")
+            seen.add(key)
+            groups[span["relation"]].add(span["source"])
+        covered = set().union(*groups.values())
+        if covered != set(sources):
+            raise ValueError("unreviewed sent source")
+        # A counter is not erased by uncertainty or by another support.
+        # No date-order heuristic may resolve an explicit counter.
+        if groups["counter"]:
+            state = "conflict"
+        elif not sources or groups["uncertain"]:
+            state = "unknown"
+        elif groups["support"]:
+            state = "supported"
+        else:
+            state = "missing"
+        counts[state] += 1
+        results.append(dict(id=row["id"], state=state,
+                            relations={k: sorted(v) for k, v in groups.items()},
+                            citation_gap=not groups["support"] <= set(req["cited"])))
+    return dict(request_sha256=fingerprint(req), counts=counts, premises=results,
+                all_planned_supported=counts["supported"] == len(expected),
+                formal_gate=False, entailment_verified=False, delivery_authorized=False)
+
+
+def inspect_relations(policy, query, pool, arm, premises, verifier):
+    """Use the exact original ANSWER input; do not modify the frozen arm."""
+    req = request(policy, query, pool, arm, premises)
+    if req is None:
+        return None
+    wire = json.dumps(req, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    return validate_relations(req, verifier(json.loads(wire)))

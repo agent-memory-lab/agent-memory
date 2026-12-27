@@ -260,3 +260,7 @@ N2 [原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/521
 冻结代码 `b30a6d59475c2d0a6c3856d63d355ee76ac90a9f`，[真实模型日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/52125768270/job/161180827436)。8/8 原生模板预检通过；原始输入235–278、紧凑208–251，modality 原始244/紧凑217（此前2290/2263）。首次8次实际生成，物理1812输入/27输出，均在8调用/8192输入/512输出硬限内；0非法、0错误支持（5个非支持例），状态和见证联合6/8，见证7/8。三项支持3/3，三项冲突2/3，两项缺失1/2；subject_neg 预期missing实际unknown（无见证符合），unresolved 预期conflict实际unknown（缺反证见证）；modality 按原冻结口径missing正确。capability_pass=false、formal_gate=false、entailment_verified=false、delivery_authorized=false、qa_accuracy=null、actual_cost=null。工作流成功仅表示执行完成，不等于能力门通过。零错误支持样本仅5，不能证明开放任务安全或净收益。Qwen 与 Reader 同权重独立请求，非独立模型交叉验证。保留负结果，不重复生成这8例。
 
 N3 研究决策：不直接把 UNKNOWN 当 MISSING 或允许发布，不以盲目增加补查解决状态混淆。把证据关系（支持/反证/无关/无法判定）与搜索认知状态（充分、缺口、未决冲突、不可判定）分开；对实际证据保留支持及反证集合，后续仅在同主体/属性/有效时间/版本且明确更正时消解冲突。无见证的 UNKNOWN 不算解决反证，也不等同事实不存在。优先接入真实问题的独立前提规划与冻结提案的影子核验；避免再做无新增假设的同一受控8例。原生授权终验、原交付、默认策略不变。
+
+### R12-N3a · 证据关系聚合与影子回放（2026-12-28 00:56 CST）
+
+复用 N0/N1 冻结真实 ANSWER 输入，新增 opt-in inspect_relations/validate_relations：每个计划前提必须覆盖所有实际发送来源；逐项绑定原文坐标及版本，保留 support/counter/irrelevant/uncertain 集合，宿主派生状态。任何已报告反证优先保留为 conflict，不能因其他支持或不确定而消失；缺少来源分类拒绝报告，missing 只表示已见证据缺口而非全库不存在。无自动更正消解、无语义证明或交付授权；原有路径不变。新增三项结构回归（反证与支持共存、不确定/缺失和不完整区分、冻结提案回放），待 CI；尚未接入真实模型关系输出或真实计划器，未启动新推理、不动450、学习关闭。下一步优先真实问题计划和关系模型适配、冻结新开发协议并独立评分；不得将本批结构验证算作 QA 收益。

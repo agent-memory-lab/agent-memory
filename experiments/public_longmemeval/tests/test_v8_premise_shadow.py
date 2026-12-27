@@ -128,3 +128,47 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "yes")
         row["arms"]["adaptive"]["delivery_verdict"] = "unresolved"
         self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "unresolved")
+
+    def test_relation_review_retains_counter_with_support_and_uncertainty(self):
+        req = self.req()
+        first = self.report(req)["premises"][0]["spans"][0]
+        text = req["sources"][0]["text"]
+        start = text.index("Bob moved")
+        counter = dict(first, start=start, end=len(text), quote=text[start:],
+                       relation="counter")
+        report = dict(request_sha256=shadow.fingerprint(req), premises=[
+            dict(id="p1", relations=[first, counter])])
+        result = shadow.validate_relations(req, report)
+        self.assertEqual(result["counts"]["conflict"], 1)
+        self.assertEqual(result["premises"][0]["relations"]["counter"], [self.key])
+        self.assertEqual(result["premises"][0]["relations"]["support"], [self.key])
+        self.assertFalse(result["delivery_authorized"])
+        report["premises"][0]["relations"].append(
+            dict(first, start=0, end=5, quote=text[:5], relation="uncertain"))
+        self.assertEqual(shadow.validate_relations(req, report)["counts"]["conflict"], 1)
+
+    def test_relation_review_missing_vs_unknown_and_incomplete(self):
+        req = self.req()
+        span = self.report(req)["premises"][0]["spans"][0]
+        report = dict(request_sha256=shadow.fingerprint(req), premises=[
+            dict(id="p1", relations=[dict(span, relation="irrelevant")])])
+        self.assertEqual(shadow.validate_relations(req, report)["counts"]["missing"], 1)
+        report["premises"][0]["relations"][0]["relation"] = "uncertain"
+        self.assertEqual(shadow.validate_relations(req, report)["counts"]["unknown"], 1)
+        report["premises"][0]["relations"] = []
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            shadow.validate_relations(req, report)
+
+    def test_relation_review_reuses_frozen_arm(self):
+        before = deepcopy(self.arm)
+        def verifier(req):
+            report = self.report(req)
+            row = report["premises"][0]
+            return dict(request_sha256=report["request_sha256"], premises=[
+                dict(id=row["id"], relations=row["spans"])])
+        result = shadow.inspect_relations("adaptive", self.query, self.pool, self.arm,
+                                          self.frozen_plan, verifier)
+        self.assertTrue(result["all_planned_supported"])
+        self.assertFalse(result["entailment_verified"])
+        self.assertFalse(result["delivery_authorized"])
+        self.assertEqual(self.arm, before)
