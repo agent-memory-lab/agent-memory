@@ -64,7 +64,12 @@ def validate_row(row, query=None, pool=None):
         if query is not None:
             require(rec["prompt_sha256"] == sha256(qa.prompt(selection.PLAN, query, ()).encode()).hexdigest())
     if plan is not None:
-        require(digest_ok(plan["plan_sha256"]))
+        require(type(plan) is dict and set(plan) == {"schema", "query_sha256", "premises", "plan_sha256"}
+                and plan["schema"] == "v8-premise-plan/1" and digest_ok(plan["query_sha256"])
+                and digest_ok(plan["plan_sha256"])
+                and plan["plan_sha256"] == shadow.fingerprint({k: plan[k] for k in
+                    ("schema", "query_sha256", "premises")}))
+        shadow.validate_plan(plan["premises"])
         if query is not None:
             shadow.bound_plan(query["question"], query["question_date"], plan)
     for name in ARMS:
@@ -105,7 +110,7 @@ def validate_seal(seal, journal, cohort, shard):
     require = matched.require
     selected = shards.partition(cohort, shard)
     require(all(seal.get(k) == v for k, v in PINS.items())
-            and seal["shard"] == shard and seal["cohort_sha"] == shards.cohort_digest(cohort)
+            and type(seal["shard"]) is int and seal["shard"] == shard and seal["cohort_sha"] == shards.cohort_digest(cohort)
             and tuple(row["case_id"] for row in seal["rows"]) == selected
             and tuple(row["case_id"] for row in journal) == selected)
     total = Counter()
