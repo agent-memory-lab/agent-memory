@@ -18,6 +18,12 @@ PLAN = ("List distinct facts needed to answer the question, not answers. "
         "Use - if no extra condition. No numbering, no commentary.")
 
 
+COMPACT_PLAN = ("Needed facts only. Lines: subject|fact or event|condition. "
+                "Omit the last field only if no extra condition. "
+                "= repeats the preceding subject only. Keep each operand, "
+                "time, negation and exception. No answers or commentary.")
+
+
 def parse_plan(raw):
     if type(raw) is not str or qa.CONTROL.search(raw):
         raise ValueError("invalid planner output")
@@ -30,10 +36,45 @@ def parse_plan(raw):
     return shadow.validate_plan(rows)
 
 
-def question_plan(query, count, predict):
+def parse_compact_plan(raw):
+    """Expand explicit subject reuse; never inherit a previous qualifier.
+
+    Omitting a condition means no extra condition in this hypothesis, not
+    proof that the question has none. Do not repair malformed rows.
+    """
+    if type(raw) is not str or qa.CONTROL.search(raw):
+        raise ValueError("invalid compact planner output")
+    rows, previous = [], None
+    for line in raw.strip().splitlines():
+        fields = [x.strip() for x in line.split("|")]
+        if len(fields) not in (2, 3) or not all(fields):
+            raise ValueError("invalid compact planner line")
+        subject, attribute = fields[:2]
+        if subject == "=":
+            if previous is None:
+                raise ValueError("compact subject reuse without antecedent")
+            subject = previous
+        if subject == "-" or attribute in ("=", "-"):
+            raise ValueError("missing compact subject or fact")
+        qualifiers = fields[2] if len(fields) == 3 else "-"
+        if qualifiers == "=":
+            raise ValueError("compact qualifier inheritance is forbidden")
+        rows.append(dict(zip(shadow.FIELDS,
+                             (f"p{len(rows)+1}", subject, attribute, qualifiers),
+                             strict=True)))
+        previous = subject
+    return shadow.validate_plan(rows)
+
+
+def question_plan(query, count, predict, *, planner_format="legacy"):
     """Question/date only. Malformed or truncated output is not a valid plan."""
     started = perf_counter()
-    prompt = qa.prompt(PLAN, query, ())
+    formats = {"legacy": (PLAN, parse_plan),
+               "compact": (COMPACT_PLAN, parse_compact_plan)}
+    if planner_format not in formats:
+        raise ValueError("unknown planner format")
+    instruction, parser = formats[planner_format]
+    prompt = qa.prompt(instruction, query, ())
     n = count(prompt)
     if type(n) is not int or not 0 < n <= qa.INPUT:
         return None, dict(calls=0, input=0, output=0, status="over_budget",
@@ -46,7 +87,7 @@ def question_plan(query, count, predict):
     try:
         # The pinned adapter maps non-stop output to INVALID.
         plan = shadow.plan(query["question"], query["question_date"],
-                           lambda _: parse_plan(raw))
+                           lambda _: parser(raw))
     except ValueError:
         pass
     return plan, dict(calls=1, input=inp, output=out,
@@ -85,14 +126,15 @@ def premise_order(query, pool, plan):
     return tuple(order)
 
 
-async def run_pair(query, pool, count, predict, *, guided_first=False, freeze_plan=None):
+async def run_pair(query, pool, count, predict, *, guided_first=False, freeze_plan=None,
+                   planner_format="legacy"):
     """One shared plan plus at most two guarded raw Reader calls.
 
     Both logical arms include planner usage. For identical packed evidence,
     share one physical Reader result and explicitly mark the shared timing.
     Keep raw proposals private; this is not calibrated evaluation.
     """
-    plan, receipt = question_plan(query, count, predict)
+    plan, receipt = question_plan(query, count, predict, planner_format=planner_format)
     if freeze_plan is not None:
         freeze_plan(deepcopy(plan), deepcopy(receipt))
     started = perf_counter()

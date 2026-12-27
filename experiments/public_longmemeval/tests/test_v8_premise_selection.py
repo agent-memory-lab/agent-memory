@@ -37,6 +37,63 @@ class TestPremiseSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical receipt"):
             selection.question_plan(self.query, lambda _: 10, lambda _: (self.raw, 9, 1))
 
+    def test_compact_plan_expands_only_explicit_subject_reuse(self):
+        raw = "Alice|arrival|before date\n=|departure\nBob|arrival|after date"
+        expanded = ("Alice|arrival|before date\nAlice|departure|-"
+                    "\nBob|arrival|after date")
+        self.assertEqual(selection.parse_compact_plan(raw),
+                         selection.parse_plan(expanded))
+        for bad in ("=|arrival", "Alice|", "Alice|arrival|", "Alice|arrival|=",
+                    "Alice|arrival|before|after", "Alice|-", "-|arrival",
+                    "Alice|arrival\n\nBob|arrival", "INVALID"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    selection.parse_compact_plan(bad)
+
+    def test_compact_plan_opt_in_keeps_budget_and_binding(self):
+        seen = []
+        raw = "Alice|arrival|before date\n=|departure"
+        def predict(prompt):
+            seen.append(prompt)
+            return raw, 10, 5
+        plan, receipt = selection.question_plan(self.query, lambda _: 10,
+                                                predict, planner_format="compact")
+        self.assertEqual(len(shadow.bound_plan(self.query["question"],
+                                               self.query["question_date"], plan)), 2)
+        self.assertIn(selection.COMPACT_PLAN, seen[0])
+        self.assertNotIn("case_id", seen[0])
+        self.assertEqual((receipt["calls"], receipt["input"], receipt["output"]), (1, 10, 5))
+        legacy, _ = selection.question_plan(self.query, lambda _: 10, predict)
+        self.assertIsNone(legacy)
+        self.assertIn(selection.PLAN, seen[1])
+        invalid, rec = selection.question_plan(
+            self.query, lambda _: 10, lambda _: ("INVALID", 10, selection.qa.OUTPUT),
+            planner_format="compact")
+        self.assertIsNone(invalid)
+        self.assertEqual(rec["status"], "invalid")
+        with self.assertRaises(ValueError):
+            selection.question_plan(self.query, lambda _: 10,
+                                    lambda _: (raw, 10, selection.qa.OUTPUT + 1),
+                                    planner_format="compact")
+
+    def test_compact_pair_invalid_falls_back_without_retry(self):
+        fake = dict(calls=1, input=100, output=8, status="hypothesis")
+        seen = []
+        def predict(prompt):
+            seen.append(prompt)
+            return "=|arrival", 10, 5
+        with patch.object(selection.qa, "bm25", return_value=["a"]), \
+             patch.object(selection.qa, "pack", return_value=("a",)), \
+             patch.object(selection.qa, "run_arm", new_callable=AsyncMock, return_value=fake) as run:
+            result = asyncio.run(selection.run_pair(
+                self.query, self.pool, lambda _: 10, predict, planner_format="compact"))
+            self.assertEqual(len(seen), 1)
+            self.assertIsNone(result["plan"])
+            self.assertEqual(run.await_count, 1)
+            self.assertTrue(result["shared_reader"])
+            self.assertEqual(result["physical"], dict(calls=2, input=110, output=13))
+            self.assertFalse(result["delivery_authorized"])
+
     def test_premise_rank_interleaves_and_rejects_drift(self):
         plan = shadow.plan(self.query["question"], self.query["question_date"],
                            lambda _: selection.parse_plan(self.raw))
