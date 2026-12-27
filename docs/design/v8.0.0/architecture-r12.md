@@ -203,3 +203,26 @@ R12-L 接线续批：10e58f3e 的 [Ubuntu 专项回归](https://github.com/agent
 回读 D [原始作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)、F [原始作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51854466814/job/160314727028) 和 I [Oracle 诊断](https://github.com/agent-memory-lab/agent-memory/actions/runs/51919044517/job/160521670415)。D 50 COVERAGE/50 VERDICT 唯一且同集合、CONTROL/RESULT 预测 SHA 一致；F 50覆盖/50判分去判分字段逐题一致，D/F同50题，I同44可答题。D 首包标注齐26题中，missing 14、conflict 4、unknown 8，sufficient 0；18次补查无新增标注命中，紧凑BM25 12判对、主动2判对。首包未齐18题中 missing 16、unknown 2；16次补查5题新增标注、3题补齐，BM25 0判对、主动1判对；I同18题有15可见可行，其中6判对（跨轮后验，不是因果消融）。D 10道可答评估无效题中，紧凑BM25 5判对且主动全未交付；11道 unsupported（8首包标注齐、3不齐）被新引用守卫阻断。日志无被阻断的原始答案，不能认定守卫误杀或把标注齐当作语义充分；F 在D的14道首包齐且missing题中7次补查、3判对，4道conflict中4次补查、0判对，提示须隔离评估、补查和交付门本身的影响。不得据后验题号路由。
 
 本批复用 EvidenceResearchLoop、现有 review_only / fixed_probe / adaptive 三策略及 shared.run_case，不改变 Reader、首包、语法、生产默认与旧封存。新增独立 shared-shard/1 schema 和25+25固定盲分片（按完整开发ID字典序交错，非按题型/标签，两个分片都校验完整开发清单摘要）。每题精确首轮 REVIEW 仅一次物理调用，三臂各自继续真实读取和终验、答案不复用；最多100物理Reader、150逻辑调用/分片，固定1024输入/64输出每次，独立裁判请求≤75/分片；合计200物理Reader、300逻辑调用、150裁判请求。每个分片独立私有封存、独立覆盖重放和评分，禁止上传预测/数据/模型/缓存；只输出匿名逐题指标和摘要；必须两片完整、无重叠、覆盖/判分逐题相等、总账和全50开发身份一致后方可汇总。共享实际耗时不能冒充独立部署P95。复用同题答案判分去重，旧 scorer 默认150上限不变，本分片硬限75。新增4项专项回归及一次性公开免费标准Ubuntu矩阵工作流，每片先过专项、固定裁判、资源和唯一运行身份预检；每片300分钟，不自动重试、无付费API、不动450、不启用学习。代码和真实运行均待当前CI核验；该实验只能隔离现有主动决策增益，尚不证明前提语义支持。真实结果出来后同时比较proposal和原交付守卫，优先把跨主体/时间/反证的前提级语义核验接入真实路径。正式门关闭，累计货币账本未核实。
+
+
+### R12-E · 完整匹配实验结果与后续决策（2026-12-27 17:55 CST）
+
+冻结代码 `5b802af2a9aefc1744c2e47ee9cecc8731560173`，[run 52072624528](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528)，[shard0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693426)、[shard1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693084) 均成功。逐片25 COVERAGE/25 VERDICT 唯一且去判分字段逐题一致，跨片50个唯一ID，44可答/6拒答/79标注轮次。两片 CONTROL/RESULT 的 cohort、dataset、prediction SHA 和 Reader 账本一致；cohort aec4e12fea6ccd39698410906912c635e018f9e78e7a736c624d144ad447696e；prediction 0=90df5a0a8c86fffee34d54f8bfa3044d03866a1f1531cfcdd5facabea510151f，1=bf946f5c7d30bd6bf33e0b6015247f7274e40f1661b41865a6ed7e2c8354863a。仅脱敏日志诊断，不可重建私有原文/答案；formal_gate=false、qa_accuracy=null、actual_cost=null。
+
+| 诊断指标 | review_only | fixed_probe | adaptive |
+|---|---:|---:|---:|
+| 提案 yes /50 | 17 | 17 | 17 |
+| 交付 yes /50 | 12 | 5 | 7 |
+| 可答交付 yes /44 | 7 | 1 | 3 |
+| 拒答题交付为 abstain 且 yes /6 | 5 | 3 | 4 |
+| 拒答题交付 hypothesis /6 | 0 | 2 | 1 |
+| 可答题交付 abstain /44 | 11 | 9 | 10 |
+| 判对提案未交付为 yes /50 | 5 | 12 | 10 |
+| 初始/最终整题标注齐 /44 | 26/26 | 26/29 | 26/29 |
+| 判对且交付标注引用齐 /44 | 6 | 1 | 2 |
+| 补查次数 | 0 | 39 | 39 |
+| 逻辑 Reader token（含共享评估） | 65419 | 80537 | 80755 |
+
+注意 fixed 有一道拒答题 hypothesis 获裁判 yes；不得把它计为正确拒答，须校准裁判，不能直接把 yes 当可信交付。按题配对重采样（20000次，固定LCG种子123456，探索性，非独立留出/对话级正式验收）：fixed vs review 1修8退，-14pp，95%区间[-26,-4]；adaptive vs fixed 3修1退，+4pp，[-4,+12]；adaptive vs review 1修6退，-10pp，[-20,0]。三臂提案 yes 均17，不能以补查次数或覆盖增益代替真实效果。共享评估 missing35/conflict4/unknown11/sufficient0；11题review_invalid三臂各5判对提案被阻断。adaptive unsupported13中4判对，4题初始、最终、提案引用标注均齐；另1 unverified_conflict 判对。不能推断这些均语义充分。adaptive 新齐3题仅1交付yes。实际物理 Reader 200调用/156444输入/2537输出，逻辑300调用/222506输入/4205输出；独立裁判82调用/20199输入/3742输出。共享执行路径延迟非独立部署P95；累计账本未核实，不增加付费调用。
+
+决策：E 保留为完整负结果，不重启、不默认启用；下一步优先独立语义影子核验：固定盲原文与提案、以任务限定和原文坐标绑定主体/属性/事件/时间/版本，明确支持/缺失/冲突/未知，核验反证与联合充分性，验证正确和错误提案均覆盖，禁止将标注引用齐、答案yes或新增引用直接当语义支持。既有交付守卫、原生授权与撤权终验不变；影子核验不发布答案、不依据题号或金标路由。由于既有作业未上传私有预测，若需实际语义复核必须先冻结新的有界开发实验、核验资源及数据隔离，避免重复同一批推理；优先可复用合法留存材料，缺失则显式登记。对比独立核验与原门的错误阻断、错误接受及全物理用量，未校准只报诊断。阶段01独立故障域待验、03增量经济性待验、04学习关闭；450留出不预测不判分，23:59节点不关闭。最新源码CI 23/24（macOS Python3.14 定向复测取消且日志404），Core/PG及双架构容器通过；无根因证据不盲目复跑，草稿不合并。
