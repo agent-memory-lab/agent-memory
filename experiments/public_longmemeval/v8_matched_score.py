@@ -17,14 +17,16 @@ JUDGE_LIMIT = 50 * len(matched.POLICIES)
 
 class JudgeMeter:
     """Lazy adapter; initialize only after evaluate validates all inputs."""
-    def __init__(self, factory):
+    def __init__(self, factory, *, limit=JUDGE_LIMIT):
+        matched.require(type(limit) is int and 1 <= limit <= JUDGE_LIMIT)
+        self.limit = limit
         self.factory = factory
         self.classify = None
         self.usage = Counter()
         self.requested = 0
 
     def __call__(self, row, axis):
-        if self.requested >= JUDGE_LIMIT:
+        if self.requested >= self.limit:
             raise ValueError("calibration allowance exceeded")
         if self.classify is None:
             self.classify, self.usage = self.factory()
@@ -35,12 +37,12 @@ class JudgeMeter:
         calls, inp, out = (self.usage.get(k, 0) for k in matched.METERS)
         matched.require(set(self.usage) <= set(matched.METERS)
                         and all(type(n) is int for n in (calls, inp, out))
-                        and 0 <= calls <= self.requested <= JUDGE_LIMIT
+                        and 0 <= calls <= self.requested <= self.limit
                         and calls <= inp <= 768 * calls and 0 <= out <= 256 * calls)
         return dict(requested=self.requested, calls=calls, input=inp, output=out)
 
 
-def pinned_judge(upstream, weights):
+def pinned_judge(upstream, weights, *, limit=JUDGE_LIMIT):
     """Reuse the original pinned local judge in the separate judge workspace.
 
     The caller must assemble the same pinned adapter dependencies as R12-D.
@@ -50,9 +52,9 @@ def pinned_judge(upstream, weights):
         from . import v8_gpt_oss_obligation_judge as runner
         from . import v8_gpt_oss_official_probe as rubric
         official = rubric.load_prompt(upstream)
-        return runner.open_classifier(weights, JUDGE_LIMIT,
+        return runner.open_classifier(weights, limit,
             lambda row, axis: rubric.build_payload(official, row, axis), case_sensitive=False)
-    return JudgeMeter(factory)
+    return JudgeMeter(factory, limit=limit)
 
 
 def score_case(arms, gold, classify):
@@ -99,6 +101,28 @@ def compare(candidate, baseline):
                 full_delta_bounds_pp=[100 * lower / n, 100 * upper / n])
 
 
+def diagnose_case(row, gold, required, classify=None):
+    """Emit only anonymous measurements for a previously validated prediction."""
+    key, arms = row["case_id"], row["arms"]
+    item = dict(case_id=key, category=gold["question_type"],
+                abstain="_abs" in gold["question_id"], required=len(required), arms={})
+    verdicts = score_case(arms, gold, classify) if classify else None
+    for policy, arm in arms.items():
+        diag = {k: arm[k] for k in (*matched.METERS, "ms", "retrieval_ms", "probes", "state", "recovery")}
+        diag["stop"] = arm["stop"] if arm["stop"] in original.STOPS else "other"
+        for field in ("initial", "sent", "cited"):
+            diag[field + "_complete"] = int(bool(required) and required <= set(arm[field]))
+        for channel in CHANNELS:
+            value = arm["proposal"] if channel == "proposal" else arm
+            diag[channel + "_status"] = value["status"] if value else "absent"
+            diag[channel + "_cited_complete"] = int(bool(value and required)
+                                                   and required <= set(value["cited"]))
+            if verdicts:
+                diag[channel + "_verdict"] = verdicts[policy][channel]
+        item["arms"][policy] = diag
+    return item
+
+
 def evaluate(prediction, digest, cohort, data, classify=None, *, shared_review=False):
     source = shared if shared_review else matched
     seal = source.read_seal(prediction, digest, cohort)
@@ -123,23 +147,7 @@ def evaluate(prediction, digest, cohort, data, classify=None, *, shared_review=F
     for row in seal["rows"]:
         key, arms = row["case_id"], row["arms"]
         gold = truth[key]
-        item = dict(case_id=key, category=gold["question_type"],
-                    abstain="_abs" in gold["question_id"], required=len(required[key]), arms={})
-        verdicts = score_case(arms, gold, classify) if classify else None
-        for policy, arm in arms.items():
-            diag = {k: arm[k] for k in (*matched.METERS, "ms", "retrieval_ms", "probes", "state", "recovery")}
-            diag["stop"] = arm["stop"] if arm["stop"] in original.STOPS else "other"
-            for field in ("initial", "sent", "cited"):
-                diag[field + "_complete"] = int(bool(required[key]) and required[key] <= set(arm[field]))
-            for channel in CHANNELS:
-                value = arm["proposal"] if channel == "proposal" else arm
-                diag[channel + "_status"] = value["status"] if value else "absent"
-                diag[channel + "_cited_complete"] = int(bool(value and required[key])
-                                                       and required[key] <= set(value["cited"]))
-                if verdicts:
-                    diag[channel + "_verdict"] = verdicts[policy][channel]
-            item["arms"][policy] = diag
-        rows.append(item)
+        rows.append(diagnose_case(row, gold, required[key], classify))
     return rows, seal["usage"]
 
 
