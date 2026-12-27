@@ -331,3 +331,10 @@ N2 [原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/521
 ### R12-N2c · 修复证据容器形状（2026-12-27 22:50 CST）
 
 [N2b 原始日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/52118945032/job/161159070683)：4项合同测试和权重校验通过；7个案例原始输入235–278、紧凑输入208–251，均合规；modality 原始2290、紧凑2263，超过1024输入和2048上下文，整批预检退出，0次实际生成。源码确认第8例单字符串括号缺尾逗号，request 将字符串逐字符枚举为来源；不是模型语义失败。补单元素 tuple 尾逗号、入口强制非空文本 tuple、八例来源基数及原文逐项回归、非法标量/空值反例。保持同一原文、标签、紧凑提示、权重和预算；N2c 独立一次性免费标准 runner，仅从本次已核验父SHA触发，首次8次真实生成仍以全预检通过为前提，不重跑已完成推理，不动450留出、不增加付费调用、学习关闭。实际语义结果、独立计划器及真实QA仍待验；第8例标签歧义保持原冻结口径，另报错误支持。旧生产交付和授权不变。
+
+
+### R12-N2c · 首次真实语义核验结果与 N3 决策（2026-12-27 23:52 CST）
+
+冻结代码 `b30a6d59475c2d0a6c3856d63d355ee76ac90a9f`，[真实模型日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/52125768270/job/161180827436)。8/8 原生模板预检通过；原始输入235–278、紧凑208–251，modality 原始244/紧凑217（此前2290/2263）。首次8次实际生成，物理1812输入/27输出，均在8调用/8192输入/512输出硬限内；0非法、0错误支持（5个非支持例），状态和见证联合6/8，见证7/8。三项支持3/3，三项冲突2/3，两项缺失1/2；subject_neg 预期missing实际unknown（无见证符合），unresolved 预期conflict实际unknown（缺反证见证）；modality 按原冻结口径missing正确。capability_pass=false、formal_gate=false、entailment_verified=false、delivery_authorized=false、qa_accuracy=null、actual_cost=null。工作流成功仅表示执行完成，不等于能力门通过。零错误支持样本仅5，不能证明开放任务安全或净收益。Qwen 与 Reader 同权重独立请求，非独立模型交叉验证。保留负结果，不重复生成这8例。
+
+本轮已完成 N2c 实际运行及负结果复核；无新增算法代码、无新付费推理、450留出未访问。N2c [CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52125775038) 20/24成功（Core、Postgres Live、三系统 public-longmemeval-offline 通过），4项 macOS 取消且步骤为空/日志404，未证明代码失败；[容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52125775145) 两架构通过，发布步骤按PR跳过。旧N2b CI23/24，旧取消不复跑。阶段01独立故障域待验、02真实开放QA及校准待验、03增量经济性与主动策略净收益待验、04学习关闭。E严格状态历史12/4/7 /50，不作为新分数。同条件BM25、正式SOTA及累计货币账本待验；#82草稿，不合并。23:59为冲刺节点，不是关闭条件。
