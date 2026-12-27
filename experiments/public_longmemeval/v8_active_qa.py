@@ -293,7 +293,7 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None, ans
             raw, inp, out = predict(text)
             output["dispatches"].append(dict(stage=purpose, input=inp, output=out,
                                              ms=round(1000 * (perf_counter() - dispatch), 3)))
-            if matched_policy is not None or answer_first:
+            if matched_policy is not None or answer_first or initial_order is not None:
                 # Bind the actual rendered request, not just its token length.
                 # This digest stays in the private matched prediction seal.
                 output["dispatches"][-1]["prompt_sha256"] = sha256(text.encode()).hexdigest()

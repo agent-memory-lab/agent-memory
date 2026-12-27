@@ -85,7 +85,7 @@ def premise_order(query, pool, plan):
     return tuple(order)
 
 
-async def run_pair(query, pool, count, predict, *, guided_first=False):
+async def run_pair(query, pool, count, predict, *, guided_first=False, freeze_plan=None):
     """One shared plan plus at most two guarded raw Reader calls.
 
     Both logical arms include planner usage. For identical packed evidence,
@@ -93,6 +93,8 @@ async def run_pair(query, pool, count, predict, *, guided_first=False):
     Keep raw proposals private; this is not calibrated evaluation.
     """
     plan, receipt = question_plan(query, count, predict)
+    if freeze_plan is not None:
+        freeze_plan(deepcopy(plan), deepcopy(receipt))
     started = perf_counter()
     baseline = tuple(qa.bm25(query["question"], list(pool.values()), 64))
     guided = premise_order(query, pool, plan)
