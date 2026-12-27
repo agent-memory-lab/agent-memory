@@ -53,13 +53,16 @@ def authored_cases():
          ("Alice lives in Kyoto.", "Alice lives in Paris. Neither report is confirmed."),
          "conflict", ("2",)),
         ("modality", "Where did Alice move?", "Alice", "actual destination", "Kyoto",
-         ("Alice is considering moving to Kyoto, but no move has occurred."),
+         ("Alice is considering moving to Kyoto, but no move has occurred.",),
          "missing", ()),
     )
 
 
 def request(case):
     _, question, subject, attr, answer, texts, _, _ = case
+    if type(texts) is not tuple or not texts or any(
+            type(body) is not str or not body.strip() for body in texts):
+        raise ValueError("authored evidence must be a nonempty tuple of nonblank source texts")
     p = shadow.plan(question, DATE, lambda _: [
         dict(id="p1", subject=subject, attribute=attr, qualifiers="as of question date")])
     sources = []

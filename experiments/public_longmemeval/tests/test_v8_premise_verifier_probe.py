@@ -18,6 +18,20 @@ class TestVerifierProbe(unittest.TestCase):
         self.assertEqual(a["answer"], b["answer"])
         self.assertNotEqual(a["sources"], b["sources"])
 
+    def test_source_cardinality_and_reject_scalar_evidence(self):
+        cases = probe.authored_cases()
+        for case, count in zip(cases, (1, 1, 1, 1, 2, 2, 2, 1), strict=True):
+            with self.subTest(case=case[0]):
+                req = probe.request(case)
+                self.assertEqual(len(req["sources"]), count)
+                self.assertEqual([s["text"] for s in req["sources"]],
+                                 ["user: " + body for body in case[5]])
+        for malformed in ("one source", (), ("",), (None,), ["one source"]):
+            case = list(cases[0])
+            case[5] = malformed
+            with self.subTest(malformed=malformed), self.assertRaisesRegex(ValueError, "authored evidence"):
+                probe.request(case)
+
     def test_bound_witness_and_no_authority(self):
         req = probe.request(probe.authored_cases()[0])
         state, cited, report = probe.parse(req, "SUPPORTED|1")
