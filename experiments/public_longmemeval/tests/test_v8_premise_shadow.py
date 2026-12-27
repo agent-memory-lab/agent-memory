@@ -1,0 +1,112 @@
+"""Offline structural tests for R12 shadow input and refusal diagnostics."""
+from copy import deepcopy
+from hashlib import sha256
+import unittest
+
+from experiments.public_longmemeval import v8_premise_shadow as shadow
+from experiments.public_longmemeval import v8_active_qa as qa
+from experiments.public_longmemeval.public_retrieval import BlindSession
+from experiments.public_longmemeval.tests.test_v8_matched_qa import seal_fixture
+
+
+class TestShadow(unittest.TestCase):
+    def setUp(self):
+        seal, _, _ = seal_fixture()
+        self.arm = seal["rows"][0]["arms"]["adaptive"]
+        self.key = self.arm["sent"][0]
+        self.query = dict(question="Where did Alice move?", question_date="2026-01-03T00:00:00+00:00")
+        self.pool = {self.key: BlindSession(self.key, "2026-01-02T00:00:00+00:00",
+                                          "user: Alice moved to Kyoto. Bob moved to Paris.")}
+        self.arm["dispatches"][-1]["prompt_sha256"] = sha256(
+            qa.prompt(qa.ANSWER, self.query, list(self.pool.values())).encode()).hexdigest()
+        self.premises = [dict(id="p1", subject="Alice", attribute="destination",
+                              qualifiers="move before question date")]
+
+    def req(self):
+        return shadow.request("adaptive", self.query, self.pool, self.arm, self.premises)
+
+    def report(self, req, state="supported", relation="support"):
+        s = req["sources"][0]
+        q = "Alice moved to Kyoto."
+        a = s["text"].index(q)
+        return dict(request_sha256=shadow.fingerprint(req), premises=[
+            dict(id="p1", state=state, spans=[dict(source=s["id"], revision=s["revision"],
+                 start=a, end=a+len(q), quote=q, relation=relation)])])
+
+    def test_question_only_planner(self):
+        seen = []
+        def planner(q):
+            seen.append(q)
+            return self.premises
+        self.assertEqual(shadow.plan(self.query["question"], self.query["question_date"],
+                                     planner), self.premises)
+        self.assertEqual(seen, [dict(question=self.query["question"], date=self.query["question_date"])])
+
+    def test_shadow_never_authorizes(self):
+        before = deepcopy(self.arm)
+        result = shadow.inspect_arm("adaptive", self.query, self.pool, self.arm,
+                                    self.premises, self.report)
+        self.assertTrue(result["all_planned_supported"])
+        self.assertFalse(result["delivery_authorized"])
+        self.assertFalse(result["entailment_verified"])
+        self.assertEqual(before, self.arm)
+        self.assertNotIn("policy", self.req())
+        self.assertNotIn("stop", self.req())
+
+    def test_stale_source_and_wrong_receipt(self):
+        req = self.req()
+        report = self.report(req)
+        for key, value in (("revision", "0"*64), ("start", 0), ("source", "outside")):
+            bad = deepcopy(report)
+            bad["premises"][0]["spans"][0][key] = value
+            with self.assertRaises(ValueError):
+                shadow.validate_report(req, bad)
+        bad = deepcopy(report)
+        bad["request_sha256"] = "0"*64
+        with self.assertRaises(ValueError):
+            shadow.validate_report(req, bad)
+        self.pool[self.key] = BlindSession(self.key, "2026-01-02T00:00:00+00:00",
+                                          "user: Bob moved to Kyoto.")
+        with self.assertRaisesRegex(ValueError, "shadow prompt drift"):
+            self.req()
+
+    def test_missing_premise_and_unresolved_conflict(self):
+        req = self.req()
+        report = self.report(req)
+        report["premises"] = []
+        with self.assertRaises(ValueError):
+            shadow.validate_report(req, report)
+        with self.assertRaises(ValueError):
+            shadow.validate_report(req, self.report(req, relation="counter"))
+        result = shadow.validate_report(req, self.report(req, "conflict", "counter"))
+        self.assertEqual(result["counts"]["conflict"], 1)
+        self.assertFalse(result["all_planned_supported"])
+
+    def test_cross_subject_not_promoted_by_matching_span(self):
+        req = self.req()
+        report = self.report(req)
+        s = req["sources"][0]
+        q = "Bob moved to Paris."
+        a = s["text"].index(q)
+        row = report["premises"][0]
+        # Independent verifier sees a matching destination attribute but wrong
+        # subject and reports missing, rather than a support proof.
+        row.update(state="missing", spans=[])
+        result = shadow.validate_report(req, report)
+        self.assertFalse(result["all_planned_supported"])
+        self.assertFalse(result["delivery_authorized"])
+        # Exact coordinates alone do not prove identity or entailment.
+        row.update(state="supported", spans=[dict(source=s["id"], revision=s["revision"],
+                   start=a, end=a+len(q), quote=q, relation="support")])
+        result = shadow.validate_report(req, report)
+        self.assertFalse(result["entailment_verified"])
+        self.assertFalse(result["delivery_authorized"])
+
+    def test_refusal_status_separate_from_judge(self):
+        row = dict(abstain=True, arms={"adaptive": dict(delivery_status="hypothesis",
+                                                        delivery_verdict="yes")})
+        self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "no")
+        row["arms"]["adaptive"]["delivery_status"] = "abstain"
+        self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "yes")
+        row["arms"]["adaptive"]["delivery_verdict"] = "unresolved"
+        self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "unresolved")
