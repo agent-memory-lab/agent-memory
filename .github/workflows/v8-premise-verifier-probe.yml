@@ -1,4 +1,4 @@
-name: V8 R12-N2 pinned premise verifier capability probe
+name: V8 R12-N2b pinned premise verifier capability probe
 on:
   push:
     branches: [codex/v8-r12-active-qa]
@@ -7,12 +7,12 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: v8-r12-n2-premise-verifier-once-20261227
+  group: v8-r12-n2b-premise-verifier-once-20261227
   cancel-in-progress: false
 jobs:
   diagnostic:
     # One authorized ref transition, no manual/retry or paid runner.
-    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'c670078ced42936b602af0fee27ab3277e118349'
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '635219fbd63a539fcce5ed520c3359dcf357f8a3'
     runs-on: ubuntu-latest
     timeout-minutes: 80
     env:
@@ -65,7 +65,7 @@ jobs:
           echo "$rev" > "$dir/revision"
           curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
           echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
-      - name: Verify native template and run eight bounded premise checks
+      - name: Measure original and compact prompt budgets, then run fixed compact checks
         run: |
           set -euo pipefail
           python -m experiments.public_longmemeval.v8_premise_verifier_probe "$RUNNER_TEMP/qwen35/Qwen3.5-9B-Q4_K_M.gguf"

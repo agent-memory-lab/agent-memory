@@ -35,6 +35,26 @@ class TestVerifierProbe(unittest.TestCase):
         self.assertFalse(probe.parse(req, "MISSING|-")[2]["all_planned_supported"])
         self.assertFalse(probe.parse(req, "UNKNOWN|-")[2]["all_planned_supported"])
 
+    def test_preflight_reports_all_cases_and_keeps_evidence(self):
+        cases = probe.authored_cases()
+        for case in cases:
+            req = probe.request(case)
+            self.assertEqual(probe.messages(req)[1], probe.messages(req, compact=True)[1])
+        def render(msg, thinking):
+            self.assertFalse(thinking)
+            return msg[0]["content"] + msg[1]["content"] + probe.mode.CLOSED
+        rows = []
+        plans = probe.preflight(cases, render, lambda _: [1] * 100, rows.append)
+        self.assertEqual(len(plans), len(cases))
+        self.assertEqual(len(rows), len(cases))
+        self.assertTrue(all(r["fits"] for r in rows))
+        self.assertTrue(all(r["original_prompt_sha256"] != r["compact_prompt_sha256"] for r in rows))
+        rows.clear()
+        with self.assertRaisesRegex(ValueError, "compact verifier prompt budget"):
+            probe.preflight(cases, render, lambda _: [1] * (probe.qa.INPUT + 1), rows.append)
+        self.assertEqual(len(rows), len(cases))
+        self.assertTrue(all(not r["fits"] for r in rows))
+
 
 if __name__ == "__main__":
     unittest.main()
