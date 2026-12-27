@@ -21,9 +21,11 @@ class TestShadow(unittest.TestCase):
             qa.prompt(qa.ANSWER, self.query, list(self.pool.values())).encode()).hexdigest()
         self.premises = [dict(id="p1", subject="Alice", attribute="destination",
                               qualifiers="move before question date")]
+        self.frozen_plan = shadow.plan(self.query["question"], self.query["question_date"],
+                                       lambda _: self.premises)
 
     def req(self):
-        return shadow.request("adaptive", self.query, self.pool, self.arm, self.premises)
+        return shadow.request("adaptive", self.query, self.pool, self.arm, self.frozen_plan)
 
     def report(self, req, state="supported", relation="support"):
         s = req["sources"][0]
@@ -39,13 +41,29 @@ class TestShadow(unittest.TestCase):
             seen.append(q)
             return self.premises
         self.assertEqual(shadow.plan(self.query["question"], self.query["question_date"],
-                                     planner), self.premises)
+                                     planner), self.frozen_plan)
         self.assertEqual(seen, [dict(question=self.query["question"], date=self.query["question_date"])])
+
+    def test_plan_rejects_cross_question_and_date(self):
+        for field, value in (("question", "Where did Bob move?"),
+                             ("question_date", "2026-01-04T00:00:00+00:00")):
+            query = dict(self.query, **{field: value})
+            with self.assertRaisesRegex(ValueError, "plan query mismatch"):
+                shadow.request("adaptive", query, self.pool, self.arm, self.frozen_plan)
+
+    def test_plan_rejects_post_freeze_changes(self):
+        changed = deepcopy(self.frozen_plan)
+        changed["premises"][0]["subject"] = "Bob"
+        with self.assertRaisesRegex(ValueError, "plan digest mismatch"):
+            shadow.request("adaptive", self.query, self.pool, self.arm, changed)
+        with self.assertRaisesRegex(ValueError, "plan query mismatch"):
+            shadow.request("adaptive", self.query, self.pool, self.arm, self.premises)
+        self.assertEqual(self.req()["plan_sha256"], self.frozen_plan["plan_sha256"])
 
     def test_shadow_never_authorizes(self):
         before = deepcopy(self.arm)
         result = shadow.inspect_arm("adaptive", self.query, self.pool, self.arm,
-                                    self.premises, self.report)
+                                    self.frozen_plan, self.report)
         self.assertTrue(result["all_planned_supported"])
         self.assertFalse(result["delivery_authorized"])
         self.assertFalse(result["entailment_verified"])

@@ -35,7 +35,30 @@ def plan(question, date, planner):
     """
     if not _text(question, 4096) or not _text(date, 128):
         raise ValueError("invalid shadow question")
-    return validate_plan(planner({"question": question, "date": date}))
+    query = {"question": question, "date": date}
+    payload = dict(schema="v8-premise-plan/1", query_sha256=fingerprint(query),
+                   premises=validate_plan(planner(dict(query))))
+    return dict(payload, plan_sha256=fingerprint(payload))
+
+
+def bound_plan(question, date, envelope):
+    """Check question/date and plan contents against a frozen receipt.
+
+    This is consistency binding, not planner authentication or proof of
+    completeness. A trusted host must pin the receipt before answer generation.
+    """
+    if not _text(question, 4096) or not _text(date, 128):
+        raise ValueError("invalid shadow question")
+    if (type(envelope) is not dict or set(envelope) !=
+            {"schema", "query_sha256", "premises", "plan_sha256"}
+            or envelope["schema"] != "v8-premise-plan/1"
+            or envelope["query_sha256"] != fingerprint({"question": question, "date": date})):
+        raise ValueError("shadow plan query mismatch")
+    payload = dict(schema=envelope["schema"], query_sha256=envelope["query_sha256"],
+                   premises=validate_plan(envelope["premises"]))
+    if envelope["plan_sha256"] != fingerprint(payload):
+        raise ValueError("shadow plan digest mismatch")
+    return payload["premises"]
 
 
 def validate_plan(rows):
@@ -57,6 +80,7 @@ def request(policy, query, pool, arm, premises):
     visible projection at the frozen question date. A missing proposal is not
     a successful review. No initial, unsent, or future record is added.
     """
+    planned = bound_plan(query["question"], query["question_date"], premises)
     matched.validate_arm(policy, arm, set(pool))
     proposal = arm["proposal"]
     if proposal is None or proposal["status"] != "hypothesis":
@@ -76,7 +100,8 @@ def request(policy, query, pool, arm, premises):
         sources.append(dict(source, revision=fingerprint(source)))
     return dict(schema="v8-premise-shadow/1", question=query["question"],
                 date=query["question_date"], answer=proposal["private_answer"],
-                cited=list(proposal["cited"]), premises=validate_plan(premises),
+                cited=list(proposal["cited"]), premises=planned,
+                plan_sha256=premises["plan_sha256"],
                 sources=sources)
 
 
