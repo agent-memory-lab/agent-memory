@@ -210,7 +210,8 @@ class Snapshot:
         return FinalizedEvidence(bundles)
 
 
-async def run_arm(name, query, pool, count, predict, *, matched_policy=None, answer_first=False):
+async def run_arm(name, query, pool, count, predict, *, matched_policy=None, answer_first=False,
+                  initial_order=None):
     """Default behavior and frozen CLI remain unchanged; matched policies are opt-in."""
     if matched_policy is not None and (name != "active" or matched_policy not in MATCHED_POLICIES):
         raise ValueError("invalid matched policy")
@@ -228,7 +229,16 @@ async def run_arm(name, query, pool, count, predict, *, matched_policy=None, ans
     question = query["question"]
     scope = MemoryScope("longmemeval-dev", namespace=query["case_id"])
     cap = INPUT if name == "bm25_full" else INITIAL
-    initial = pack(query, pool, bm25(question, list(pool.values()), 64), count, cap)
+    if initial_order is not None:
+        if (name != "bm25_full" or matched_policy is not None or answer_first
+                or type(initial_order) is not tuple
+                or any(type(k) is not str or k not in pool for k in initial_order)
+                or len(set(initial_order)) != len(initial_order)):
+            raise ValueError("invalid opt-in initial order")
+        order = initial_order
+    else:
+        order = bm25(question, list(pool.values()), 64)
+    initial = pack(query, pool, order, count, cap)
     initial_ms = 1000 * (perf_counter() - start)
     db = Snapshot(query, pool, initial, count, scope)
     output = dict(initial=list(initial), sent=[], cited=[], private_answer="", status="partial",
