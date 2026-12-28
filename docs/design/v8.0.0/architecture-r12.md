@@ -331,3 +331,12 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 [5d86d4c CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867760) 21/24成功，三项 macOS 取消；三平台 public-longmemeval-offline 各304项，302通过2跳过，上一批4项 rerank 合同全部逐项通过；core、postgres-live 与[双架构容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867811)成功。三取消日志404 BlobNotFound，不能判代码故障。dev/v8 仍4d2903f4，#82 仍草稿，无审批/未解决线程，不合并。
 
 本批新增独立 v8_rerank_run.py，复用 K 的盲选和实际完整模板计量，仅 RRF/reranked 两臂生成，BM25/E5 仅保留发现排序作 RRF 独立回放核验。固定50开发题、1024/64完整模板、最多100次Reader，实际完整Prompt完全相同时共享物理生成，逻辑用量各臂独立计量；固定预测摘要、原文可见范围、精确同池排列、独立重放组包及Prompt摘要、物理/逻辑回执、E5构建及查询、BGE未padding与padding硬限均检查。复用独立评分器，报告 RRF 配对控制与真实裁判诊断（非正式准确率）；既有K/R12路径默认不变。四项新增合同待云CI。实际权重兼容性与资源预检、单次免费执行工作流仍需接入验证；本轮未启动新的模型实验，不重复旧实验。裁判校准、完整成本及独立时延、450留出仍待验，不改默认或学习。
+
+
+### R12-O4 · 同池结果独立核对与引用错误归因（2026-12-28 10:57 CST 轮次）
+
+集成 R11 仍 4d2903f4，#82 仍 fe4d2be0；独立真实两臂作业 [52206758698](https://github.com/agent-memory-lab/agent-memory/actions/runs/52206758698/job/161440949361) 冻结 3c527dc0，权重/去标签/合同预检成功，当前 blind collect 在途，日志未开放（404 BlobNotFound）。不重复生成、不修改其冻结输入与评分。#82 当前 [CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52205707029) 18/24，5 macOS 取消、PG在途，双架构容器成功；没有审批，禁止合并。
+
+复核 [K 三路同批原始日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51979203316/job/160711531199)：50/50覆盖和判分逐题非判分字段相同、44可答/79标注轮次。BM25/E5/RRF 标注引用齐全19/20/20，引用齐全但判错11/9/9；三臂都引用齐14题，其中8题三臂都判错（时间3、知识更新1、用户事实1、助手事实2、多会话1），至少一臂引用齐仍错13个唯一问题。RRF 19道组包齐仍错中14有效假设判错、3误拒、2无效；9道引用齐仍错。引用覆盖不等于语义支持，未校准裁判可能影响结果，不能据题号或后验标签路由。下一步固定实际证据，独立区分时间方向、主体/属性、操作数、版本、语义支持和裁判判定；保留正反证，不能仅按较新时间或引用命中证明事实。
+
+独立验证分支增加 [v8_rerank_triage.py](../../../experiments/public_longmemeval/v8_rerank_triage.py)（10c91350），只审计完成后的脱敏原始日志，核对50唯一开发身份、coverage/verdict非判分字段、两臂同池标注覆盖、共享Prompt/响应承诺、严格状态、物理/逻辑账本、固定E5/BGE上限与配对未决区间；输出候选/组包/引用失败、各题型增退。四项新增离线测试未执行；不触发新推理、不改生产默认。此为补充审计，不替代真实QA或校准；450留出不动，学习关闭，累计货币账本未核，无新付费调用。

@@ -505,3 +505,8 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 [5d86d4c CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867760) 21/24成功，三项 macOS 取消；三平台 public-longmemeval-offline 各304项，302通过2跳过，上一批4项 rerank 合同全部逐项通过；core、postgres-live 与[双架构容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867811)成功。三取消日志404 BlobNotFound，不能判代码故障。dev/v8 仍4d2903f4，#82 仍草稿，无审批/未解决线程，不合并。
 
 本批新增独立 v8_rerank_run.py，复用 K 的盲选和实际完整模板计量，仅 RRF/reranked 两臂生成，BM25/E5 仅保留发现排序作 RRF 独立回放核验。固定50开发题、1024/64完整模板、最多100次Reader，实际完整Prompt完全相同时共享物理生成，逻辑用量各臂独立计量；固定预测摘要、原文可见范围、精确同池排列、独立重放组包及Prompt摘要、物理/逻辑回执、E5构建及查询、BGE未padding与padding硬限均检查。复用独立评分器，报告 RRF 配对控制与真实裁判诊断（非正式准确率）；既有K/R12路径默认不变。四项新增合同待云CI。实际权重兼容性与资源预检、单次免费执行工作流仍需接入验证；本轮未启动新的模型实验，不重复旧实验。裁判校准、完整成本及独立时延、450留出仍待验，不改默认或学习。
+
+
+### R12-O4 · 下一步验收（2026-12-28 10:57 CST 轮次）
+
+复用原 [R12-O3 作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/52206758698/job/161440949361)，不得重启。完成且日志可读后运行 python -m experiments.public_longmemeval.v8_rerank_triage job.log，先核验完整固定身份与冻结记录、实际用量、同池及严格状态，再按题型检查修复、退化、未决与引用/组包失败。K 新诊断显示三路引用齐全仍共同判错8题（14题三路引用齐全），RRF组包齐仍错19题中14有效提案判错、3误拒、2无效。优先在固定证据上区分事实语义支持、时间方向、版本、操作数和裁判可靠性；不以引用齐全代替充分性，不重复已完成推理，不按标签路由。保留强基线、独立QA和成本时延门。独立审计器四项合同待验，主PR不因文档提前取消PG；通过必要工程检查及对应真实效果验收后才考虑合并。
