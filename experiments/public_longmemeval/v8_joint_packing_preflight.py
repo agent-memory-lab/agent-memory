@@ -130,7 +130,7 @@ def main():
     keys = shards.official_cohort()
     queries,corpus = qa.dev_inputs(a.prepared)
     need(set(queries)==set(corpus)==keys)
-    count, _, physical = qa.load_model(a.weights / qa.MODEL,max_calls=1)
+    count, _, physical = qa.load_model(a.weights / qa.MODEL,max_calls=0)
     if a.mode=="collect":
         rows = [case_selection(queries[k],corpus[k],count) for k in sorted(keys)]
         need(not any(physical.values()))

@@ -36,3 +36,32 @@ class TestJointPackingPreflight(unittest.TestCase):
         bad["budgets"]["512"]["joint_sha"]="0"*64
         with self.assertRaises(ValueError):
             p.validate_selection(bad,self.q,self.rec,count)
+
+    def test_zero_generation_reader_allowance(self):
+        # Exercise the actual pinned loader boundary with a fake backend. No weights
+        # or real generation are needed; even an accidental predict must fail closed.
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        model = Mock()
+        template = "test-template"
+        model.metadata = {"general.architecture": "qwen35",
+                          "tokenizer.chat_template": template}
+        model.tokenize.return_value = [1, 2, 3]
+        fake = SimpleNamespace(__version__="0.3.23", Llama=Mock(return_value=model))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            (path.parent / "revision").write_text(qa.REVISION, encoding="utf-8")
+            with patch.dict("sys.modules", {"llama_cpp": fake}), \
+                 patch.object(qa, "sha", return_value=qa.WEIGHTS), \
+                 patch.object(qa, "TEMPLATE", sha256(template.encode()).hexdigest()):
+                count, predict, meter = qa.load_model(path, max_calls=0)
+                self.assertEqual(count("probe"), 3)
+                with self.assertRaisesRegex(ValueError, "Reader allowance exceeded"):
+                    predict("probe")
+                self.assertFalse(any(meter.values()))
+                model.reset.assert_not_called()
+                model.create_completion.assert_not_called()
