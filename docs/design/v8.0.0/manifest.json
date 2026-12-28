@@ -273,7 +273,11 @@
     "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
     "experiments/public_longmemeval/v8_source_support_capture.py": "7aa43209c6dc959a3fa51879b27536b8a39cda79",
     "experiments/public_longmemeval/tests/test_v8_source_support_capture.py": "cd1d7b31601da14417384e06351a5804ff15fbcc",
-    ".github/workflows/v8-source-support-capture-1228.yml": "7d7913f750088b169ea5fda167bb61f61e2b62ad"
+    ".github/workflows/v8-source-support-capture-1228.yml": "7d7913f750088b169ea5fda167bb61f61e2b62ad",
+    "experiments/public_longmemeval/v8_source_support_batch.py": "c74770e8d784317ec06df05225e10641a13a17e8",
+    "experiments/public_longmemeval/v8_source_support_export.py": "789188725c7e1e93490f0dafeed81140b10572d0",
+    "experiments/public_longmemeval/tests/test_v8_source_support_batch.py": "7e85f51f28e3be73061c2158a6944dd2c2fdb48e",
+    ".github/workflows/v8-source-support-real-1228.yml": "dc8bca8f05c52db9da3b8ddde1cd812adecec242"
   },
   "sha256": "078b36a96b0ab51e8417439dc084652a1a7971438a55e5ec954432177a9a56e4",
   "document_hashes": {
@@ -315,7 +319,7 @@
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
-    "docs/design/v8.0.0/task.md": "7d8669efd0a790ef3ce1561276d4071c639830be8e4a0c7d73a0d57383f91644",
+    "docs/design/v8.0.0/task.md": "9f2f1d4b17b7b94e87d9582302194b64e676d8a85e26966183977596a58bc483",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
