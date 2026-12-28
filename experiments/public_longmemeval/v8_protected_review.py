@@ -93,9 +93,9 @@ def propose(query, pool, ranked, count, plan, predict, physical):
     if base_tokens > ANSWER_LIMIT:
         return dict(control=base, packet=base, review_status="answer_over_budget",
                     classified_sources=0, unreviewed_sources=len(ranked),
-                    review=None, report=None, receipt=dict(calls=0,input=0,output=0,ms=0))
+                    review=None, report=None, review_raw=None, receipt=dict(calls=0,input=0,output=0,ms=0))
     fallback = dict(control=base, packet=base, classified_sources=0,
-                    unreviewed_sources=len(ranked), review=None, report=None)
+                    unreviewed_sources=len(ranked), review=None, report=None, review_raw=None)
     zero = dict(calls=0,input=0,output=0,ms=0)
     if plan is None:
         return dict(fallback, review_status="no_plan", receipt=zero)
@@ -118,12 +118,12 @@ def propose(query, pool, ranked, count, plan, predict, physical):
         report = decode(sub,raw)
     except ValueError:
         return dict(fallback, review_status="invalid", receipt=receipt,
-                    review=sub)
+                    review=sub, review_raw=raw)
     ids = tuple(s["id"] for s in sub["sources"])
     result = exchange.exchange(query,pool,ranked,count,ANSWER_LIMIT,plan,req,report,
                                reviewed_ids=ids)
     return dict(result, review_status="valid", classified_sources=len(ids),
-                review=sub, report=report, receipt=receipt)
+                review=sub, report=report, review_raw=raw, receipt=receipt)
 
 
 def capture_case(query, record, count, predict, physical, freeze_plan, freeze_packets,
@@ -136,13 +136,24 @@ def capture_case(query, record, count, predict, physical, freeze_plan, freeze_pa
     if query["case_id"] != record["case_id"]:
         raise ValueError("case mismatch")
     before = capture.meter(physical)
-    plan, plan_receipt = capture.plan_case(query,count,predict)
+    planner_raw = []
+    def plan_predict(p):
+        response = predict(p)
+        planner_raw.append(response[0])
+        return response
+    plan, plan_receipt = capture.plan_case(query,count,plan_predict)
+    if len(planner_raw) > 1:
+        raise ValueError("multiple planner calls")
+    raw_plan = planner_raw[0] if planner_raw else None
     if capture.delta(capture.meter(physical),before) != capture.meter(plan_receipt):
         raise ValueError("plan receipt mismatch")
-    freeze_plan(dict(case_id=query["case_id"], plan=plan, receipt=plan_receipt))
+    freeze_plan(dict(case_id=query["case_id"], plan=plan, receipt=plan_receipt, planner_raw=raw_plan))
+    start_pack = perf_counter()
     pool = qa.projection(record,query["question_date"])
     ranked = tuple(qa.bm25(query["question"], [pool[k] for k in sorted(pool)],64))
     decision = propose(query,pool,ranked,count,plan,predict,physical)
+    decision_ms = 1000*(perf_counter()-start_pack)
+    packing_ms = max(0,decision_ms-decision["receipt"]["ms"])
     # This receipt includes private input, so it must never be logged or uploaded.
     freeze_packets(dict(case_id=query["case_id"], ranked=list(ranked), decision=decision))
     result, cache = {}, {}
@@ -152,7 +163,7 @@ def capture_case(query, record, count, predict, physical, freeze_plan, freeze_pa
         p = qa.prompt(qa.ANSWER,query,[pool[k] for k in keys])
         n = joint._checked_count(count,p)
         if not keys or not 0 < n <= ANSWER_LIMIT:
-            result[name] = dict(packet=list(keys), sealed=None, receipt=None)
+            result[name] = dict(packet=list(keys), sealed=None, seal_sha=None, receipt=None)
             continue
         if p not in cache:
             old = capture.meter(physical)
@@ -165,11 +176,12 @@ def capture_case(query, record, count, predict, physical, freeze_plan, freeze_pa
                     or capture.delta(capture.meter(physical),old)!=capture.meter(rec)):
                 raise ValueError("answer receipt mismatch")
             seal = replay.freeze(query,record,keys,p,raw)
-            cache[p] = dict(packet=list(keys),sealed=seal,receipt=rec)
+            cache[p] = dict(packet=list(keys),sealed=seal,seal_sha=replay.fingerprint(seal),receipt=rec)
         result[name] = cache[p]
     usage = capture.delta(capture.meter(physical),before)
     if not 0<=usage["calls"]<=4:
         raise ValueError("per-case allowance exceeded")
     return dict(case_id=query["case_id"],plan=plan,planner=plan_receipt,
-                decision=decision,arms=result,physical=usage,
+                decision=decision,ranked=list(ranked),planner_raw=raw_plan,
+                packing_ms=packing_ms,decision_ms=decision_ms,arms=result,physical=usage,
                 formal_gate=False,delivery_authorized=False)
