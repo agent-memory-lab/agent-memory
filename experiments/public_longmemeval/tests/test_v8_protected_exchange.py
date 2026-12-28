@@ -94,3 +94,24 @@ class TestProtectedExchange(unittest.TestCase):
         self.assertIn("p2",out["unresolved"])
         self.assertLessEqual(out["packet_tokens"],self.limit)
         self.assertLessEqual(out["trials"],exchange.MAX_TRIALS)
+
+    def test_template_over_budget_before_review(self):
+        with self.assertRaisesRegex(ValueError, "question template over budget"):
+            exchange.prepare(self.q,self.pool,self.ranked,self.count,1,self.plan)
+
+    def test_bound_reader_count_and_partial_review_window(self):
+        for i in range(25):
+            key = f"extra-{i}"
+            self.pool[key] = SimpleNamespace(source_id=key,occurred_at="2024-05-01",
+                                             text="unrelated " * 40)
+        self.ranked = tuple(self.pool)
+        req = self.request()
+        report = self.report(req)
+        out = self.run_exchange(req,report)
+        self.assertEqual(out["reviewed_sources"],24)
+        self.assertEqual(out["unreviewed_sources"],5)
+        self.assertFalse(out["delivery_authorized"])
+        self.assertEqual(req["baseline_tokens"],self.cost(("a","b")))
+        with self.assertRaisesRegex(ValueError, "exchange request drift"):
+            exchange.exchange(self.q,self.pool,self.ranked,lambda p: len(p)+1,
+                              self.limit,self.plan,req,report)

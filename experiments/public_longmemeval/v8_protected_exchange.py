@@ -5,6 +5,8 @@ marked irrelevant for every planned premise may be removed; unreviewed,
 uncertain, supporting and counter sources are never evicted. No generation,
 labels, authority or default policy change here.
 """
+from hashlib import sha256
+
 from . import v8_active_qa as qa
 from . import v8_joint_packing as joint
 from . import v8_premise_shadow as shadow
@@ -19,7 +21,13 @@ def prepare(query, pool, ranked, count, limit, plan):
             or len(set(ranked)) != len(ranked) or any(k not in pool for k in ranked)):
         raise ValueError("invalid frozen pool or budget")
     premises = shadow.bound_plan(query["question"], query["question_date"], plan)
+    if joint._checked_count(count, qa.prompt(qa.ANSWER, query, ())) > limit:
+        raise ValueError("question template over budget")
     baseline = qa.pack(query, pool, ranked, lambda p: joint._checked_count(count, p), limit)
+    baseline_prompt = qa.prompt(qa.ANSWER, query, [pool[k] for k in baseline])
+    baseline_tokens = joint._checked_count(count, baseline_prompt)
+    if baseline_tokens > limit:
+        raise ValueError("baseline budget drift")
     # The entire baseline plus a bounded number of challengers is reviewed.
     # An unreviewed challenger can never be selected by this experiment.
     window = tuple(dict.fromkeys((*baseline, *ranked)))[:MAX_REVIEW]
@@ -35,6 +43,8 @@ def prepare(query, pool, ranked, count, limit, plan):
     return dict(schema="v8-protected-exchange/1", question=query["question"],
                 date=query["question_date"], premises=premises,
                 plan_sha256=plan["plan_sha256"], baseline=list(baseline),
+                baseline_prompt_sha256=sha256(baseline_prompt.encode()).hexdigest(),
+                baseline_tokens=baseline_tokens,
                 ranked=list(ranked), limit=limit, sources=sources, cited=[])
 
 
@@ -119,6 +129,7 @@ def exchange(query, pool, ranked, count, limit, plan, request, report):
                 packet_tokens=cost(chosen), trials=trials,
                 protected=sorted(protected), removed=sorted(set(baseline)-set(chosen)),
                 unpacked_counter=sorted(counter-set(chosen)),
+                reviewed_sources=len(known), unreviewed_sources=len(set(ranked)-known),
                 unresolved=[r["id"] for r in reviewed["premises"]
                             if r["state"] != "supported"
                             or not set(r["relations"]["support"]) & set(chosen)],

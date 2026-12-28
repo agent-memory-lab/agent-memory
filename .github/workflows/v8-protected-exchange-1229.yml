@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   contract:
-    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '03c942350da217ddae43dc804f520f64496f6862'
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'c9b5d3649fbcd5abcc231408338fb91c06048841'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
