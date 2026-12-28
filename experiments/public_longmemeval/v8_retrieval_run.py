@@ -142,9 +142,9 @@ def verify_receipt(seal, prediction_sha, receipt, keys, data, *, relational=Fals
     return truth_and_coverage(seal, keys, data)
 
 
-def evaluate(seal, truth, required, judge=None, *, relational=False):
+def evaluate(seal, truth, required, judge=None, *, relational=False, names=None):
     """Only call after verify. Report source coverage, not entailment."""
-    names = k.RELATED_ARMS if relational else ARMS
+    names = tuple(names) if names is not None else (k.RELATED_ARMS if relational else ARMS)
     rows = []
     for row in seal["rows"]:
         key, arms = row["case_id"], row["arms"]
@@ -189,8 +189,8 @@ def evaluate(seal, truth, required, judge=None, *, relational=False):
     return rows
 
 
-def summarize(rows, semantic, *, relational=False):
-    names = k.RELATED_ARMS if relational else ARMS
+def summarize(rows, semantic, *, relational=False, names=None):
+    names = tuple(names) if names is not None else (k.RELATED_ARMS if relational else ARMS)
     summary = dict(n=len(rows), answerable=sum(not r["abstain"] for r in rows),
                    formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={})
     for name in names:
@@ -224,9 +224,9 @@ def summarize(rows, semantic, *, relational=False):
     if semantic:
         for name in names[1:]:
             for subset, selected in (("all", rows), ("answerable", [r for r in rows if not r["abstain"]])):
-                summary["paired"][name + "_minus_bm25/" + subset] = scoring.compare(
+                summary["paired"][name + "_minus_" + names[0] + "/" + subset] = scoring.compare(
                     [r["arms"][name]["verdict"] for r in selected],
-                    [r["arms"]["bm25"]["verdict"] for r in selected])
+                    [r["arms"][names[0]]["verdict"] for r in selected])
     return summary
 
 

@@ -324,3 +324,10 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 再与 [I Oracle Direct 原日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51919044517/job/160521670415) 按44个唯一可答ID及题型匹配，41可行/3不可见。K三路均已齐但均未判对的12题中，I仅3判对（7判错、2未交付）；41可行题中，K三路至少一臂判对16，I判对18；K三路均未判对25题中I修复6（知识更新3、多会话2、单会话用户1），仍未判对19。三路都未交齐且Oracle可行7题，I仅1判对。均为历史跨批诊断，未校准裁判、不同实际组包/上下文、不得称因果收益或用题号/标签路由。此前完整固定证据I已运行，不重复相同推理；优先冻结实际证据、解释Reader/时间操作数失败并独立校准裁判。
 
 本批新增实验专用 `v8_retrieval_rerank.py`：BAAI/bge-reranker-base 官方 [ONNX文件](https://huggingface.co/BAAI/bge-reranker-base/blob/main/onnx/model.onnx) 与 [固定版本tokenizer](https://huggingface.co/BAAI/bge-reranker-base/blob/4386d50bb4c9f2128d8a517e83d18c73050b379e/tokenizer.json) 各自内容SHA256固定，CPU局部加载不联网；两文件实际运行兼容性待验。复用K的rerank注入点，只对RRF Top-64精确同池重排，原文跨窗口无静默截断、逐源取最大logit、稳定同分维持RRF次序；按实际pair token计量、批内padding也计入上限，整题预占、拒绝重复来源/非有限logit/超预算；四项新增合同待CI。无生产默认改变、不导入金标、不下载模型或启动新推理。下一批补独立RRF/reranked两臂真实收集、封存及评分入口（现有K CLI仍固定三臂），只测新假设、冻结模型/真实预算/强对照，完整QA而非只报告代理覆盖；分别计E5全库构建、查询、重排未padding/padding及Reader实际成本与延迟。K历史E5构建4988次5866879 token、查询50次1080 token，重建开销不可隐去。官方预印本 https://arxiv.org/abs/2612.40094 报告同池交叉编码器收益，协议不同，不能作为本项目实测。450留出不动、学习关闭、累计货币账本未核实不付费。
+
+
+### R12-O2 · 同池两臂真实 QA 入口（2026-12-28 09:52 CST 轮次）
+
+[5d86d4c CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867760) 21/24成功，三项 macOS 取消；三平台 public-longmemeval-offline 各304项，302通过2跳过，上一批4项 rerank 合同全部逐项通过；core、postgres-live 与[双架构容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867811)成功。三取消日志404 BlobNotFound，不能判代码故障。dev/v8 仍4d2903f4，#82 仍草稿，无审批/未解决线程，不合并。
+
+本批新增独立 v8_rerank_run.py，复用 K 的盲选和实际完整模板计量，仅 RRF/reranked 两臂生成，BM25/E5 仅保留发现排序作 RRF 独立回放核验。固定50开发题、1024/64完整模板、最多100次Reader，实际完整Prompt完全相同时共享物理生成，逻辑用量各臂独立计量；固定预测摘要、原文可见范围、精确同池排列、独立重放组包及Prompt摘要、物理/逻辑回执、E5构建及查询、BGE未padding与padding硬限均检查。复用独立评分器，报告 RRF 配对控制与真实裁判诊断（非正式准确率）；既有K/R12路径默认不变。四项新增合同待云CI。实际权重兼容性与资源预检、单次免费执行工作流仍需接入验证；本轮未启动新的模型实验，不重复旧实验。裁判校准、完整成本及独立时延、450留出仍待验，不改默认或学习。
