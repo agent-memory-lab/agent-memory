@@ -1,0 +1,89 @@
+name: V8 R12-O BGE runtime preflight
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-rerank-preflight-1228.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-o-bge-runtime-preflight-1228-once
+  cancel-in-progress: false
+jobs:
+  runtime:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'fe4d2be004735c810be5e09b200a4a33e66ff5e4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      HF_HUB_OFFLINE: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - name: Verify the single execution identity and free standard runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-rerank-preflight-1228.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("BGE_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'BGE_RESOURCE_PREFLIGHT disk=%s ram=%s\n' "$disk" "$ram"
+          test "$disk" -ge 4000000000
+          test "$ram" -ge 6000000000
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Acquire content-pinned official public BGE artifacts
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/v8-bge"
+          mkdir -m 700 "$dir"
+          base=https://huggingface.co/BAAI/bge-reranker-base/resolve/580465186bcc87f862a9b2f9003d720af2377980
+          curl -fsSL --retry 1 --max-time 600 --max-filesize 1200000000 "$base/onnx/model.onnx" -o "$dir/model.onnx"
+          curl -fsSL --retry 1 --max-time 120 --max-filesize 20000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+          echo "15b9a8c3da82eddf263df571281166e00e9308fe19d077084b642ebfcaf06d2b  $dir/model.onnx" | sha256sum -c -
+          echo "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e  $dir/tokenizer.json" | sha256sum -c -
+          python -m pip install --only-binary=:all: --no-cache-dir numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+      - name: Verify actual ONNX runtime, pair tokenizer and bounded ranking
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, resource, time
+          from types import SimpleNamespace
+          from experiments.public_longmemeval.v8_retrieval_rerank import CrossEncoderRanker, MODEL_SHA256, TOKENIZER_SHA256
+          start = time.perf_counter()
+          ranker = CrossEncoderRanker.pinned(os.path.join(os.environ["RUNNER_TEMP"], "v8-bge"), max_calls=4, max_input=4096)
+          loaded = time.perf_counter()
+          rows = (SimpleNamespace(source_id="distractor", text="Paris is in France."),
+                  SimpleNamespace(source_id="relevant", text="The giant panda is a bear species endemic to China."))
+          order = ranker("What is a panda?", rows)
+          finished = time.perf_counter()
+          usage = dict(ranker.usage)
+          assert set(order) == {"distractor", "relevant"} and order[0] == "relevant"
+          assert usage["completed_cases"] == 1 and usage["source_rows"] == 2
+          assert usage["calls"] == usage["attempted_calls"] == 1
+          assert 0 < usage["input"] <= usage["padded_input"] <= 4096
+          print("BGE_PREFLIGHT_RESULT", json.dumps(dict(model_sha=MODEL_SHA256, tokenizer_sha=TOKENIZER_SHA256,
+                order=order, usage=usage, load_seconds=loaded-start, rank_seconds=finished-loaded,
+                peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss), allow_nan=False), flush=True)
+          PY
+      - name: Remove temporary model files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/v8-bge"
