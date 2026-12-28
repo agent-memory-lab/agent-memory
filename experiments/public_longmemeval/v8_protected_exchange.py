@@ -48,7 +48,7 @@ def prepare(query, pool, ranked, count, limit, plan):
                 ranked=list(ranked), limit=limit, sources=sources, cited=[])
 
 
-def exchange(query, pool, ranked, count, limit, plan, request, report):
+def exchange(query, pool, ranked, count, limit, plan, request, report, *, reviewed_ids=None):
     """Return a proposed packet, not an authorized answer.
 
     Rebuild the exact request from the current frozen input before accepting
@@ -57,9 +57,21 @@ def exchange(query, pool, ranked, count, limit, plan, request, report):
     ranked = tuple(ranked)
     if request != prepare(query, pool, ranked, count, limit, plan):
         raise ValueError("exchange request drift")
-    reviewed = shadow.validate_relations(request, report)
+    # A model may only review a strictly bounded subset. Bind its report to
+    # precisely that subset; all other original sources remain protected.
+    available = [s["id"] for s in request["sources"]]
+    if reviewed_ids is None:
+        reviewed_ids = tuple(available)
+    else:
+        reviewed_ids = tuple(reviewed_ids)
+        if (not reviewed_ids or len(set(reviewed_ids)) != len(reviewed_ids)
+                or [k for k in available if k in reviewed_ids] != list(reviewed_ids)):
+            raise ValueError("invalid review subset")
+    scoped = dict(request, sources=[s for s in request["sources"]
+                                   if s["id"] in reviewed_ids])
+    reviewed = shadow.validate_relations(scoped, report)
     relations = [r["relations"] for r in reviewed["premises"]]
-    known = {s["id"] for s in request["sources"]}
+    known = set(reviewed_ids)
     baseline = tuple(request["baseline"])
     rank = {key: i for i, key in enumerate(ranked)}
     irrelevant = set.intersection(*(set(r["irrelevant"]) for r in relations))
