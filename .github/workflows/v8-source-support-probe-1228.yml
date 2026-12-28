@@ -1,0 +1,113 @@
+name: V8 R12-P independent source-support capability
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-source-support-probe-1228.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-p-source-support-1228-once
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'd61301c447934fcd975a7f7264c2715b12c45068'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Verify the single authorized execution and free public runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-source-support-probe-1228.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("SOURCE_SUPPORT_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test authored pair, redaction and receipt contracts before model access
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_source_support_probe
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c20353569c7d3775eb42326bec1cf28c0e276e
+          path: judge-work
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ffe5e430f79dc0d957a252c76efed5cc5a31e819
+          path: duration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3d190d409f04006b8754ce37d42db8951d01b8bc
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7342d7694a81c4fb1ec98c41fbb75b7c8f492db8
+          path: obligation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3271dc8898d173fbf861ba038d07783a7874fb03
+          path: judge-probe
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Assemble pinned judge and verify resources before any model download
+        run: |
+          set -euo pipefail
+          cp duration/experiments/public_longmemeval/v8_duration_guard.py judge-work/experiments/public_longmemeval/
+          cp prior/experiments/public_longmemeval/v8_llama_independent_judge.py judge-work/experiments/public_longmemeval/
+          cp obligation/experiments/public_longmemeval/v8_obligation_judge.py judge-work/experiments/public_longmemeval/
+          cp judge-probe/experiments/public_longmemeval/v8_gpt_oss_{judge_smoke,obligation_judge,scope_probe,official_probe}.py judge-work/experiments/public_longmemeval/
+          cp experiments/public_longmemeval/v8_source_support_probe.py judge-work/experiments/public_longmemeval/
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          printf 'RESOURCE_PREFLIGHT disk=%s ram=%s cgroup=%s\n' "$disk" "$ram" "$limit"
+          test "$disk" -ge 14500000000
+          test "$ram" -ge 13500000000
+          if [[ "$limit" != max ]]; then test "$limit" -ge 14000000000; fi
+      - name: Install pinned CPU runtime
+        run: CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8
+      - name: Recheck resources and acquire the pinned judge
+        run: |
+          set -euo pipefail
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+          if [[ "$limit" != max ]]; then test "$limit" -ge 14000000000; fi
+          f="$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
+          curl -fsSL --retry 1 --max-time 1000 --max-filesize 12500000000 "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/b148c1bccb1500267bc93c8c6976e58f48c23b5e/gpt-oss-20b-mxfp4.gguf" -o "$f"
+          echo "52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4  $f" | sha256sum -c -
+      - name: Evaluate only 24 newly authored source-support controls
+        working-directory: judge-work
+        env:
+          PYTHONPATH: src:packages/local-models/src
+        run: |
+          set -euo pipefail
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python -m experiments.public_longmemeval.v8_source_support_probe --weights "$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Clean model file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gpt-oss-20b-mxfp4.gguf"
