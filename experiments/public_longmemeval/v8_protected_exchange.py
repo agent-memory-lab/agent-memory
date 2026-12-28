@@ -1,0 +1,134 @@
+"""R12-R1: bounded exchange over a frozen, independently reviewed source window.
+
+The relation review is a hypothesis, not proof. Only a source explicitly
+marked irrelevant for every planned premise may be removed; unreviewed,
+uncertain, supporting and counter sources are never evicted. No generation,
+labels, authority or default policy change here.
+"""
+from . import v8_active_qa as qa
+from . import v8_joint_packing as joint
+from . import v8_premise_shadow as shadow
+
+MAX_TRIALS = 256
+MAX_REVIEW = 24
+
+
+def prepare(query, pool, ranked, count, limit, plan):
+    ranked = tuple(ranked)
+    if (type(limit) is not int or limit <= 0 or len(ranked) > 64
+            or len(set(ranked)) != len(ranked) or any(k not in pool for k in ranked)):
+        raise ValueError("invalid frozen pool or budget")
+    premises = shadow.bound_plan(query["question"], query["question_date"], plan)
+    baseline = qa.pack(query, pool, ranked, lambda p: joint._checked_count(count, p), limit)
+    # The entire baseline plus a bounded number of challengers is reviewed.
+    # An unreviewed challenger can never be selected by this experiment.
+    window = tuple(dict.fromkeys((*baseline, *ranked)))[:MAX_REVIEW]
+    sources = []
+    for key in window:
+        row = pool[key]
+        if row.source_id != key:
+            raise ValueError("source identity mismatch")
+        if len(row.text) > 4096:
+            continue
+        source = dict(id=key, date=row.occurred_at, text=row.text)
+        sources.append(dict(source, revision=shadow.fingerprint(source)))
+    return dict(schema="v8-protected-exchange/1", question=query["question"],
+                date=query["question_date"], premises=premises,
+                plan_sha256=plan["plan_sha256"], baseline=list(baseline),
+                ranked=list(ranked), limit=limit, sources=sources, cited=[])
+
+
+def exchange(query, pool, ranked, count, limit, plan, request, report):
+    """Return a proposed packet, not an authorized answer.
+
+    Rebuild the exact request from the current frozen input before accepting
+    the review. The host owns the review's authenticity, cost and timing.
+    """
+    ranked = tuple(ranked)
+    if request != prepare(query, pool, ranked, count, limit, plan):
+        raise ValueError("exchange request drift")
+    reviewed = shadow.validate_relations(request, report)
+    relations = [r["relations"] for r in reviewed["premises"]]
+    known = {s["id"] for s in request["sources"]}
+    baseline = tuple(request["baseline"])
+    rank = {key: i for i, key in enumerate(ranked)}
+    irrelevant = set.intersection(*(set(r["irrelevant"]) for r in relations))
+    # A source may have multiple spans with different relations. Irrelevance
+    # never overrides even one support, counter or uncertain span.
+    relevant = {k for r in relations for kind in ("support", "counter", "uncertain")
+                for k in r[kind]}
+    removable = (set(baseline) & irrelevant) - relevant - set(baseline[:1])
+    protected = set(baseline) - removable
+    counter = {k for r in relations for k in r["counter"]}
+    cache = {}
+
+    def cost(keys):
+        if keys not in cache:
+            cache[keys] = joint._checked_count(count, qa.prompt(
+                qa.ANSWER, query, [pool[k] for k in keys]))
+        return cache[keys]
+
+    def score(keys):
+        s = set(keys)
+        # Counter coverage first; never count a reviewed conflict or uncertain
+        # premise as supported, even if its adverse source is not in the packet.
+        return (len(s & counter),
+                sum(bool(s.intersection(r["support"])) and not r["counter"]
+                    and not r["uncertain"] for r in relations),
+                sum(bool(s.intersection(r["support"])) for r in relations))
+
+    chosen, trials = baseline, 0
+    if cost(()) <= limit:
+        if cost(chosen) > limit:
+            raise ValueError("baseline budget drift")
+        while trials < MAX_TRIALS:
+            best, best_score = chosen, score(chosen)
+            for k in ranked:
+                if k not in known or k in chosen or k not in relevant:
+                    continue
+                # A new supporting item cannot hide an already reviewed
+                # counter for the same premise. Try them as one group.
+                added = {k}
+                for r in relations:
+                    if k in r["support"]:
+                        added.update(r["counter"])
+                for drop in (None, *(x for x in chosen if x in removable)):
+                    if trials >= MAX_TRIALS:
+                        break
+                    keys = set(chosen) | added
+                    if drop is not None:
+                        keys.remove(drop)
+                    if len(keys) > 24 or not protected <= keys:
+                        continue
+                    candidate = tuple(sorted(keys, key=rank.__getitem__))
+                    value = score(candidate)
+                    if value <= score(chosen):
+                        continue
+                    trials += 1
+                    if cost(candidate) <= limit and (
+                            value > best_score or (value == best_score
+                            and (cost(candidate), tuple(rank[x] for x in candidate))
+                            < (cost(best), tuple(rank[x] for x in best)))):
+                        best, best_score = candidate, value
+                if trials >= MAX_TRIALS:
+                    break
+            if best == chosen:
+                break
+            chosen = best
+    return dict(control=baseline, packet=chosen, control_tokens=cost(baseline),
+                packet_tokens=cost(chosen), trials=trials,
+                protected=sorted(protected), removed=sorted(set(baseline)-set(chosen)),
+                unpacked_counter=sorted(counter-set(chosen)),
+                unresolved=[r["id"] for r in reviewed["premises"]
+                            if r["state"] != "supported"
+                            or not set(r["relations"]["support"]) & set(chosen)],
+                formal_gate=False, entailment_verified=False, delivery_authorized=False)
+
+
+def orders(query, record, count, limit, plan):
+    """Use the same blind public projection and original BM25 Top-64."""
+    if query["case_id"] != record["case_id"]:
+        raise ValueError("case mismatch")
+    pool = qa.projection(record, query["question_date"])
+    ranked = tuple(qa.bm25(query["question"], [pool[k] for k in sorted(pool)], 64))
+    return pool, ranked, prepare(query, pool, ranked, count, limit, plan)

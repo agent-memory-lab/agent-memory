@@ -1,0 +1,29 @@
+name: R12 R1 protected exchange contract
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-protected-exchange-1229.yml]
+permissions:
+  contents: read
+jobs:
+  contract:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '03c942350da217ddae43dc804f520f64496f6862'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      PYTHONHASHSEED: '0'
+    steps:
+      - name: Confirm standard public runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Run new and existing source selection contracts
+        run: |
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_protected_exchange experiments.public_longmemeval.tests.test_v8_joint_packing
