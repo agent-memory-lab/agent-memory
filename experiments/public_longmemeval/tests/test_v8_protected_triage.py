@@ -52,3 +52,42 @@ class TestAudit(unittest.TestCase):
     def test_partial_log_is_not_complete(self):
         with self.assertRaises(ValueError):
             audit.part("PROTECTED_QA_PREDICTIONS 0 "+"a"*64+" {}",set(),0)
+
+    def test_decision_cost_strata_keep_unchanged_overhead(self):
+        r=row()
+        audit.usage(r)
+        d=audit.decision_diagnostics([r])
+        u=d["by_packet"]["unchanged"]
+        self.assertEqual(u["plan_review_usage"],dict(calls=2,input=1200,output=12))
+        self.assertEqual(u["answer_usage_delta"],dict(calls=0,input=0,output=0))
+        self.assertEqual(u["total_reader_delta"],u["plan_review_usage"])
+        self.assertEqual(u["strict_transitions"],{"yes->yes":1})
+        self.assertEqual(d["by_packet"]["changed"]["n"],0)
+        self.assertEqual(d["by_relation_status"]["valid"],u)
+
+    def test_decision_diagnostics_signed_cost_and_refusal_denominator(self):
+        r=row()
+        r["packet_changed"]=True
+        a=r["arms"]["guided"]
+        a["reader_usage"]=dict(calls=1,input=80,output=3,ms=5)
+        a["packed_hits"]=0
+        a["cited_hits"]=0
+        a["strict"]="no"
+        a["supported_correct"]=False
+        a["views"]["correctness"]["verdict"]="no"
+        a["prompt_sha256"]="c"*64
+        a["response_sha256"]="d"*64
+        a["logical_reader_usage"]=dict(calls=3,input=1280,output=15)
+        r["physical_reader"]=dict(calls=4,input=1380,output=19)
+        audit.usage(r)
+        d=audit.decision_diagnostics([r,row()])
+        c=d["by_packet"]["changed"]
+        self.assertEqual(c["answer_usage_delta"],dict(calls=0,input=-20,output=-1))
+        self.assertEqual(c["total_reader_delta"],dict(calls=2,input=1180,output=11))
+        self.assertEqual(c["coverage"]["complete_regressions"],1)
+        self.assertEqual(c["strict_transitions"],{"yes->no":1})
+        self.assertEqual(d["all"]["coverage"]["answerable"],2)
+        refusal=row()
+        refusal["abstain"]=True
+        refusal["required"]=0
+        self.assertEqual(audit.decision_diagnostics([refusal])["all"]["coverage"]["answerable"],0)

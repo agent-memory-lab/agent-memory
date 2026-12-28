@@ -88,6 +88,54 @@ def part(log,cohort,shard):
     return rows,result
 
 
+
+def decision_diagnostics(rows):
+    """Describe costs and observed paired outcomes after the full log audit.
+
+    Packet equality is not a proof of sufficient evidence; unchanged cases
+    may be correct stops or missed opportunities. Status strata are post-hoc,
+    not causal effects or online routing labels.
+    """
+    def summarize(group):
+        plan_review = Counter()
+        reader_delta = Counter()
+        strict = Counter()
+        supported = Counter()
+        coverage = Counter()
+        for row in group:
+            a, b = (row["arms"][n] for n in prior.ARMS)
+            plan_review.update(row["planner_usage"])
+            plan_review.update(row["relation_usage"])
+            for k in prior.METERS:
+                reader_delta[k] += ((b["reader_usage"] or {}).get(k, 0)
+                                    - (a["reader_usage"] or {}).get(k, 0))
+            strict[(a["strict"], b["strict"])] += 1
+            if row["abstain"]:
+                continue
+            supported[(a["supported_correct"], b["supported_correct"])] += 1
+            req = row["required"]
+            x, y = a["packed_hits"], b["packed_hits"]
+            coverage["answerable"] += 1
+            coverage["control_complete"] += int(x == req)
+            coverage["protected_complete"] += int(y == req)
+            coverage["complete_repairs"] += int(x != req and y == req)
+            coverage["complete_regressions"] += int(x == req and y != req)
+            coverage["turn_delta"] += y - x
+        return dict(n=len(group),
+                    plan_review_usage={k:plan_review[k] for k in prior.METERS},
+                    answer_usage_delta={k:reader_delta[k] for k in prior.METERS},
+                    total_reader_delta={k:plan_review[k]+reader_delta[k] for k in prior.METERS},
+                    strict_transitions={f"{a}->{b}":n for (a,b),n in sorted(strict.items())},
+                    supported_transitions={f"{int(a)}->{int(b)}":n for (a,b),n in sorted(supported.items())},
+                    coverage={k:coverage[k] for k in ("answerable","control_complete",
+                         "protected_complete","complete_repairs","complete_regressions","turn_delta")})
+    return dict(all=summarize(rows),
+                by_packet={name:summarize([r for r in rows if r["packet_changed"] is changed])
+                           for name,changed in (("unchanged",False),("changed",True))},
+                by_relation_status={status:summarize([r for r in rows if r["relation_status"]==status])
+                                    for status in STATUSES})
+
+
 def audit(logs,cohort):
     need(len(logs)==2)
     parts=[part(log,cohort,s) for s,log in enumerate(logs)]
@@ -121,6 +169,7 @@ def audit(logs,cohort):
         stats["reader_only_ms"]=quantiles([(r["arms"][n]["reader_usage"] or {"ms":0})["ms"]
                                            for r in rows])
         result["arms"][MAPPING[n]]=stats
+    result["decision_diagnostics"]=decision_diagnostics(rows)
     result["paired_cases"]=[dict(case_id=r["case_id"],category=r["category"],
         relation_status=r["relation_status"],packet_changed=r["packet_changed"],
         strict=[r["arms"][n]["strict"] for n in prior.ARMS],
