@@ -7,6 +7,7 @@ A successful audit is a diagnostic only, never QA acceptance.
 import argparse
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 import re
 
@@ -81,6 +82,62 @@ def strip_scores(row):
                            for n, a in row["arms"].items()})
 
 
+def check_stage_summaries(rows, control, result):
+    """Recompute totals and logical path percentiles from paired rows.
+
+    Label-complete citations are only an observable proxy, not entailment.
+    Report logical path time rather than claim independent wall-clock latency.
+    """
+    diagnostics = {}
+    for name in ARMS:
+        values = [r["arms"][name] for r in rows]
+        counts = Counter()
+        for row, arm in zip(rows, values, strict=True):
+            for field in ("retrieval_ms", "pack_ms", "reader_ms"):
+                value = arm[field]
+                need(type(value) in (int, float) and math.isfinite(value) and value >= 0)
+            need(arm["calls"] or arm["reader_ms"] == 0)
+            for field in (*METERS, "ranked_hits", "packed_hits", "cited_hits"):
+                counts[field] += arm[field]
+            for field in ("ranked", "packed", "cited"):
+                counts[field + "_complete"] += int(
+                    bool(row["required"]) and arm[field + "_hits"] == row["required"])
+            counts["packet_" + arm["packet_status"]] += 1
+            counts["proposal_" + arm["proposal_status"]] += 1
+            counts["hypothesis_on_refusal"] += int(row["abstain"] and arm["proposal_status"] == "hypothesis")
+            counts["abstain_on_answerable"] += int(not row["abstain"] and arm["proposal_status"] == "abstain")
+        times = {}
+        for field in ("retrieval_ms", "pack_ms", "reader_ms", "path_ms"):
+            ordered = sorted(sum(a[f] for f in ("retrieval_ms", "pack_ms", "reader_ms"))
+                             if field == "path_ms" else a[field] for a in values)
+            for q in (50, 95):
+                times[f"{field}_p{q}"] = ordered[math.ceil(q / 100 * len(ordered)) - 1]
+        scored = counts.copy()
+        for row, arm in zip(rows, values, strict=True):
+            scored["verdict_" + arm["verdict"]] += 1
+            scored["yes_and_all_cited"] += int(
+                arm["verdict"] == "yes" and bool(row["required"]) and arm["cited_hits"] == row["required"])
+        for stage, expected in ((control, counts), (result, scored)):
+            stats = stage["arms"][name]
+            need(stats["counts"] == dict(expected))
+            need(all(stats[key] == value for key, value in times.items()))
+        tokens = counts["input"] + counts["output"]
+        raw_yes = scored["verdict_yes"]
+        strict_yes = sum(a["strict"] for a in values)
+        cited_strict = sum(a["strict"] and bool(r["required"]) and a["cited_hits"] == r["required"]
+                           for r, a in zip(rows, values, strict=True))
+        need(result["arms"][name]["tokens_per_yes"] == (tokens / raw_yes if raw_yes else None))
+        per_strict = tokens / strict_yes if strict_yes else None
+        need(result["strict_diagnostic"]["arms"][name]["tokens_per_strict"] == per_strict)
+        diagnostics[name] = dict(logical_reader_tokens=tokens, tokens_per_strict=per_strict,
+                                 strict_with_all_label_citations=cited_strict,
+                                 tokens_per_strict_with_all_label_citations=(
+                                     tokens / cited_strict if cited_strict else None),
+                                 ranked_hits=counts["ranked_hits"], packed_hits=counts["packed_hits"],
+                                 cited_hits=counts["cited_hits"], **times)
+    return diagnostics
+
+
 def audit(lines, cohort):
     tables = {"COVERAGE": {}, "VERDICT": {}}
     totals = {}
@@ -124,6 +181,7 @@ def audit(lines, cohort):
         physical.update(p)
     need(logical == meters(result["logical_reader_usage"], 100))
     need(physical == meters(result["reader_usage"], 100))
+    stage_metrics = check_stage_summaries(rows, control, result)
     j = result["judge_usage"]
     need(all(type(j[k]) is int and j[k] >= 0 for k in ("requested", *METERS))
          and j["calls"] <= j["requested"] <= 100)
@@ -171,6 +229,8 @@ def audit(lines, cohort):
     return dict(prediction_sha=result["prediction_sha"], arms=arms, paired=paired,
                 by_category=dict(groups), shared_reader=s["shared_reader"],
                 reader_usage=dict(physical), logical_reader_usage=dict(logical), judge_usage=j,
+                stage_metrics=stage_metrics, e5=eu, reranker=ru,
+                latency_scope=result["latency_scope"],
                 formal_gate=False, qa_accuracy=None, actual_cost=None)
 
 
