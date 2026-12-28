@@ -94,3 +94,19 @@ class TestPairedRerank(unittest.TestCase):
         report = run.common.summarize(output, True, names=run.ARMS)
         self.assertIn("reranked_minus_rrf/all", report["paired"])
         self.assertFalse(report["formal_gate"])
+
+    def test_strict_state_and_private_commitments(self):
+        proposal = dict(prompt_sha256="a" * 64, response_sha256="b" * 64)
+        frozen = dict(case_id="q", arms={name:dict(proposal=proposal) for name in run.ARMS},
+                      physical_usage=dict(calls=1, input=100, output=4),
+                      usage=dict(calls=2, input=200, output=8))
+        row = dict(case_id="q", abstain=True, arms={
+            "rrf":dict(proposal_status="hypothesis", verdict="yes", input=100, output=4),
+            "reranked":dict(proposal_status="abstain", verdict="yes", input=100, output=4)})
+        result = run.annotate_diagnostics(dict(rows=[frozen]), [row], True)
+        self.assertEqual(row["arms"]["rrf"]["strict_verdict"], "no")
+        self.assertEqual(row["arms"]["reranked"]["strict"], 1)
+        self.assertEqual(row["arms"]["rrf"]["prompt_sha256"], "a" * 64)
+        self.assertEqual(result["arms"]["rrf"]["correct_refusal"], 0)
+        self.assertEqual(result["arms"]["reranked"]["correct_refusal"], 1)
+        self.assertIn("reranked_minus_rrf/refusal", result["paired"])

@@ -181,6 +181,45 @@ def receipt(seal, digest):
                 cohort=[r["case_id"] for r in seal["rows"]])
 
 
+def annotate_diagnostics(seal, rows, semantic):
+    """Emit commitments and strict state separately from raw judge verdicts."""
+    need(len(seal["rows"]) == len(rows))
+    for frozen, row in zip(seal["rows"], rows, strict=True):
+        need(frozen["case_id"] == row["case_id"] and set(row["arms"]) == set(ARMS))
+        row["physical_usage"] = frozen["physical_usage"]
+        row["logical_usage"] = frozen["usage"]
+        proposals = [frozen["arms"][n]["proposal"] for n in ARMS]
+        row["shared_reader"] = bool(proposals[0] and proposals[1]
+                                    and proposals[0]["prompt_sha256"] == proposals[1]["prompt_sha256"])
+        for n, p in zip(ARMS, proposals, strict=True):
+            a = row["arms"][n]
+            a["prompt_sha256"] = p["prompt_sha256"] if p else None
+            a["response_sha256"] = p["response_sha256"] if p else None
+            if semantic:
+                expected = "abstain" if row["abstain"] else "hypothesis"
+                a["strict_verdict"] = (a["verdict"] if a["proposal_status"] == expected
+                                        else "no_delivery" if a["verdict"] == "no_delivery" else "no")
+                a["strict"] = int(a["strict_verdict"] == "yes")
+    if not semantic:
+        return None
+    result = dict(arms={}, paired={}, shared_reader=sum(r["shared_reader"] for r in rows))
+    for n in ARMS:
+        a = [r["arms"][n] for r in rows]
+        yes = sum(x["strict"] for x in a)
+        result["arms"][n] = dict(strict=yes,
+            correct_answer=sum(r["arms"][n]["strict"] for r in rows if not r["abstain"]),
+            correct_refusal=sum(r["arms"][n]["strict"] for r in rows if r["abstain"]),
+            unresolved=sum(x["strict_verdict"] == "unresolved" for x in a),
+            tokens_per_strict=(sum(x["input"] + x["output"] for x in a) / yes if yes else None))
+    for label, subset in (("all", rows), ("answerable", [r for r in rows if not r["abstain"]]),
+                          ("refusal", [r for r in rows if r["abstain"]])):
+        if subset:
+            result["paired"]["reranked_minus_rrf/" + label] = scoring.compare(
+                [r["arms"]["reranked"]["strict_verdict"] for r in subset],
+                [r["arms"]["rrf"]["strict_verdict"] for r in subset])
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -225,7 +264,9 @@ def main():
         print("RERANK_VERIFICATION", private.write_private(args.receipt, receipt(seal, args.digest)), flush=True)
     judge = scoring.pinned_judge(args.upstream, args.judge_weights) if args.mode == "judge" else None
     rows = common.evaluate(seal, truth, required, judge, names=ARMS)
+    strict = annotate_diagnostics(seal, rows, judge is not None)
     result = common.summarize(rows, judge is not None, names=ARMS)
+    result["strict_diagnostic"] = strict
     result.update(prediction_sha=args.digest, reader_usage=seal["physical_usage"],
                   logical_reader_usage=seal["usage"], e5=seal["e5"], reranker=seal["reranker"],
                   judge_usage=judge.ledger() if judge else None,
