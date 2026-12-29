@@ -16,6 +16,21 @@ MAX_TRIALS = 256
 MAX_REVIEW = 24
 
 
+def review_window(pool, ranked, baseline, *, cap=MAX_REVIEW):
+    """Exact static review scope, not a claim that the scope has been read."""
+    ranked, baseline = tuple(ranked), tuple(baseline)
+    if (type(cap) is not int or not 1 <= cap <= 64
+            or len(ranked) > 64 or len(set(ranked)) != len(ranked)
+            or len(set(baseline)) != len(baseline)
+            or not set(baseline) <= set(ranked) <= set(pool)):
+        raise ValueError("invalid review window")
+    keys = tuple(dict.fromkeys((*baseline, *ranked)))[:cap]
+    for key in keys:
+        if pool[key].source_id != key:
+            raise ValueError("source identity mismatch")
+    return tuple(k for k in keys if len(pool[k].text) <= 4096)
+
+
 def prepare(query, pool, ranked, count, limit, plan):
     ranked = tuple(ranked)
     if (type(limit) is not int or limit <= 0 or len(ranked) > 64
@@ -31,14 +46,9 @@ def prepare(query, pool, ranked, count, limit, plan):
         raise ValueError("baseline budget drift")
     # The entire baseline plus a bounded number of challengers is reviewed.
     # An unreviewed challenger can never be selected by this experiment.
-    window = tuple(dict.fromkeys((*baseline, *ranked)))[:MAX_REVIEW]
     sources = []
-    for key in window:
+    for key in review_window(pool, ranked, baseline):
         row = pool[key]
-        if row.source_id != key:
-            raise ValueError("source identity mismatch")
-        if len(row.text) > 4096:
-            continue
         source = dict(id=key, date=row.occurred_at, text=row.text)
         sources.append(dict(source, revision=shadow.fingerprint(source)))
     return dict(schema="v8-protected-exchange/1", question=query["question"],

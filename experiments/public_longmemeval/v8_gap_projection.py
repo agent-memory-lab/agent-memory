@@ -5,7 +5,7 @@ An observed support relation remains a hypothesis, never a proven premise.
 """
 
 
-def project_relations(relations, ranked, reviewed_ids, packet):
+def project_relations(relations, ranked, reviewed_ids, packet, *, reviewable_ids=None):
     """Project a validated relation report onto the actual selected packet.
 
     Search means the reviewed candidate pool lacks a support hypothesis, not
@@ -16,6 +16,14 @@ def project_relations(relations, ranked, reviewed_ids, packet):
     if (len(pool) != len(ranked) or len(reviewed) != len(reviewed_ids)
             or len(sent) != len(packet) or not reviewed <= pool or not sent <= pool):
         raise ValueError("invalid projection scope")
+    # A frozen review contract can cover fewer sources than the rank pool.
+    # An exhausted contract must not propose another impossible in-scope batch.
+    frontier = pool
+    if reviewable_ids is not None:
+        reviewable_ids = tuple(reviewable_ids)
+        frontier = set(reviewable_ids)
+        if len(frontier) != len(reviewable_ids) or not reviewed <= frontier <= pool:
+            raise ValueError("invalid review frontier")
     if not reviewed or not relations:
         raise ValueError("empty relation review")
     rows = []
@@ -40,20 +48,26 @@ def project_relations(relations, ranked, reviewed_ids, packet):
             state, action = "packed_support_hypothesis", "verify"
         elif support:
             state, action = "unpacked_support_hypothesis", "repack"
-        elif reviewed != pool:
+        elif reviewed != frontier:
             state, action = "candidate_unreviewed", "review_more"
+        elif frontier != pool:
+            state, action = "review_scope_exhausted", "replan_review_scope"
         else:
             state, action = "no_support_in_reviewed_pool", "search"
         rows.append(dict(id=pid, state=state, action=action,
                          packed_support=sorted(support & sent),
                          unpacked_support=sorted(support - sent),
                          counter=sorted(counter), uncertain=sorted(uncertain)))
-    return dict(premises=rows, unreviewed_candidates=len(pool - reviewed),
-                budget_status="not_evaluated", entailment_verified=False,
-                delivery_authorized=False, may_stop=False)
+    result = dict(premises=rows, unreviewed_candidates=len(pool - reviewed),
+                  budget_status="not_evaluated", entailment_verified=False,
+                  delivery_authorized=False, may_stop=False)
+    if reviewable_ids is not None:
+        result.update(reviewable_remaining=len(frontier - reviewed),
+                      outside_review_scope=len(pool - frontier))
+    return result
 
 
-def project_decision(decision, ranked):
+def project_decision(decision, ranked, *, reviewable_ids=None):
     """Use the real protected-review result, preserving its frozen control.
 
     The report is revalidated against the exact scoped request; invalid/no
@@ -73,7 +87,8 @@ def project_decision(decision, ranked):
         raise ValueError("review scope drift")
     ids = tuple(s["id"] for s in req["sources"])
     result = shadow.validate_relations(req, decision["report"])
-    projected = project_relations(result["premises"], ranked, ids, decision["packet"])
+    projected = project_relations(result["premises"], ranked, ids, decision["packet"],
+                                  reviewable_ids=reviewable_ids)
     if (decision["classified_sources"] != len(ids)
             or decision["unreviewed_sources"] != projected["unreviewed_candidates"]):
         raise ValueError("review receipt drift")
@@ -85,7 +100,12 @@ def propose_with_gaps(query, pool, ranked, count, plan, predict, physical):
     from . import v8_protected_review as review
     ranked = tuple(ranked)
     decision = review.propose(query, pool, ranked, count, plan, predict, physical)
-    return decision, project_decision(decision, ranked)
+    frontier = None
+    if decision["review_status"] == "valid":
+        from . import v8_protected_exchange as exchange
+        request = exchange.prepare(query, pool, ranked, count, review.ANSWER_LIMIT, plan)
+        frontier = tuple(s["id"] for s in request["sources"])
+    return decision, project_decision(decision, ranked, reviewable_ids=frontier)
 
 
 def merge_review_reports(request, batches):
@@ -148,7 +168,8 @@ def repack_reviewed(query, pool, ranked, count, limit, plan, request, batches, *
                                request, report, reviewed_ids=ids, max_drop=max_drop)
     decision = dict(result, review_status="valid", review=scoped,
                     report=report, classified_sources=len(ids))
-    projection = project_decision(decision, ranked)
+    projection = project_decision(
+        decision, ranked, reviewable_ids=tuple(s["id"] for s in request["sources"]))
     return dict(exchange=result, projection=projection,
                 review_batch_count=len(batches), new_model_calls=0,
                 prior_review_usage_unaccounted=True, formal_gate=False,
