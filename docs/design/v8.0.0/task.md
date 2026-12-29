@@ -887,3 +887,8 @@ R9e 真实开发集作业52570635847已成功（28/28合同；零生成）。独
 ### R12-R10e · 三视图私有评分交接绑定（2026-12-30 06:53 CST 启动轮）
 
 上一轮发现声明支持与任务正确性不可替代。本轮回读 v8_source_support_batch.py、v8_source_support_replay.py、v8_source_support_export.py 与 v8_fixed_reader_qa.py，确认旧 batch.validate 只核对各请求哈希、case_id 与 axis，不独立约束三个视图引用的答案是否相同，也不核对引用证据为实际完整证据的有序子序列。上游真实重放仍是权威；目前没有证据表明历史结果实际受到这种交接错误污染。新增 validate_views 在独立裁判调用前校验问题、答案、拒答标志、题型（存在时）、引用视图顺序及范围，兼容已有纯文本问题与真实 as-of JSON 结构。不增加模型调用、不改变旧评分规则、生产默认与权限终验；并非语义证明或任务前提覆盖实现。新增6项合同反例（重算合法请求哈希的错答案、未交付原文、乱序、官方答案或拒答不匹配，以及合法 as-of 对照），通过独立公开免费 Runner 单次工作流验证，结果待回收。仍需独立前提覆盖、人工裁判校准、完整真实四路对照、全预算与原生运行时验收。不重复历史推理，不动450留出，不启用学习。dev/v8 集成R11 4d2903f4、#82草稿fe4d2be0、#76检查点未漂移。#50/#74已合；所有8开放PR Container成功，#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24。当前无新增正式QA或SOTA证据。
+
+### R12-R10f · 真实负结果及原生路径审计（2026-12-30 07:49 CST）
+- 原始R3 https://github.com/agent-memory-lab/agent-memory/actions/runs/52364086437 和14B https://github.com/agent-memory-lab/agent-memory/actions/runs/52592331835 各50唯一verdict逐题配对。严格交集12并集20；有据交集7并集15；初次9B拒答15题，14B全部相同响应摘要/判定，复用历史反事实全体仍16/50、12/44，实际额外7468 Token，总32593（非新推理）。双Reader全部执行的历史实际QA总49948 Token，不计513未运行输入；R3 active实际额外35974 Token且50题0改变证据包。裁判未人工校准，两run artifact均空，不能推断具体语义根因。
+- 原生R12代码v8_active_native.py与test_v8_active_native.py显示read-set、全读集授权、锚点/新引用检查已具备，但不是逐项必要前提证明；错误主体反例有hypothesis而entailment_verified=false，尚无真实语义证明及历史/注册/PG原生QA验收。后续先独立语义参考，再走现有EvidenceRequirement/EvidenceUse/EvidenceGap并保留全读集终验。
+- 集成R11 4d2903f4、#82草稿fe4d2be0；#50/#74已合，#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24，8个Container成功；九个取消macOS日志再次404 BlobNotFound，无代码根因，不盲重跑。8 PR无review/thread。完整新SHA CI/双库、人工校准、累计货币账本、真实四路与正式97/97/93/88待验。不新增推理/付费、450留出不预测不评分、生产默认与学习不变、不合并。
