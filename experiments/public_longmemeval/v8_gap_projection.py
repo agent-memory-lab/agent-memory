@@ -86,3 +86,69 @@ def propose_with_gaps(query, pool, ranked, count, plan, predict, physical):
     ranked = tuple(ranked)
     decision = review.propose(query, pool, ranked, count, plan, predict, physical)
     return decision, project_decision(decision, ranked)
+
+
+def merge_review_reports(request, batches):
+    """Merge disjoint reviewed subsets of one frozen exchange request.
+
+    Revalidate each source-bound report before joining. An overlapping batch
+    is not progress and must not silently overwrite a prior relation. No
+    semantic authority, usage receipt or completeness proof is created.
+    """
+    from . import v8_premise_shadow as shadow
+    from . import v8_protected_exchange as exchange
+
+    sources = request["sources"]
+    available = tuple(s["id"] for s in sources)
+    if (not available or len(available) > exchange.MAX_REVIEW
+            or len(set(available)) != len(available)
+            or type(batches) not in (tuple, list)
+            or not 1 <= len(batches) <= len(available)):
+        raise ValueError("invalid review batch scope")
+    seen = set()
+    rows = {p["id"]: [] for p in request["premises"]}
+    order = {k: i for i, k in enumerate(available)}
+    for scoped, report in batches:
+        ids = tuple(s["id"] for s in scoped["sources"])
+        selected = set(ids)
+        if (not ids or len(selected) != len(ids) or seen & selected
+                or tuple(k for k in available if k in selected) != ids
+                or scoped != dict(request, sources=[s for s in sources
+                                                   if s["id"] in selected])):
+            raise ValueError("overlapping or drifting review batch")
+        shadow.validate_relations(scoped, report)
+        for row in report["premises"]:
+            rows[row["id"]].extend(dict(span) for span in row["relations"])
+        seen.update(selected)
+    combined = dict(request, sources=[s for s in sources if s["id"] in seen])
+    merged = dict(request_sha256=shadow.fingerprint(combined), premises=[
+        dict(id=p["id"], relations=sorted(rows[p["id"]],
+             key=lambda s: (order[s["source"]], s["start"], s["end"])))
+        for p in request["premises"]])
+    # The original validator's span cap is still binding across the union.
+    shadow.validate_relations(combined, merged)
+    return combined, merged
+
+
+def repack_reviewed(query, pool, ranked, count, limit, plan, request, batches):
+    """Opt-in replay of accumulated review into the existing exact-budget exchange.
+
+    No model invocation. Caller owns the already-spent review allowances and
+    may not treat this proposal as a verified answer or authorization.
+    """
+    from . import v8_protected_exchange as exchange
+
+    ranked = tuple(ranked)
+    if request != exchange.prepare(query, pool, ranked, count, limit, plan):
+        raise ValueError("exchange request drift")
+    scoped, report = merge_review_reports(request, batches)
+    ids = tuple(s["id"] for s in scoped["sources"])
+    result = exchange.exchange(query, pool, ranked, count, limit, plan,
+                               request, report, reviewed_ids=ids)
+    decision = dict(result, review_status="valid", review=scoped,
+                    report=report, classified_sources=len(ids))
+    projection = project_decision(decision, ranked)
+    return dict(exchange=result, projection=projection,
+                review_batch_count=len(batches), new_model_calls=0,
+                prior_review_usage_unaccounted=True, formal_gate=False,
+                delivery_authorized=False, entailment_verified=False)
