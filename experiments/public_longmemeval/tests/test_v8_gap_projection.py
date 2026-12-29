@@ -114,6 +114,54 @@ class AccumulatedReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exchange request drift"):
             self.repack((one,))
 
+    def pair_fixture(self):
+        # Both irrelevant originals fit; a complementary long fact needs
+        # their combined capacity, not just the capacity of either one.
+        self.pool["b"].text = "irrelevant " * 10
+        self.pool["d"].text = "unrelated " * 11
+        self.pool["c"].text = "Bob has red " * 15
+        self.ranked = ("a", "b", "d", "c")
+        from experiments.public_longmemeval import v8_active_qa as qa
+        from experiments.public_longmemeval import v8_protected_exchange as exchange
+        cost = lambda keys: len(qa.prompt(qa.ANSWER, self.q, [self.pool[k] for k in keys]))
+        self.limit = cost(("a", "b", "d"))
+        self.assertLessEqual(cost(("a", "c")), self.limit)
+        self.assertGreater(cost(("a", "b", "c")), self.limit)
+        self.assertGreater(cost(("a", "d", "c")), self.limit)
+        self.req = exchange.prepare(self.q, self.pool, self.ranked, len, self.limit, self.plan)
+        self.assertEqual(self.req["baseline"], ["a", "b", "d"])
+
+    def test_pair_exchange_after_single_drop_stalls(self):
+        from experiments.public_longmemeval.v8_gap_projection import repack_reviewed
+        from experiments.public_longmemeval import v8_protected_exchange as exchange
+        self.pair_fixture()
+        batches = (self.batch(("a", "b"), "1:SI\n2:II"),
+                   self.batch(("d", "c"), "1:II\n2:IS"))
+        old = self.repack(batches)
+        self.assertEqual(old["exchange"]["packet"], ("a", "b", "d"))
+        out = repack_reviewed(self.q, self.pool, self.ranked, len, self.limit,
+                              self.plan, self.req, batches, max_drop=2)
+        self.assertEqual(out["exchange"]["packet"], ("a", "c"))
+        self.assertEqual(out["exchange"]["removed"], ["b", "d"])
+        self.assertLessEqual(out["exchange"]["packet_tokens"], self.limit)
+        self.assertLessEqual(out["exchange"]["trials"], exchange.MAX_TRIALS)
+        self.assertFalse(out["projection"]["may_stop"])
+        self.assertFalse(out["delivery_authorized"])
+
+    def test_pair_exchange_cannot_remove_unreviewed_or_uncertain(self):
+        from experiments.public_longmemeval.v8_gap_projection import repack_reviewed
+        self.pair_fixture()
+        for batches in (
+                (self.batch(("a", "b", "c"), "1:SI\n2:II\n3:IS"),),
+                (self.batch(self.ranked, "1:SI\n2:II\n3:UI\n4:IS"),)):
+            out = repack_reviewed(self.q, self.pool, self.ranked, len, self.limit,
+                                  self.plan, self.req, batches, max_drop=2)
+            self.assertEqual(out["exchange"]["packet"], ("a", "b", "d"))
+            self.assertIn("d", out["exchange"]["protected"])
+        with self.assertRaisesRegex(ValueError, "unsupported exchange drop width"):
+            repack_reviewed(self.q, self.pool, self.ranked, len, self.limit,
+                            self.plan, self.req, batches, max_drop=3)
+
 
 if __name__ == "__main__":
     unittest.main()

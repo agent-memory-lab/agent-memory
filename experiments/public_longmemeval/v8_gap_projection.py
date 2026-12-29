@@ -130,7 +130,8 @@ def merge_review_reports(request, batches):
     return combined, merged
 
 
-def repack_reviewed(query, pool, ranked, count, limit, plan, request, batches):
+def repack_reviewed(query, pool, ranked, count, limit, plan, request, batches, *,
+                    max_drop=1):
     """Opt-in replay of accumulated review into the existing exact-budget exchange.
 
     No model invocation. Caller owns the already-spent review allowances and
@@ -144,7 +145,7 @@ def repack_reviewed(query, pool, ranked, count, limit, plan, request, batches):
     scoped, report = merge_review_reports(request, batches)
     ids = tuple(s["id"] for s in scoped["sources"])
     result = exchange.exchange(query, pool, ranked, count, limit, plan,
-                               request, report, reviewed_ids=ids)
+                               request, report, reviewed_ids=ids, max_drop=max_drop)
     decision = dict(result, review_status="valid", review=scoped,
                     report=report, classified_sources=len(ids))
     projection = project_decision(decision, ranked)

@@ -6,6 +6,7 @@ uncertain, supporting and counter sources are never evicted. No generation,
 labels, authority or default policy change here.
 """
 from hashlib import sha256
+from itertools import combinations
 
 from . import v8_active_qa as qa
 from . import v8_joint_packing as joint
@@ -48,12 +49,17 @@ def prepare(query, pool, ranked, count, limit, plan):
                 ranked=list(ranked), limit=limit, sources=sources, cited=[])
 
 
-def exchange(query, pool, ranked, count, limit, plan, request, report, *, reviewed_ids=None):
+def exchange(query, pool, ranked, count, limit, plan, request, report, *,
+             reviewed_ids=None, max_drop=1):
     """Return a proposed packet, not an authorized answer.
 
     Rebuild the exact request from the current frozen input before accepting
     the review. The host owns the review's authenticity, cost and timing.
+    max_drop=2 is an opt-in bounded pair exchange after single-drop stalls.
+    Both modes share the same trial cap and exact full-prompt budget.
     """
+    if type(max_drop) is not int or max_drop not in (1, 2):
+        raise ValueError("unsupported exchange drop width")
     ranked = tuple(ranked)
     if request != prepare(query, pool, ranked, count, limit, plan):
         raise ValueError("exchange request drift")
@@ -105,34 +111,39 @@ def exchange(query, pool, ranked, count, limit, plan, request, report, *, review
             raise ValueError("baseline budget drift")
         while trials < MAX_TRIALS:
             best, best_score = chosen, score(chosen)
-            for k in ranked:
-                if k not in known or k in chosen or k not in relevant:
-                    continue
-                # A new supporting item cannot hide an already reviewed
-                # counter for the same premise. Try them as one group.
-                added = {k}
-                for r in relations:
-                    if k in r["support"]:
-                        added.update(r["counter"])
-                for drop in (None, *(x for x in chosen if x in removable)):
+            # Preserve the old greedy path. Only spend remaining trials on
+            # pair exchanges when no single-drop move improves the packet.
+            droppable = tuple(x for x in chosen if x in removable)
+            for width in range(1, max_drop + 1):
+                for k in ranked:
+                    if k not in known or k in chosen or k not in relevant:
+                        continue
+                    # A new supporting item cannot hide an already reviewed
+                    # counter for the same premise. Try them as one group.
+                    added = {k}
+                    for r in relations:
+                        if k in r["support"]:
+                            added.update(r["counter"])
+                    drops = ((), *((x,) for x in droppable)) if width == 1 else combinations(droppable, 2)
+                    for drop in drops:
+                        if trials >= MAX_TRIALS:
+                            break
+                        keys = (set(chosen) | added) - set(drop)
+                        if len(keys) > 24 or not protected <= keys:
+                            continue
+                        candidate = tuple(sorted(keys, key=rank.__getitem__))
+                        value = score(candidate)
+                        if value <= score(chosen):
+                            continue
+                        trials += 1
+                        if cost(candidate) <= limit and (
+                                value > best_score or (value == best_score
+                                and (cost(candidate), tuple(rank[x] for x in candidate))
+                                < (cost(best), tuple(rank[x] for x in best)))):
+                            best, best_score = candidate, value
                     if trials >= MAX_TRIALS:
                         break
-                    keys = set(chosen) | added
-                    if drop is not None:
-                        keys.remove(drop)
-                    if len(keys) > 24 or not protected <= keys:
-                        continue
-                    candidate = tuple(sorted(keys, key=rank.__getitem__))
-                    value = score(candidate)
-                    if value <= score(chosen):
-                        continue
-                    trials += 1
-                    if cost(candidate) <= limit and (
-                            value > best_score or (value == best_score
-                            and (cost(candidate), tuple(rank[x] for x in candidate))
-                            < (cost(best), tuple(rank[x] for x in best)))):
-                        best, best_score = candidate, value
-                if trials >= MAX_TRIALS:
+                if best != chosen or trials >= MAX_TRIALS:
                     break
             if best == chosen:
                 break
