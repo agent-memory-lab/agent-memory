@@ -1,0 +1,27 @@
+name: V8 source-support view binding contract
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-support-batch-binding-1230.yml]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'e977b3346ddd1d03b9e900d0cfa617046396121f'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src:packages/local-models/src
+    steps:
+      - name: Confirm standard public runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify source support and fixed Reader scoring handoff
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_source_support_batch experiments.public_longmemeval.tests.test_v8_source_support_probe experiments.public_longmemeval.tests.test_v8_source_support_replay experiments.public_longmemeval.tests.test_v8_fixed_reader_qa experiments.public_longmemeval.tests.test_v8_fixed_reader_14b_qa

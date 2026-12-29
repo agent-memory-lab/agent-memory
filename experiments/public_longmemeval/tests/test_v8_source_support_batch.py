@@ -56,3 +56,61 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(result["judge_usage"]["calls"],0)
         self.assertEqual(result["arms"]["control"]["unresolved"],25)
         self.assertEqual(result["arms"]["control"]["supported_correct"],0)
+
+
+class TestViewBinding(unittest.TestCase):
+    def replace_request(self, value, view, change):
+        row = value["rows"][0]
+        arm = row["arms"]["control"]
+        old = arm["requests"][view]
+        req = deepcopy(value["requests"][old])
+        change(req["payload"])
+        key = batch.request_id(**req)
+        value["requests"][key] = req
+        arm["requests"][view] = key
+        # The unchanged guided arm still uses the original request.
+        self.assertNotEqual(old, key)
+        return value
+
+    def test_hash_valid_mismatched_answer_rejected(self):
+        value = self.replace_request(sample(), "cited",
+                                     lambda p: p.update(answer="teal"))
+        with self.assertRaises(ValueError):
+            batch.evaluate(value, lambda *_: self.fail("judge called"), Counter())
+
+    def test_hash_valid_wrong_cited_record_rejected(self):
+        value = self.replace_request(sample(), "cited",
+                                     lambda p: p.update(evidence=["not delivered"]))
+        with self.assertRaises(ValueError):
+            batch.validate(value)
+
+    def test_hash_valid_reordered_cited_records_rejected(self):
+        value = self.replace_request(sample(), "cited",
+                                     lambda p: p.update(evidence=["correction teal", "blue"]))
+        with self.assertRaises(ValueError):
+            batch.validate(value)
+
+    def test_hash_valid_mismatched_official_answer_rejected(self):
+        value = self.replace_request(sample(), "correctness",
+                                     lambda p: p.__setitem__(3, "teal"))
+        with self.assertRaises(ValueError):
+            batch.validate(value)
+
+    def test_hash_valid_mismatched_official_refusal_rejected(self):
+        value = self.replace_request(sample(), "correctness",
+                                     lambda p: p.__setitem__(4, True))
+        with self.assertRaises(ValueError):
+            batch.validate(value)
+
+    def test_canonical_as_of_question_accepted(self):
+        value = sample()
+        old = value["rows"][0]["arms"]["control"]["requests"]
+        for view in ("full", "cited"):
+            req = value["requests"].pop(old[view])
+            req["payload"]["question"] = support.canonical(
+                dict(question="What color?", as_of="2024-01-01"))
+            key = batch.request_id(**req)
+            value["requests"][key] = req
+            for arm in value["rows"][0]["arms"].values():
+                arm["requests"][view] = key
+        batch.validate(value)

@@ -22,6 +22,43 @@ def request_id(case_id, axis, payload):
     return sha256(support.canonical(dict(case_id=case_id, axis=axis, payload=payload)).encode()).hexdigest()
 
 
+def validate_views(requests, row, arm):
+    """Bind all judge views to one proposal and preserve cited source order.
+
+    Individual request hashes alone cannot establish cross-view identity.
+    This checks the private scoring handoff, not semantic entailment.
+    """
+    refs = arm["requests"]
+    status = arm["proposal_status"]
+    if status not in ("hypothesis", "abstain"):
+        return
+    official = requests[refs["correctness"]]["payload"]
+    require(official[4] is row["abstain"])
+    if "category" in row:
+        require(official[0] == row["category"])
+    if status == "abstain":
+        require(official[3] == "ABSTAIN")
+        return
+    full = requests[refs["full"]]["payload"]
+    cited = requests[refs["cited"]]["payload"]
+    require(full["question"] == cited["question"]
+            and full["answer"] == cited["answer"] == official[3])
+    # The original probe also accepts plain questions; production exports
+    # include the as-of date in a canonical JSON envelope.
+    question = full["question"]
+    if question != official[1]:
+        try:
+            envelope = json.loads(question)
+        except (ValueError, TypeError):
+            require(False)
+        require(type(envelope) is dict and set(envelope) == {"question", "as_of"}
+                and envelope["question"] == official[1]
+                and type(envelope["as_of"]) is str and bool(envelope["as_of"]))
+    remaining = iter(full["evidence"])
+    for record in cited["evidence"]:
+        require(any(candidate == record for candidate in remaining))
+
+
 def validate(batch, arms=ARMS):
     require(tuple(arms) in (ARMS, ("alternate",)))
     require(batch["schema"] == "v8-support-judge-batch/1"
@@ -35,7 +72,8 @@ def validate(batch, arms=ARMS):
                 and key == request_id(**req))
         p = req["payload"]
         if req["axis"] == support.AXIS:
-            require(type(p) is dict and set(p) == {"question","evidence","answer"})
+            require(type(p) is dict and set(p) == {"question","evidence","answer"}
+                    and type(p["evidence"]) in (tuple,list))
             support.payload(dict(p,evidence=tuple(p["evidence"])),support.AXIS)
         else:
             require(type(p) in (tuple,list) and len(p) == 6 and p[-1] is None
@@ -53,6 +91,7 @@ def validate(batch, arms=ARMS):
                     require(key in requests and requests[key]["case_id"] == r["case_id"]
                             and requests[key]["axis"] == ("official" if view == "correctness" else support.AXIS))
                     used.add(key)
+            validate_views(requests, r, a)
     require(used == set(requests))
     return requests
 
