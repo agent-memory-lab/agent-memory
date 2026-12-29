@@ -674,3 +674,31 @@ R5b [原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/52
 ### R12-R7a · 独立时间操作数支持能力门（2026-12-29 15:52 CST 轮次）
 
 新增独立探针、5项合同及一次性公开免费标准Ubuntu工作流。12组新自编配对正负控制，问题与来源不变、仅改变提议操作数，隐藏期望标签/控制身份；覆盖闰日、时区本地日、引述参考、错主体/事件、计划实际、否定、更正、区间、冲突、角色、交换操作数。复用固定GPT-OSS-20B及768/256逐次预算，24次唯一调用；只记录脱敏 verdict、统计、权重与协议摘要，所有24正确且零未决才通过合成能力门，formal_gate=false。待云验，未接生产，未使用LongMemEval数据或450留出，学习关闭。R6d不重跑；累计货币账本未核实，不使用付费API。
+
+
+### R12-R7b · R7a 云端结果复核及三路历史QA分层（2026-12-29 16:56 CST 轮次）
+
+[R7a 云端原始作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/52476966034/job/162341945165) 已成功结束，5/5合同，24项回执完整、12组各有一正一负，独立重算与汇总一致。实际 GPT-OSS-20B MXFP4 判对18/24（75%），7/12组两项均正确；正样本8 yes、3 no、1 unresolved，负样本10 no、1 yes、1 unresolved。错误支持为闰日错误日期；错误拒绝为更正、区间未知和未决冲突正例；交换操作数两项均未决。实际24次、6335输入+2558输出=8893 Token；capability_gate=false、formal_gate=false、qa_accuracy=null、actual_cost=null。日志只保留 verdict，不能区分两次未决究竟是输出上限、解析或其他原因。无新增付费API调用。本轮不重复该批推理，不启用该端口、不赋予事实或交付权限。
+
+| 控制族 | 正例预测 | 负例预测 | 判对 |
+| --- | --- | --- | --- |
+| relative_day_leap | yes | yes | 1/2 |
+| source_local_day | yes | no | 2/2 |
+| reported_reference | yes | no | 2/2 |
+| wrong_subject | yes | no | 2/2 |
+| wrong_event | yes | no | 2/2 |
+| planned_vs_actual | yes | no | 2/2 |
+| negative_event | yes | no | 2/2 |
+| correction | no | no | 1/2 |
+| interval_precision | no | no | 1/2 |
+| unresolved_conflict | no | no | 1/2 |
+| speaker_reference | yes | no | 2/2 |
+| operand_swap | unresolved | unresolved | 0/2 |
+
+冻结模型权重 `52f57ab7d3df3ba9173827c1c6832e73375553a846f3e32b49f1ae2daad688d4`，suite `a9cce16a5f74db33e439e29248848d7160710a0dccce89af85aa856913ecdeca`，rubric `da65b8aee429ad9197677ba11b325726c0c148ba2866ee38f6737297e2f8dae4`。不修改旧冻结协议、不重跑。
+
+设计复核：R7a 将“是否支持提议”与“是否存在唯一精确事实”混在一个二值任务里；interval_precision 的正例是“精确日未知”，unresolved_conflict 的正例是“存在两个未决日”，问题本身又询问能否确定精确日。因此这两项 No 可能包含问句/标签方向歧义，不能事后改判或视为根因已证实。闰日 false_accept 不受此歧义解释，能力门仍失败。后续区分 (1) 原文是否支持事件、主体、参考时间与状态，(2) 事实状态 supported / contradicted / missing / contested，(3) 计算结果的精度 day / interval / unknown；模型只提议原文跨度及参考关系，宿主校验版本、来源、当前权限并对已验证参考点进行确定性计算；保留未决的语义状态及执行状态，禁止把合法未知当作运行失败或把运行失败当作正确拒答。模型 Yes 不足以授权。正式 LongMemEval 的时长评分允许 off-by-one（https://github.com/xiaowu0162/LongMemEval/blob/main/src/evaluation/evaluate_qa.py），内部精确日期/操作数与授权门继续严格，单列两个指标而不放宽门槛。
+
+另重读历史 K 同条件真实三路原作业 https://github.com/agent-memory-lab/agent-memory/actions/runs/51979203316/job/160711531199 ，50唯一 ID、44可答、79标注轮复算。BM25/E5/RRF 严格诊断 yes 15/17/16（50题，E5差+4pp [−6,+16]，RRF差+2pp [−6,+12]，历史题级探索区间）；44可答的组包齐26/30/31、yes且标注引用齐8/11/11，不等于语义支持。11道时间题三臂 yes 0/1/1（E5/RRF 同一题）；三臂各5题组包齐，三臂均不判对但至少一臂组包齐的时间题4道、全部可答题18道。三臂任何一个曾判对20/50，不是可部署策略。E5查询及构建共5038批、5867959输入Token，不能把选证或检索改善等同最终QA收益。K历史1024完整输入档，不与R3 512或R6d跨批直接比较。裁判未人工校准。下一批优先复用K/R3已完成对照，在固定50开发题上先核验原文/事件/操作数提案和可靠Reader/裁判，再进行新的同完整预算真实QA（不按金标或后验题号路由，不启动同一批）；暂不增加新合成规模。450留出不预测不评分，04学习关闭，默认策略不变。
+
+01独立故障域待验；02/03语义端口门失败，真实QA及主动补查独立收益未验；03增量经济性待验；04学习关闭。dev/v8 R11 4d2903f4、#82 R12 fe4d2be0仍草稿，#50/#74已合；#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24，所有对应开放PR Container成功。9项取消macOS作业日志再次404 BlobNotFound，无代码根因证据，不盲重跑。累计货币账本未核实，无新增付费调用、无新增模型作业、未动450，无自动合并或SOTA结论。当前提交仅登记真实负结果及新实验设计，完整CI及真实QA待验。
