@@ -864,3 +864,21 @@ R9e 真实开发集作业52570635847已成功（28/28合同；零生成）。独
 **下一实验门（尚未运行）**：先固定可复核语义参考与可用Reader；同一固定开发50题、同完整预算、同裁判。首轮合法拒答只是一种模型提议，不是证据缺失证明。分别对照单次强原文RAG、等调用固定复答、等调用固定补查、前提缺口驱动补查；另记录拒答复核前后的真实原文、证据是否改变、合法未知、无效输出、预算阻断、错误翻转与追加调用的净收益。先复用已有固定包，盲选不得用标注齐全、题号或Oracle结果作为线上触发器。若语义复核不能证明存在可改变结论的缺口，不进行无意义补查；原生授权/时态/版本终验不可省略。没有人工校准的真实分数仍为诊断，未证明新策略收益。参考 [task-conditioned utility](https://arxiv.org/abs/2611.03930) 的固定Reader、同filler反事实及全成本计量，[Super-Mem](https://arxiv.org/abs/2612.34056) 的关系组织与互补补查；均为不同协议的外部研究，不计V8成绩。
 
 集成R11 4d2903f4、#82草稿fe4d2be0、#76检查点未漂移。#50/#74已合；#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24，所有对应开放PR Container工作流成功，8开放PR无review/thread，九项取消macOS作业日志再次404 BlobNotFound，无代码根因证据不盲目复跑。01故障域待验、02/03真实有据收益待验、03增量经济性待验、04学习关闭。无生产源码改变、新模型生成、付费调用或留出评测；累计货币账本、完整新SHA CI、双库及正式SOTA仍待验，不合并。
+
+
+### R12-R10d · 真实答案正确性与声明支持解耦（2026-12-30 05:54 CST 启动轮）
+
+重取 R3 [作业0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52364086437/job/161963191374)、[作业1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52364086437/job/161963190853) 和 14B [作业0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52592331835/job/162736755175)、[作业1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52592331835/job/162736754563)。各50条实际 verdict，唯一ID、类别、拒答标志、required、packed_hits及完整Prompt摘要逐题一致。按可答题、实际提出答案(hypothesis)、标注组包齐全/未齐分层，复算三个独立裁判视图（correctness/full/cited），无新推理。
+
+| Reader / 可答题分层 | 全部 | hypothesis | 三视图均yes | correctness=no、full/cited均yes | correctness=yes、至少一支持视图非yes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9B / 标注齐全 | 21 | 20 | 10 | 1 | 1 |
+| 9B / 标注未齐 | 23 | 12 | 2 | 5 | 0 |
+| 14B / 标注齐全 | 21 | 14 | 10 | 0 | 2 |
+| 14B / 标注未齐 | 23 | 4 | 0 | 3 | 0 |
+
+9B 32条可答hypothesis中双支持yes共18、其中6正确性no；14B 18条中双支持yes共13、其中3正确性no。9B可答hypothesis存在2例full=no/cited=yes，14B有1例；14B另有1例正确性yes/full=unresolved/cited=yes。6拒答题另报，不混入上述分母。真实裁判未人工校准，不能把三视图矛盾直接当作模型事实错误，不能从摘要推断具体遗漏内容。
+
+源码 v8_source_support_probe.py 的 RULE 明确允许每条声明有据但答案不完整，并把完整性和正确性分离；v8_source_support_batch.py 的 supported_correct 则联合严格正确和两个支持视图。这些统计表明只用source-support作为停止或学习奖励不成立，且部分答案并非必然语义错误。下一轮不要再增加无关关系审查；先复用现有EvidenceRequirement/ReaderAssessment，独立区分请求的必要前提是否覆盖、每项已声明内容是否有据、时态/版本冲突及执行状态。对合法部分答案保留有效声明，不把全体标注齐全当作充分性证明。新四路对照仍冻结单次强原文RAG、等调用复答、固定补查、前提缺口补查；每个分支记录实际证据变化、完整性与支持的分离、净修复/退化及总成本。前提从问题盲生成，不用gold或题号驱动。后续人工校准需可授权复核的预测/引用正文，摘要不能替代，不公开原始语料。
+
+本轮 dev/v8 R11 4d2903f4、#82 R12草稿 fe4d2be0、#76检查点未漂移。#50/#74已合；#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24，所有相应Container工作流成功；9个取消macOS作业日志再次返回404 BlobNotFound，无代码根因证据不盲重跑。01独立故障域待验、02/03真实有据收益待验、03增量经济性待验、04学习关闭。本轮无新模型生成、付费调用、留出预测评分或合并；累计货币账本、人工校准、完整新SHA CI、双库和正式97/97/93/88 SOTA待验。公开LongMemEval原论文的fact-augmented key、时间感知查询扩展与session decomposition可作为强原文基线机制（https://arxiv.org/abs/2410.10813），非本轮新增成绩。
