@@ -610,3 +610,8 @@ R2 冻结 f2c500c6 的[专项作业52363199187 / 161960167402](https://github.co
 冻结 fa3f495f，[R4a作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/52394443936/job/162066961280) 全步骤成功，能力门失败。完整16条唯一 case/arm 回执与8组 request SHA256 配对相同，独立从逐条日志重算汇总与 RESULT 匹配（未执行仓库 Python 审计器）。legacy：0/8 结构有效（6 incomplete、2 invalid row），0/8 整例、0/16 逐来源有效正确；compact：8/8 有效、0/8 整例、5/16 逐来源正确，错误支持1、错误无关2，反证0/2，第一位置5/8、第二位置0/8且全部为U。跨主体问题反转仍输出SU，不能证明真实主体绑定；错误无关包括两条不确定来源。全部16次 finish=stop，无截断。两臂同时变更指令/格式，不能独立归因；不认为约束解码即可解决语义问题。
 
 实际16次生成，输入4658、输出36、合计4694 token；legacy 2301+28、compact 2357+8，模型调用累计约160.29/159.63秒，不是端到端部署时延。标准公开runner身份核验通过；actual_cost=null，formal_gate=false，qa_accuracy=null；未启动重复推理或付费API。本轮不读取450留出，学习关闭。集成 R11 4d2903f4，#82 fe4d2be0 草稿、零审查与线程，#50/#74已合，其他指定PR仍open，#78/#79各22/24、#82 19/24，所有指定开放PR Container success；9项取消日志仍404，未盲重跑。下一步按plan冻结同包Reader对照及开发标签隔离oracle诊断；真实裁判校准、累计货币账本、同成本主动补查、独立故障域、完整CI及SOTA均待验。参考 LongMemEval 原论文 https://arxiv.org/abs/2410.10813 与原文强RAG控制研究 https://arxiv.org/abs/2610.24671，后者异协议报告显式记忆未稳定优于强原文RAG，不替代同条件复现。
+
+
+### R12-R5a · 固定证据 Reader 预检（2026-12-29）
+
+重新读取 R3 两个实际日志（52364086437 / 161963191374、161963190853），50/50 唯一控制组请求均有原 Prompt SHA256 及实际输入 token；分片 12308/12405，合计24713（输入范围461–512）。预测与重放摘要一致，固定 cohort 摘要一致；仅投影 ID、Prompt SHA256、输入 token 与分片来源/摘要，不写标签、原文或响应。新增 `v8_fixed_reader_preflight` 以原有盲数据检查、原 BM25 top64、原512完整模板及固定 Reader 的零生成 tokenizer 恢复全部有序原文包，逐题核对原 Prompt 和 token，任一失败阻断整体；完整后仅私有写入原文包，日志只记 seal 摘要、数量、token、零生成。专项4项合同及既有R3审计合同待公开标准免费runner验证，真实50题原文恢复尚未运行，独立Reader推理/人工裁判校准待验。禁止重跑旧R3、禁止450留出、默认和学习关闭，新增付费调用0。跨Reader仅比较固定原文与各自真实模板，不将Reader收益归为Memory收益。

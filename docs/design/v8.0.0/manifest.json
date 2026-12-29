@@ -302,7 +302,11 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
-    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
+    "experiments/public_longmemeval/v8_r3_fixed_reader_receipts.json": "e2a2af664da92b8d4aa2da460e9b21d8363466b0",
+    "experiments/public_longmemeval/v8_fixed_reader_preflight.py": "0c09fe5d51c778c600acda34a2eb262dc1f3c713",
+    "experiments/public_longmemeval/tests/test_v8_fixed_reader_preflight.py": "f398f6f3645090fe496afc27b3f1bc68fafe4770",
+    ".github/workflows/v8-fixed-reader-contract-1229.yml": "312029ae779c665685054a2cfedc31b204f6d4d1"
   },
   "sha256": "078b36a96b0ab51e8417439dc084652a1a7971438a55e5ec954432177a9a56e4",
   "document_hashes": {
@@ -344,7 +348,7 @@
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
-    "docs/design/v8.0.0/task.md": "3a83468d9ef6a99f3abb26314db51f53a7e33f90cb0c903f777efc345270b89e",
+    "docs/design/v8.0.0/task.md": "a953c4ab208cdf29d78ec41ccbd597d9a04938ca1abd7f33acc67bebdc386284",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
