@@ -6,6 +6,7 @@ Oversize native templates are reported, not truncated.
 """
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -28,6 +29,27 @@ PACKET_SHA = "57418e2feef3cd59f2ed6a91d754136a18902ff6a5d9ab1d014204e7a0964729"
 INPUT, OUTPUT, SEED = 512, 64, 20261225
 ARM = "alternate"
 require = fixed.require
+
+
+@dataclass(frozen=True, slots=True)
+class ReaderSpec:
+    model: str
+    revision: str
+    weight: str
+    schema: str
+    direct: bool = False
+
+
+DEFAULT_SPEC = ReaderSpec(MODEL, REVISION, WEIGHT, "v8-fixed-reader-qa/1")
+QWEN14B_SPEC = ReaderSpec("Qwen3-14B-Q4_K_M.gguf",
+    "c75e7b2d0234068f674a1bacf548ea32e27ccd29",
+    "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0",
+    "v8-fixed-reader-14b-qa/1", True)
+
+
+def reader_pins(spec):
+    require(spec in (DEFAULT_SPEC, QWEN14B_SPEC))
+    return dict(schema=spec.schema, revision=spec.revision, weight_sha=spec.weight)
 
 
 def sealed(path, digest):
@@ -61,13 +83,15 @@ def native_prompt(msg, render):
     return prompt
 
 
-def open_reader(path, max_calls):
+def open_reader(path, max_calls, *, spec=DEFAULT_SPEC):
     import llama_cpp
     from jinja2 import StrictUndefined
     from jinja2.sandbox import ImmutableSandboxedEnvironment
-    require(llama_cpp.__version__ == "0.3.23" and qa.sha(path) == WEIGHT
-            and (path.parent / "revision").read_text().strip() == REVISION
-            and max_calls in (0, 25))
+    reader_pins(spec)
+    require(llama_cpp.__version__ == "0.3.23" and path.name == spec.model
+            and qa.sha(path) == spec.weight
+            and (path.parent / "revision").read_text().strip() == spec.revision
+            and max_calls in ((0, 8, 25) if spec.direct else (0, 25)))
     model = llama_cpp.Llama(model_path=str(path), n_ctx=1152, n_batch=128, n_ubatch=128,
                             n_threads=4, n_threads_batch=4, n_gpu_layers=0,
                             seed=SEED, verbose=False)
@@ -82,8 +106,14 @@ def open_reader(path, max_calls):
     def special(token):
         return model.detokenize([token], special=True).decode() if token >= 0 else ""
     def render(msg):
-        return compiled.render(messages=msg, add_generation_prompt=True, tools=None,
-                               bos_token=special(model.token_bos()), eos_token=special(model.token_eos()))
+        kwargs = dict(messages=msg, add_generation_prompt=True, tools=None,
+                      bos_token=special(model.token_bos()), eos_token=special(model.token_eos()))
+        if spec.direct:
+            kwargs["enable_thinking"] = False
+        prompt = compiled.render(**kwargs)
+        if spec.direct:
+            require(prompt.endswith("<think>\n\n</think>\n\n"))
+        return prompt
     def encode(prompt):
         return model.tokenize(prompt.encode(), add_bos=False, special=True)
     meter = Counter()
@@ -213,7 +243,7 @@ def judge_batch(prediction, prompts, data, digest, cohort):
     return out
 
 
-def main():
+def main(spec=DEFAULT_SPEC):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("collect", "export"))
     parser.add_argument("packets", type=Path)
@@ -227,11 +257,12 @@ def main():
     cohort = shards.official_cohort()
     keys = shards.partition(cohort, args.shard)
     packet = sealed(args.packets, PACKET_SHA)
-    render, count, predict, meter, template = open_reader(args.weights / MODEL, 25 if args.mode == "collect" else 0)
+    render, count, predict, meter, template = open_reader(args.weights / spec.model,
+        25 if args.mode == "collect" else 0, spec=spec)
     prompts = all_prompts(packet, render, count)
-    pins = dict(schema="v8-fixed-reader-qa/1", packet_sha=PACKET_SHA,
+    pins = dict(reader_pins(spec), packet_sha=PACKET_SHA,
                 cohort_sha=shards.cohort_digest(cohort), shard=args.shard,
-                revision=REVISION, weight_sha=WEIGHT, template_sha=template, input_limit=INPUT,
+                template_sha=template, input_limit=INPUT,
                 output_limit=OUTPUT, seed=SEED, formal_gate=False)
     if args.mode == "collect":
         require(args.digest is None and args.data is None and args.batch is None)
