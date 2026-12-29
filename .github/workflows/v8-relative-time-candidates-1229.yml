@@ -1,0 +1,61 @@
+name: R12 R6c blind relative-calendar candidates
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-relative-time-candidates-1229.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-r6c-1229-once
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '8b9223dd325af5d6b63ea130936f124d7d1e9489'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      PYTHONHASHSEED: '0'
+    steps:
+      - name: Confirm single authorized free public runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data=json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs=[r for r in data["workflow_runs"] if r.get("path","").split("@")[0]==".github/workflows/v8-relative-time-candidates-1229.yml"]
+          assert len(runs)==1 and str(runs[0]["id"])==os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"]==1
+          '
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify relative-calendar contracts
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_temporal_inventory experiments.public_longmemeval.tests.test_v8_relative_time_candidates
+      - name: Prepare frozen blind development input
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Run blind relative-calendar coverage only
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          python -m experiments.public_longmemeval.v8_relative_time_candidates "$RUNNER_TEMP/prepared"
+      - name: Clean private data
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
