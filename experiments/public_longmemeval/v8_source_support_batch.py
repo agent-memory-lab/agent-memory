@@ -22,7 +22,8 @@ def request_id(case_id, axis, payload):
     return sha256(support.canonical(dict(case_id=case_id, axis=axis, payload=payload)).encode()).hexdigest()
 
 
-def validate(batch):
+def validate(batch, arms=ARMS):
+    require(tuple(arms) in (ARMS, ("alternate",)))
     require(batch["schema"] == "v8-support-judge-batch/1"
             and batch["shard"] in (0,1) and len(batch["rows"]) == 25
             and len({r["case_id"] for r in batch["rows"]}) == 25
@@ -40,7 +41,7 @@ def validate(batch):
             require(type(p) in (tuple,list) and len(p) == 6 and p[-1] is None
                     and type(p[4]) is bool)
     for r in batch["rows"]:
-        require(set(r["arms"]) == set(ARMS) and type(r["abstain"]) is bool)
+        require(set(r["arms"]) == set(arms) and type(r["abstain"]) is bool)
         for a in r["arms"].values():
             require(set(a["requests"]) == set(VIEWS))
             status = a["proposal_status"]
@@ -56,8 +57,8 @@ def validate(batch):
     return requests
 
 
-def evaluate(batch, classify, usage):
-    requests = validate(batch)
+def evaluate(batch, classify, usage, arms=ARMS):
+    requests = validate(batch, arms=arms)
     receipts = {}
     meter = lambda: {k:usage.get(k,0) for k in ("calls","input","output")}
     require(not any(meter().values()))
@@ -106,7 +107,7 @@ def evaluate(batch, classify, usage):
                   n=len(rows), reader_usage=batch["reader_usage"], judge_usage=meter(),
                   distinct_judge_requests=len(receipts), arms={}, formal_gate=False,
                   qa_accuracy=None, actual_cost=None)
-    for name in ARMS:
+    for name in arms:
         a = [r["arms"][name] for r in rows]
         result["arms"][name] = dict(strict_yes=sum(x["strict"]=="yes" for x in a),
             unresolved=sum(x["strict"]=="unresolved" for x in a),
@@ -116,7 +117,8 @@ def evaluate(batch, classify, usage):
             cited_supported=sum(bool(x["views"]["cited"] and x["views"]["cited"]["verdict"]=="yes") for x in a),
             wrong_refusal=sum(not r["abstain"] and x["proposal_status"]=="abstain" for r,x in zip(rows,a)),
             wrong_answer_on_refusal=sum(r["abstain"] and x["proposal_status"]=="hypothesis" for r,x in zip(rows,a)))
-    result["paired"] = dict(repaired=sum(r["arms"]["guided"]["strict"]=="yes" and r["arms"]["control"]["strict"]!="yes" for r in rows),
+    if tuple(arms) == ARMS:
+        result["paired"] = dict(repaired=sum(r["arms"]["guided"]["strict"]=="yes" and r["arms"]["control"]["strict"]!="yes" for r in rows),
                             regressed=sum(r["arms"]["guided"]["strict"]!="yes" and r["arms"]["control"]["strict"]=="yes" for r in rows))
     return rows,result
 
