@@ -331,3 +331,11 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 [5d86d4c CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867760) 21/24成功，三项 macOS 取消；三平台 public-longmemeval-offline 各304项，302通过2跳过，上一批4项 rerank 合同全部逐项通过；core、postgres-live 与[双架构容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867811)成功。三取消日志404 BlobNotFound，不能判代码故障。dev/v8 仍4d2903f4，#82 仍草稿，无审批/未解决线程，不合并。
 
 本批新增独立 v8_rerank_run.py，复用 K 的盲选和实际完整模板计量，仅 RRF/reranked 两臂生成，BM25/E5 仅保留发现排序作 RRF 独立回放核验。固定50开发题、1024/64完整模板、最多100次Reader，实际完整Prompt完全相同时共享物理生成，逻辑用量各臂独立计量；固定预测摘要、原文可见范围、精确同池排列、独立重放组包及Prompt摘要、物理/逻辑回执、E5构建及查询、BGE未padding与padding硬限均检查。复用独立评分器，报告 RRF 配对控制与真实裁判诊断（非正式准确率）；既有K/R12路径默认不变。四项新增合同待云CI。实际权重兼容性与资源预检、单次免费执行工作流仍需接入验证；本轮未启动新的模型实验，不重复旧实验。裁判校准、完整成本及独立时延、450留出仍待验，不改默认或学习。
+
+### R12-R10k · 2026-12-31 02:56 CST 真实QA与独立裁判复盘
+
+以 [分片0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52684246479/job/163045448119) 与 [分片1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52684246479/job/163045447911) 的 50 个唯一开发 ID、44 可答/6 拒答及同一 cohort 摘要为依据。BM25 direct / 固定 append 的候选标注齐全 39/44、39/44，实际组包 28/44、31/44，引用齐全 19/44、20/44，strict 18/50、16/50，有据正确 11/44、11/44；配对修1退3，探索性题级95%区间[-12,+4]pp。不是正式QA或独立同协议SOTA；原始回答未保留、裁判未校准。Oracle Direct历史 [日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51919044517/job/160521670415) 的9道可行时间题判yes为0，跨批仅诊断，不是Reader理论上限。
+
+本轮重新聚合两分片65个实际 hypothesis 的三个裁判视图（direct 32、append 33）。其中正确性 no 但 full/cited 均 yes 为6/32、5/33（可答各5，另direct一条应拒）；正确性 yes 但至少一个支持视图未通过为3/32、1/33。两个支持视图均有效的62条中7条二值判定不一致，另3条full unresolved。不能把支持与正确性当同一个指标，也不能把同模型三视图当独立人工标注。物理Reader 202227 tokens，物理独立裁判202582 tokens（其中输出14435），约占本次已计量模型总token的50.04%；逻辑full视图146959/208223 tokens，占70.58%。这些是离线评估开销，不是生产Verifier成本，实际货币成本未知；共享调用的逻辑耗时非独立部署P95。
+
+优先复用 dev/v8 已有 temporal_join.py 的宿主 EventDateOperand / DateWitness / compile_day_join / assess_day_join，原文跨度、来源修订及精确日期运算已有独立合同，语义主体、事件和时态绑定仍须可信验证，不得把日期字符串匹配当蕴含证明。#83（独立原生批次）仍仅支持否决，不能直接组合 day-join verifier、graph、census 等；不要另建日期运算器或绕过终验。先隔离真实Reader、独立裁判及前提核验能力，再决定最小组合；四状态驱动补查/复答/冲突裁决须以同完整总预算比较。金标只参与独立后验诊断，不作为策略输入，450留出不动。

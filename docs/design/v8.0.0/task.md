@@ -408,3 +408,9 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 [5d86d4c CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867760) 21/24成功，三项 macOS 取消；三平台 public-longmemeval-offline 各304项，302通过2跳过，上一批4项 rerank 合同全部逐项通过；core、postgres-live 与[双架构容器](https://github.com/agent-memory-lab/agent-memory/actions/runs/52198867811)成功。三取消日志404 BlobNotFound，不能判代码故障。dev/v8 仍4d2903f4，#82 仍草稿，无审批/未解决线程，不合并。
 
 本批新增独立 v8_rerank_run.py，复用 K 的盲选和实际完整模板计量，仅 RRF/reranked 两臂生成，BM25/E5 仅保留发现排序作 RRF 独立回放核验。固定50开发题、1024/64完整模板、最多100次Reader，实际完整Prompt完全相同时共享物理生成，逻辑用量各臂独立计量；固定预测摘要、原文可见范围、精确同池排列、独立重放组包及Prompt摘要、物理/逻辑回执、E5构建及查询、BGE未padding与padding硬限均检查。复用独立评分器，报告 RRF 配对控制与真实裁判诊断（非正式准确率）；既有K/R12路径默认不变。四项新增合同待云CI。实际权重兼容性与资源预检、单次免费执行工作流仍需接入验证；本轮未启动新的模型实验，不重复旧实验。裁判校准、完整成本及独立时延、450留出仍待验，不改默认或学习。
+
+### R12-R10k · 2026-12-31 02:56 CST 真实QA与独立裁判复盘
+
+本轮复核 dev/v8 R11 4d2903f4、#76 f643c70d、#82 fe4d2be0、#83 7dff0834；#50/#74已合，#71/#72/#76/#80/#81 CI workflow success，#78/#79各22/24、#82 19/24、#83 21/24，所有 Container workflow success。12个取消job日志重新获取均404 BlobNotFound；不重复启动或放宽验收。#82/#83 reviews/threads均0。#83仍草稿，原生同快照PG与真实语义模型待验，不合并。
+
+新增实际日志诊断见[架构记录](architecture-r12.md)：65个hypothesis三视图判定联合统计；33个full/cited均yes中11个正确性no（可答10，应拒1），3个full未决，7个有效二值支持判定不一致。Reader与裁判物理token 202227/202582；前者不是完整生产成本，后者不是线上Verifier成本。R10k已有有据正确11/44两臂相同；原R12-D同作业[日志](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008) ACTIVE_COVERAGE与ACTIVE_VERDICT各50条，预测摘要21ec53965c70237f9b17307be4d6e8cdaf5352f95443f95f5ba367d27defe512，三组17/16/7 of50判yes，189次Reader调用，153888输入/2178输出，正式门false、费用未知。均历史真实诊断，未重复推理。冻结下一批校准及等预算对照顺序见[计划](plan.md)。本批只同步实验架构/计划/任务/清单，不修改代码、生产默认、旧评分或推理工作流；未新增付费调用、450留出不动、04关闭。
