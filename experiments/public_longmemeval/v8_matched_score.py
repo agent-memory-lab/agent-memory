@@ -151,9 +151,26 @@ def evaluate(prediction, digest, cohort, data, classify=None, *, shared_review=F
     return rows, seal["usage"]
 
 
+def strict_verdict(row, policy, channel):
+    """Diagnostic: an affirmative judge cannot rescue the wrong answer state.
+
+    Keep the raw judge result separately. A known state mismatch is a
+    failure even if its semantic verdict is unresolved; absent delivery is
+    not a refusal. This function never changes predictions or calls a model.
+    """
+    arm = row["arms"][policy]
+    verdict = arm[channel + "_verdict"]
+    matched.require(verdict in {"yes", "no", "unresolved", "no_delivery"})
+    if verdict == "no_delivery":
+        return verdict
+    expected = "abstain" if row["abstain"] else "hypothesis"
+    return verdict if arm[channel + "_status"] == expected else "no"
+
+
 def summarize(rows, semantic):
     summary = dict(n=len(rows), answerable=sum(not r["abstain"] for r in rows),
-                   formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={})
+                   formal_gate=False, qa_accuracy=None, actual_cost=None, arms={}, paired={},
+                   strict_paired={})
     for policy in matched.POLICIES:
         counts = Counter()
         arms = [r["arms"][policy] for r in rows]
@@ -167,6 +184,9 @@ def summarize(rows, semantic):
                 if semantic:
                     verdict = a[channel + "_verdict"]
                     counts[channel + "_" + verdict] += 1
+                    strict = strict_verdict(r, policy, channel)
+                    counts[channel + "_strict_" + strict] += 1
+                    counts[channel + "_yes_wrong_state"] += int(verdict == "yes" and strict != "yes")
                     counts[channel + "_yes_on_answerable"] += int(verdict == "yes" and not r["abstain"])
                     counts[channel + "_yes_on_refusal"] += int(verdict == "yes" and r["abstain"])
                     counts[channel + "_yes_and_all_cited"] += int(verdict == "yes" and a[channel + "_cited_complete"])
@@ -179,6 +199,9 @@ def summarize(rows, semantic):
             for channel in CHANNELS:
                 yes = counts[channel + "_yes"]
                 stats[channel + "_tokens_per_yes"] = (counts["input"] + counts["output"]) / yes if yes else None
+                strict_yes = counts[channel + "_strict_yes"]
+                stats[channel + "_tokens_per_strict_yes"] = (
+                    (counts["input"] + counts["output"]) / strict_yes if strict_yes else None)
         summary["arms"][policy] = stats
     if semantic:
         for base in ("review_only", "fixed_probe"):
@@ -188,6 +211,16 @@ def summarize(rows, semantic):
                     summary["paired"][f"adaptive_minus_{base}/{channel}/{subset}"] = compare(
                         [r["arms"]["adaptive"][field] for r in selected],
                         [r["arms"][base][field] for r in selected])
+        for candidate, base in (("adaptive", "review_only"), ("adaptive", "fixed_probe"),
+                                ("fixed_probe", "review_only")):
+            for channel in CHANNELS:
+                for subset, selected in (("all", rows),
+                                         ("answerable", [r for r in rows if not r["abstain"]]),
+                                         ("refusal", [r for r in rows if r["abstain"]])):
+                    if selected:
+                        summary["strict_paired"][f"{candidate}_minus_{base}/{channel}/{subset}"] = compare(
+                            [strict_verdict(r, candidate, channel) for r in selected],
+                            [strict_verdict(r, base, channel) for r in selected])
     return summary
 
 

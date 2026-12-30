@@ -342,8 +342,14 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 
 ### R12-E · 2026-12-31 05:54 CST：恢复路由的可达上界与状态分辨率
 
-重新读取实际 [shard 0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693426) / [shard 1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693084)，运行代码 5b802af2。50条覆盖与50条判分共同字段逐题一致；两个25题分片与本分支固定 development.case-ids.json 排序交错切分完全一致；逻辑调用/输入/输出与两个SHARD_RESULT相等。按正确回答/拒答状态且裁判yes，review_only/adaptive/fixed_probe 提案分别17/17/17，交付12/7/4。三臂后验任取最佳已有提案仅20/50（14题三臂均对，30题均无正确提案）；最佳已有交付仅14/50（3题三臂均对，36题均无正确交付）。无符合应有状态但判分未决的记录；no_delivery不能作为裁判未决或正确拒答。上述是固定已观察候选的后验包络，不是模型理论上限、实际路由策略或正式QA。对比最优单臂的提案/交付，理想选择最多+6/+4pp；仅review_only和adaptive的交付并集13/50。
+重新读取实际 [shard 0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693426) / [shard 1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693084)，运行代码 5b802af2。50条覆盖与50条判分共同字段逐题一致；两个25题分片与本分支固定 development.case-ids.json 排序交错切分完全一致；逻辑调用/输入/输出与两个SHARD_RESULT相等。按正确回答/拒答状态且裁判yes，review_only/adaptive/fixed_probe 提案分别17/17/16（raw judge yes 为17/17/17），交付12/7/4。三臂后验任取最佳已有提案仅20/50（14题三臂均对，30题均无正确提案）；最佳已有交付仅14/50（3题三臂均对，36题均无正确交付）。无符合应有状态但判分未决的记录；no_delivery不能作为裁判未决或正确拒答。上述是固定已观察候选的后验包络，不是模型理论上限、实际路由策略或正式QA。对比最优单臂的提案/交付，理想选择最多+6/+4pp；仅review_only和adaptive的交付并集13/50。
 
 共享评估状态为 missing 35（其中5应拒、30可答；14可答初包标注齐全）、conflict 4（4初包标注齐全）、unknown/review_invalid 11（其中8初包标注齐全），sufficient 0。三层提案并集12/3/5，交付并集12/2/0，不能把标注齐全等同语义充分，也不能用金标决定策略。两分片真实物理Reader 200次/156444输入/2537输出；逻辑300次/222506输入/4205输出，独立裁判82次；共享时延非独立部署P95，货币成本未核。前三轮发现的新来源守卫与状态失败继续有效：只事后恢复被守卫拦截的正确提案，adaptive/fixed最多11/50，低于review_only 12/50。
 
 因此，不再以增加现有恢复路由或重复确定性同输入生成作为主要假设。先在相同盲证据包和明确总预算下隔离Reader能力与记忆策略，独立校准前提语义/拒答和裁判；真实候选私有保留必须在获授权可审查云环境且不得公开上传。优先比较当前Reader/能力更强的Reader各自的强原文RAG直接回答及最小前提驱动恢复；不同Reader只作能力因子对照，同Reader内部才判记忆策略净收益。恢复需要可验证的新信息或明确反馈，不能把相同确定性prompt重放当认知恢复。仍保留已有效的原生权限、来源版本、完整读集终验；复用temporal_join而非新建日期计算器。相关外部证据：[Memory Tax](https://arxiv.org/abs/2610.34073)（2026-10-25，作者研究11系统/3基准/3骨干，90/99组合低于naive RAG；不同协议仅参考）。
+
+### R12-E · 2026-12-31 07:53 CST：严格状态诊断与配对区间
+
+重新匹配两个历史分片50条覆盖与50条判分的全部共同字段，发现固定补查有1道应拒知识更新题生成 hypothesis，却被裁判判yes（提案及交付同一错误状态）；不能计为正确状态。修正提案为 review_only/adaptive/fixed 17/17/16，交付12/7/4；此前并集20/14与共同正确14/3不变。raw yes 仍为17/17/17与12/7/5。基于正确状态且judge=yes，adaptive相对review_only提案修2退2、0pp，题级配对经验bootstrap精确分布95%分位区间[-8,+8]pp；交付修1退6、-10pp，[-20,0]pp，精确McNemar p=0.125。fixed相对review_only提案修2退3、-2pp，[-10,+6]pp；交付修1退9、-16pp，[-28,-4]pp，p=0.021484375。未经裁判校准、未按对话聚类，均探索性，不是正式验收或因果结论。
+
+新增离线 scorer 的 strict_verdict、strict计数、strict_paired、wrong_state 和每strict-yes token；旧raw诊断保持，预测/裁判调用/生产终验不变；两项非模型合同待云CI。历史原始回答不可恢复，不重复推理。源码另核实 v8_active_qa.load_model 已有 receipt_observer，但 v8_matched_qa 与 v8_reader_blind 入口未传入，下一批需将脱敏物理回执与逐阶段解析类别绑定，复用 v8_reader_span_probe 的约束而非重造适配器。仍需独立人审及费用账本。

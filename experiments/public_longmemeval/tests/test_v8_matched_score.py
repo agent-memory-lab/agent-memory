@@ -29,6 +29,44 @@ class TestMatchedScore(unittest.TestCase):
         self.assertEqual(result["resolved_pairs"], 2)
         self.assertEqual(result["full_delta_bounds_pp"], [-25.0, 25.0])
 
+    def test_strict_verdict_does_not_treat_wrong_state_as_success(self):
+        for abstain, status, raw, expected in (
+                (True, "hypothesis", "yes", "no"),
+                (False, "abstain", "yes", "no"),
+                (True, "hypothesis", "unresolved", "no"),
+                (True, "abstain", "unresolved", "unresolved"),
+                (False, "hypothesis", "yes", "yes"),
+                (True, "abstain", "yes", "yes"),
+                (True, "partial", "no_delivery", "no_delivery")):
+            row = dict(abstain=abstain, arms={"fixed_probe": {
+                "proposal_status": status, "proposal_verdict": raw}})
+            self.assertEqual(score.strict_verdict(row, "fixed_probe", "proposal"), expected)
+            self.assertEqual(row["arms"]["fixed_probe"]["proposal_verdict"], raw)
+
+    def test_strict_summary_separates_raw_yes_and_refusal_mismatch(self):
+        rows = []
+        for abstain in (False, True):
+            arms = {}
+            for policy in score.matched.POLICIES:
+                status = "abstain" if abstain and policy != "fixed_probe" else "hypothesis"
+                arm = dict(calls=2, input=10, output=2, probes=0, initial_complete=0,
+                           sent_complete=0, ms=1.0, retrieval_ms=0.1)
+                for channel in score.CHANNELS:
+                    arm.update({channel + "_status": status, channel + "_verdict": "yes",
+                                channel + "_cited_complete": 0})
+                arms[policy] = arm
+            rows.append(dict(abstain=abstain, arms=arms))
+        report = score.summarize(rows, True)
+        fixed = report["arms"]["fixed_probe"]
+        self.assertEqual(fixed["counts"]["delivery_yes"], 2)
+        self.assertEqual(fixed["counts"]["delivery_strict_yes"], 1)
+        self.assertEqual(fixed["counts"]["delivery_yes_wrong_state"], 1)
+        self.assertEqual(fixed["delivery_tokens_per_strict_yes"], 24)
+        self.assertEqual(report["strict_paired"]["fixed_probe_minus_review_only/delivery/all"]
+                         ["full_delta_bounds_pp"], [-50.0, -50.0])
+        self.assertFalse(report["formal_gate"])
+        self.assertIsNone(report["qa_accuracy"])
+
     def test_unresolved_is_not_failure_verdict(self):
         seal, _, _ = seal_fixture()
         gold = dict(question_id="q", question_type="temporal", question="Where?", answer="Kyoto")
