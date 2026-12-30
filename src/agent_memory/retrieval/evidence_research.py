@@ -35,6 +35,8 @@ from .evidence_research_contracts import (
     FinalizedEvidence,
     QueryContract,
     ReaderAssessment,
+    PremiseDisposition,
+    PremiseReview,
     ResearchEvent,
     ResearchLimits,
     ResearchPlan,
@@ -79,6 +81,12 @@ def evidence_records(bundles):
                 occurred_at,
             )
     return tuple(records.values())
+
+
+def premise_review_digest(contract, assessment, records):
+    """Bind the host contract, exact Reader proposal and ordered full read set."""
+    return digest(("premise-review/1", contract.fingerprint, asdict(assessment),
+                   tuple(asdict(r) for r in records)))
 
 
 class _Stop(Exception):
@@ -135,7 +143,7 @@ class _Session:
             self.unknown_usage += models
             self.events.append(ResearchEvent(stage, "failed", allowance.call_id, reserved))
             raise _Stop("callback_failed") from error
-        if isinstance(result, (ReaderAssessment, ResearchPlan, RetrievalBatch)):
+        if isinstance(result, (ReaderAssessment, PremiseReview, ResearchPlan, RetrievalBatch)):
             if result.model_calls > models:
                 if stage == "reader" and models == 0:
                     # Preserve the callback's reported usage for diagnostics;
@@ -158,7 +166,7 @@ class _Session:
                     raise _Stop("model_input_budget_exceeded")
         elif models:
             self.unknown_usage += models
-        if isinstance(result, (ReaderAssessment, ResearchPlan)):
+        if isinstance(result, (ReaderAssessment, PremiseReview, ResearchPlan)):
             if len(canonical_json(asdict(result)).encode()) > max(512, output * 4):
                 raise _Stop("response_body_budget_exceeded")
         self.events.append(ResearchEvent(stage, "completed", allowance.call_id, reserved))
@@ -319,6 +327,7 @@ class EvidenceResearchLoop:
         proof_context_sha256=None,
         day_join_verifier=None,
         identity_reader=None,
+        premise_verifier=None,
     ):
         # A wrapped resolver must explicitly identify the independent review.
         # Never let a missing binding downgrade a reviewed query to plain recall.
@@ -354,6 +363,16 @@ class EvidenceResearchLoop:
         if (reader_model_calls == 0
                 and getattr(backend, "guard_reader_input", False) is not True):
             raise ValueError("deterministic_reader_requires_input_guard")
+        if premise_verifier is not None and (
+            not callable(premise_verifier)
+            or premise_verifier is reader
+            or getattr(backend, "guard_reader_input", False) is not True
+            or requirement_graph is not None
+            or reserve_research_budget
+            or self.identity_reader is not None
+        ):
+            raise ValueError("premise_verifier_requires_independent_guarded_open_research")
+        self.premise_verifier = premise_verifier
         self._reader_model_calls = reader_model_calls
         self.reserve_research_budget = reserve_research_budget
         self.backend, self.reader, self.planner = backend, reader, planner
@@ -367,6 +386,13 @@ class EvidenceResearchLoop:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
+        if self.premise_verifier is not None and (
+            contract.registered_question is not None
+            or contract.identity_review_sha256 is not None
+            or any(r.kind not in ("fact", "temporal") or "census" in r.allowed_routes
+                   for r in contract.requirements)
+        ):
+            raise ValueError("premise_verifier_requires_open_requirements")
         verifier = self.day_join_verifier
         if verifier is not None and verifier.plan.contract.fingerprint != contract.fingerprint:
             raise ValueError("day_join_verifier_contract_mismatch")
@@ -593,6 +619,26 @@ class EvidenceResearchLoop:
                 if type(assessment) is not ReaderAssessment:
                     raise _Stop("invalid_reader_assessment")
                 support = self._support(assessment, requirements, records)
+                if self.premise_verifier is not None:
+                    await self._guard_model_input(
+                        session, "premise_review", records, bundles, receipts,
+                        finalize=final_guard, guard_options=guard_options, required=True,
+                    )
+                    expected_review = premise_review_digest(contract, assessment, records)
+                    review = await session.call(
+                        "premise_review",
+                        lambda a: self.premise_verifier(
+                            deepcopy(contract), deepcopy(assessment), deepcopy(records), a
+                        ),
+                        inputs=(contract.reader_view(), asdict(assessment),
+                                tuple(asdict(r) for r in records)),
+                        output=contract.limits.reader_output_tokens, models=1,
+                        overhead=getattr(self.premise_verifier, "input_overhead_bytes", 0),
+                    )
+                    assessment, support = self._apply_premise_review(
+                        session, assessment, support, requirements, records,
+                        review, expected_review,
+                    )
                 if graph is not None:
                     support = graph.ready_support(contract, support)
                 temporal = await self._resolve_temporal(session, requirements, records, support)
@@ -821,6 +867,37 @@ class EvidenceResearchLoop:
         return temporal
 
     @staticmethod
+    def _apply_premise_review(session, assessment, support, requirements, records,
+                              review, expected_digest):
+        if (type(review) is not PremiseReview or review.input_sha256 != expected_digest
+                or {r.requirement_id for r in review.dispositions} != set(requirements)):
+            raise _Stop("invalid_premise_review_binding")
+        available = {r.key for r in records}
+        for row in review.dispositions:
+            if not set(row.evidence_keys) <= available:
+                raise _Stop("invalid_premise_review_witness")
+        # A second adapter can veto, but cannot create or rewrite an answer,
+        # promote an unclaimed premise, or replace its Reader citations.
+        accepted = {}
+        for row in review.dispositions:
+            rid = row.requirement_id
+            agreed = (row.state == "supported" and rid in support
+                      and set(support[rid]) <= set(row.evidence_keys))
+            if agreed:
+                accepted[rid] = support[rid]
+            outcome = row.state if row.state != "supported" or agreed else "unconfirmed"
+            session.events.append(ResearchEvent("premise_review_state", rid + ":" + outcome,
+                                                evidence_keys=row.evidence_keys))
+        revoked = tuple(rid for rid in requirements if rid in support and rid not in accepted)
+        gaps = assessment.gaps + tuple(
+            EvidenceGap(rid, requirements[rid].allowed_routes[0]) for rid in revoked
+        )
+        return replace(assessment,
+                       supports=tuple(u for u in assessment.supports
+                                      if u.requirement_id in accepted),
+                       gaps=gaps), accepted
+
+    @staticmethod
     def _support(assessment, requirements, records):
         keys, support = {r.key for r in records}, {}
         for use in assessment.supports:
@@ -882,6 +959,9 @@ __all__ = [
     "EvidenceGap",
     "EvidenceUse",
     "ReaderAssessment",
+    "PremiseDisposition",
+    "PremiseReview",
+    "premise_review_digest",
     "ResearchPlan",
     "ResearchLimits",
     "ResearchResult",

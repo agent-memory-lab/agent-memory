@@ -185,3 +185,8 @@ python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_reg
 - 每次保存代码 SHA、数据和候选摘要、配置、随机种子、复现命令、逐题记录、模型和裁判、实际 token、冷启动与热缓存、构建与维护、每题费用、P50/P95。无法核实的指标记为未知。
 - LongMemEval、LoCoMo 的目标各为 97%，LoCoMo 按题型报告原始评分并分列裁判准确率。BEAM 1M ≥93%、10M ≥88%，按完整分档原始平均分独立验收。按[架构验收规则](../AGENT_MEMORY_DESIGN_V8.0.0.md)另行验证同协议领先性。单列同协议 BM25、Hindsight、Mem0、Graphiti 与可复现的强基线。
 - 禁止交付条件触发后撤销旧结果。按特性开关停用实验能力，保留权限、版本与范围校验。合并前核对完整 CI、真实回归和效果验收。不得将实验脚本、单元测试或覆盖率写成端到端成绩。
+
+
+### R12 原生前提复核接入实验（2026-12-30）
+
+见 [独立小批次设计](r12-native-premise-veto.md)。显式可撤回的独立前提复核仅能否决 Reader 支持，保留原生授权终验及共享预算。先走真实 SQLite 合同与完整 CI，再验证 PostgreSQL、独立语义参考、同预算50题真实QA；不改默认，不动450留出，未经效果验收不合并。

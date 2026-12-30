@@ -608,6 +608,7 @@ async def sqlite_research(
     temporal_resolver=None,
     view=None,
     decision_sink=None,
+    premise_verifier=None,
 ):
     """Ready-to-run local host factory; existing packing defaults stay unchanged."""
     kernel = build_local_kernel(database_path, restore_readiness=restore_readiness)
@@ -629,6 +630,7 @@ async def sqlite_research(
             temporal_resolver=temporal_resolver,
             view=view,
             decision_sink=decision_sink,
+            premise_verifier=premise_verifier,
         )
     finally:
         close = getattr(kernel, "close", None)
