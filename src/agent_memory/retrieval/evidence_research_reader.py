@@ -59,11 +59,30 @@ def _constant(value):
 class BoundedJsonResearchReader:
     input_overhead_bytes = len(PROMPT.encode()) + 128
 
-    def __init__(self, transport, *, count_prompt_tokens=None):
+    def __init__(
+        self, transport, *, count_prompt_tokens=None, strict_receipts=False,
+        receipt_observer=None,
+    ):
+        """Keep legacy transport compatibility unless strict receipts are selected.
+
+        The trusted synchronous observer receives only call ID, input/output
+        counts and finish reason, before response validation or JSON parsing.
+        It owns the failure ledger; the runtime still reserves unknown usage
+        on exceptions. Neither the prompt nor the model response is observed.
+        """
         if count_prompt_tokens is not None and not callable(count_prompt_tokens):
             raise ValueError("reader requires a callable complete-input counter")
+        if type(strict_receipts) is not bool:
+            raise ValueError("invalid_reader_strict_receipts")
+        if receipt_observer is not None and not callable(receipt_observer):
+            raise ValueError("invalid_reader_receipt_observer")
+        if strict_receipts and (not callable(count_prompt_tokens)
+                                or not callable(receipt_observer)):
+            raise ValueError("strict_reader_requires_counter_and_observer")
         self.transport = transport
         self.count_prompt_tokens = count_prompt_tokens
+        self.strict_receipts = strict_receipts
+        self.receipt_observer = receipt_observer
 
     async def __call__(self, contract, records, allowance):
         if allowance.max_model_calls != 1:
@@ -73,13 +92,27 @@ class BoundedJsonResearchReader:
         )
         if len(prompt.encode()) > allowance.input_tokens:
             raise ValueError("reader_prompt_exceeds_reservation")
+        tokens = None
         if self.count_prompt_tokens is not None:
             tokens = self.count_prompt_tokens(prompt)
             if type(tokens) is not int or not 0 <= tokens <= contract.query.token_budget:
                 raise ValueError("reader_full_input_budget_exceeded")
+            if self.strict_receipts and not 0 < tokens <= allowance.input_tokens:
+                raise ValueError("reader_full_input_budget_exceeded")
         reply = await self.transport(prompt, allowance)
         if type(reply) is not ResearchModelReply:
             raise ValueError("typed_host_model_reply_required")
+        if self.receipt_observer is not None:
+            self.receipt_observer(
+                allowance.call_id, reply.input_tokens, reply.output_tokens,
+                reply.finish_reason,
+            )
+        if self.strict_receipts:
+            if reply.finish_reason != "stop":
+                raise ValueError("complete_reader_model_reply_required")
+            if (reply.input_tokens != tokens or reply.output_tokens is None
+                    or not 0 < reply.output_tokens <= allowance.max_output_tokens):
+                raise ValueError("reader_model_usage_mismatch")
         if len(reply.text.encode()) > min(32768, allowance.max_output_tokens * 4):
             raise ValueError("reader_response_body_budget_exceeded")
         if reply.output_tokens is not None and reply.output_tokens > allowance.max_output_tokens:
