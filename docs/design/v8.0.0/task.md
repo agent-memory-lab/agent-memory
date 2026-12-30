@@ -892,3 +892,7 @@ R9e 真实开发集作业52570635847已成功（28/28合同；零生成）。独
 - 原始R3 https://github.com/agent-memory-lab/agent-memory/actions/runs/52364086437 和14B https://github.com/agent-memory-lab/agent-memory/actions/runs/52592331835 各50唯一verdict逐题配对。严格交集12并集20；有据交集7并集15；初次9B拒答15题，14B全部相同响应摘要/判定，复用历史反事实全体仍16/50、12/44，实际额外7468 Token，总32593（非新推理）。双Reader全部执行的历史实际QA总49948 Token，不计513未运行输入；R3 active实际额外35974 Token且50题0改变证据包。裁判未人工校准，两run artifact均空，不能推断具体语义根因。
 - 原生R12代码v8_active_native.py与test_v8_active_native.py显示read-set、全读集授权、锚点/新引用检查已具备，但不是逐项必要前提证明；错误主体反例有hypothesis而entailment_verified=false，尚无真实语义证明及历史/注册/PG原生QA验收。后续先独立语义参考，再走现有EvidenceRequirement/EvidenceUse/EvidenceGap并保留全读集终验。
 - 集成R11 4d2903f4、#82草稿fe4d2be0；#50/#74已合，#71/#72/#76/#80/#81 CI各24/24、#78/#79各22/24、#82 19/24，8个Container成功；九个取消macOS日志再次404 BlobNotFound，无代码根因，不盲重跑。8 PR无review/thread。完整新SHA CI/双库、人工校准、累计货币账本、真实四路与正式97/97/93/88待验。不新增推理/付费、450留出不预测不评分、生产默认与学习不变、不合并。
+
+
+### R12-R10g · 原文强基线的前提端点检索预检（2026-12-30 08:50 CST）
+复用现有 coverage_plan.explicit_endpoints，仅从问题提取显式双端点，不将词法提示当成语义证明。对同一可见原文池、同一Top-64候选上限，比较原问题BM25与原问题+端点BM25的确定性RRF(k=60)；不拆分时保持原排名。完整原生Tokenizer计量256/512/1024/2048四档，256单列压力档；512基线必须与R3冻结Prompt摘要一致。盲选封存、独立重放后才读取固定50开发题标注坐标，报告候选命中、整题交付、逐题增退和计划输入Token。无模型生成、无付费API、无450留出预测或评分；不改变生产策略，不等同真实QA或完整SOTA。新增3个受控合同测试，免费公开标准Runner独立一次性工作流待验；真实强原文RAG/等调用复答/固定补查/前提缺口补查的同预算独立质量和成本对照仍待验。若端点检索无收益，不推广。人工校准及累计货币账本仍待核实。
