@@ -892,6 +892,8 @@ class EvidenceResearchLoop:
         gaps = assessment.gaps + tuple(
             EvidenceGap(rid, requirements[rid].allowed_routes[0]) for rid in revoked
         )
+        if len(gaps) > 16:
+            raise _Stop("premise_review_gap_budget_exceeded")
         return replace(assessment,
                        supports=tuple(u for u in assessment.supports
                                       if u.requirement_id in accepted),

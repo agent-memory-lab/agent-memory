@@ -230,7 +230,8 @@ class PremiseDisposition:
 
     def __post_init__(self):
         EvidenceUse(self.requirement_id, self.evidence_keys)
-        if self.state not in ("supported", "missing", "conflict", "unknown"):
+        if (type(self.state) is not str
+                or self.state not in ("supported", "missing", "conflict", "unknown")):
             raise ValueError("invalid_premise_state")
         if bool(self.evidence_keys) != (self.state in ("supported", "conflict")):
             raise ValueError("invalid_premise_witnesses")

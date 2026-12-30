@@ -583,3 +583,41 @@ def test_premise_review_cannot_bypass_final_revocation(tmp_path):
         assert result.status == "partial" and result.answer is None and result.evidence == ()
 
     asyncio.run(run())
+
+
+
+def test_premise_review_veto_enters_existing_gap_retrieval(tmp_path):
+    from agent_memory.retrieval.evidence_research import (
+        PremiseDisposition, PremiseReview, premise_review_digest,
+    )
+
+    async def run():
+        path = tmp_path / "memory.db"
+        seen = []
+        async with AgentMemory.local(path, scope=SCOPE) as memory:
+            await memory.remember("Deployment briefing references violet.")
+            await memory.remember("Violet specialist is Mei.")
+
+        async def reader(c, records, allowance):
+            target = tuple(r.key for r in records if "Mei" in r.text)
+            # Deliberately wrong first proposal: the cited text does not say who.
+            return ReaderAssessment(
+                "Mei." if target else "Bob.",
+                (EvidenceUse("owner", target or (records[0].key,)),),
+            )
+
+        async def review(c, assessment, records, allowance):
+            target = tuple(r.key for r in records if "Mei" in r.text)
+            seen.append((assessment.answer, tuple(r.text for r in records)))
+            disposition = (PremiseDisposition("owner", "supported", target) if target
+                           else PremiseDisposition("owner", "missing"))
+            return PremiseReview(premise_review_digest(c, assessment, records), (disposition,))
+
+        async with sqlite_research(path, reader, premise_verifier=review) as loop:
+            result = await loop.answer(contract(limits=ResearchLimits(max_rounds=2)))
+        assert [x[0] for x in seen] == ["Bob.", "Mei."]
+        assert result.status == "answered" and result.answer == "Mei."
+        assert result.model_call_reservations == 4
+        assert result.events[-1].stage == "delivery"
+
+    asyncio.run(run())
