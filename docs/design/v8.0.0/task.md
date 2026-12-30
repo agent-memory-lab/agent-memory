@@ -104,3 +104,6 @@
 ### V8-06 · R12 原生前提复核最小接入（待 CI、待真实 QA）
 
 [设计和验收](r12-native-premise-veto.md)。基于 dev/v8 4d2903f4 独立分支，复用 EvidenceResearchLoop/ReaderAssessment/EvidenceUse/EvidenceGap，添加绑定请求的四状态复核，禁止提升、替换证据及绕过预算/原生终验。新增真实SQLite合同，待 CI；未执行新的模型、付费、留出或PostgreSQL性能实验。旧R10k负结果保留为历史诊断。生产默认不变。
+
+
+2026-12-30 20:50 CST：#83 上一头 dd9b9881 完整 CI 24/24，容器两架构成功。新增 BoundedJsonPremiseVerifier 及9项传输和实际 SQLite 调用合同，待新 SHA CI；完整模板计数、实际回执与 stop 状态必要，不允许截断或回执不明后继续。模型本身未校准、未进行新 QA，PG 宿主专项尚未接入，生产默认、学习、450留出不变，无付费调用。

@@ -190,3 +190,6 @@ python -m pytest -q tests/test_v8_*.py tests/test_architecture.py tests/test_reg
 ### R12 原生前提复核接入实验（2026-12-30）
 
 见 [独立小批次设计](r12-native-premise-veto.md)。显式可撤回的独立前提复核仅能否决 Reader 支持，保留原生授权终验及共享预算。先走真实 SQLite 合同与完整 CI，再验证 PostgreSQL、独立语义参考、同预算50题真实QA；不改默认，不动450留出，未经效果验收不合并。
+
+
+2026-12-30 20:50 CST：dd9b9881 的 CI 24/24、双容器 2/2（仅重试未启动的两项 macOS），新增真实模型传输接口及严格回执/finish_reason 合同；新提交需独立验 CI。先校准真实 verifier，固定同预算原文 RAG、等调用复答、固定补查和前提驱动主动决策，不把合同当效果；PG 宿主需要同快照完整读集终验，不直接复制多个事务的 guard。

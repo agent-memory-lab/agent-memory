@@ -11,6 +11,7 @@ from agent_memory.retrieval.evidence_research import EvidenceRequirement, QueryC
 from agent_memory.retrieval.evidence_research_adapters import sqlite_research
 from agent_memory.retrieval.evidence_research_reader import (
     BoundedJsonResearchReader,
+    BoundedJsonPremiseVerifier,
     ResearchModelReply,
 )
 
@@ -87,5 +88,97 @@ def test_bad_model_response_or_provider_failure_never_retries_and_retains_reserv
         assert result.reason == "callback_failed" and len(seen) == 1
         assert result.model_call_reservations == 1 and result.unknown_model_usage_calls == 1
         assert result.reserved_tokens > 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["supported", "conflict"])
+def test_premise_model_adapter_in_native_loop(tmp_path, state):
+    async def run():
+        scope, path = MemoryScope("premise", session_id="a"), tmp_path / "memory.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Orchid owner is Lina.")
+        seen = []
+
+        async def read_transport(prompt, allowance):
+            payload = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+            return ResearchModelReply(json.dumps({
+                "answer": "Lina" if state == "supported" else "Bob",
+                "supports": [{"requirement_id": "owner",
+                              "evidence_keys": [payload["evidence"][0]["key"]]}],
+                "gaps": [],
+            }), 150, 50)
+
+        async def verify_transport(prompt, allowance):
+            seen.append(allowance)
+            payload = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+            assert payload["proposal"]["answer"] == ("Lina" if state == "supported" else "Bob")
+            assert "Lina" in payload["evidence"][0]["text"]
+            return ResearchModelReply(json.dumps({"dispositions": [{
+                "requirement_id": "owner", "state": state,
+                "evidence_keys": [payload["evidence"][0]["key"]],
+            }]}), 180, 60, "stop")
+
+        verifier = BoundedJsonPremiseVerifier(verify_transport, count_prompt_tokens=lambda _: 180)
+        async with sqlite_research(path, BoundedJsonResearchReader(read_transport),
+                                   premise_verifier=verifier) as loop:
+            from agent_memory.retrieval.evidence_research import ResearchLimits
+            result = await loop.answer(QueryContract(
+                MemoryQuery(scope, "orchid"),
+                (EvidenceRequirement("owner", "orchid"),),
+                limits=ResearchLimits(max_rounds=1),
+            ))
+        assert len(seen) == 1
+        assert result.model_calls == 2 and result.model_call_reservations == 2
+        assert result.known_input_tokens == 330 and result.known_output_tokens == 110
+        assert result.entailment_verified is False
+        if state == "supported":
+            assert result.status == "answered" and result.answer == "Lina"
+        else:
+            assert result.status == "partial" and result.answer is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [
+    "length", "missing_finish", "receipt", "duplicate", "foreign", "incomplete", "preflight",
+])
+def test_premise_model_adapter_fails_closed(tmp_path, failure):
+    async def run():
+        from agent_memory.retrieval.evidence_research import EvidenceUse, ReaderAssessment
+
+        scope, path = MemoryScope("premise", session_id="a"), tmp_path / "memory.db"
+        async with AgentMemory.local(path, scope=scope) as memory:
+            await memory.remember("Orchid owner is Lina.")
+        seen = []
+
+        async def reader(c, records, allowance):
+            return ReaderAssessment("Lina", (EvidenceUse("owner", (records[0].key,)),))
+
+        async def transport(prompt, allowance):
+            seen.append(allowance)
+            payload = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+            row = {"requirement_id": "owner", "state": "supported",
+                   "evidence_keys": [payload["evidence"][0]["key"]]}
+            if failure == "foreign":
+                row["evidence_keys"] = ["not-delivered"]
+            rows = [] if failure == "incomplete" else [row, row] if failure == "duplicate" else [row]
+            return ResearchModelReply(
+                json.dumps({"dispositions": rows}),
+                179 if failure == "receipt" else 180, 60,
+                "length" if failure == "length" else None if failure == "missing_finish" else "stop",
+            )
+
+        verifier = BoundedJsonPremiseVerifier(
+            transport, count_prompt_tokens=lambda _: 10**6 if failure == "preflight" else 180,
+        )
+        async with sqlite_research(path, reader, premise_verifier=verifier) as loop:
+            result = await loop.answer(QueryContract(
+                MemoryQuery(scope, "orchid"),
+                (EvidenceRequirement("owner", "orchid"),),
+            ))
+        assert result.status == "partial" and result.answer is None and result.evidence == ()
+        assert result.reason == "callback_failed"
+        assert len(seen) == (0 if failure == "preflight" else 1)
 
     asyncio.run(run())
