@@ -449,7 +449,9 @@ def _completion_receipt(item, inp, out, call_index, observer=None):
     return item["text"] if finish == "stop" else "INVALID", inp, out
 
 
-def load_model(path, *, max_calls=200, receipt_observer=None):
+def load_model(path, *, max_calls=200, receipt_observer=None, input_limit=INPUT):
+    if type(input_limit) is not int or input_limit not in (INPUT, 2048):
+        raise ValueError("unsupported experimental input allowance")
     if max_calls not in (0, 100, 150, 200, 300):
         # Zero is a tokenizer-only allowance; predict rejects before model execution.
         raise ValueError("unsupported Reader allowance")
@@ -457,7 +459,7 @@ def load_model(path, *, max_calls=200, receipt_observer=None):
     if (llama_cpp.__version__ != "0.3.23" or sha(path) != WEIGHTS
             or (path.parent / "revision").read_text(encoding="utf-8").strip() != REVISION):
         raise ValueError("Reader pin mismatch")
-    model = llama_cpp.Llama(model_path=str(path), n_ctx=1152, n_batch=128, n_ubatch=128,
+    model = llama_cpp.Llama(model_path=str(path), n_ctx=max(1152, input_limit + 128), n_batch=128, n_ubatch=128,
                             n_threads=4, n_threads_batch=4, n_gpu_layers=0,
                             seed=20261225, verbose=False)
     if (model.metadata.get("general.architecture") != "qwen35"
@@ -471,7 +473,7 @@ def load_model(path, *, max_calls=200, receipt_observer=None):
 
     def predict(s):
         ids = encode(s)
-        if len(ids) > INPUT or meter["calls"] >= max_calls:
+        if not 0 < len(ids) <= input_limit or meter["calls"] >= max_calls:
             raise ValueError("Reader allowance exceeded")
         model.reset()
         result = model.create_completion(prompt=ids, max_tokens=OUTPUT, temperature=0,

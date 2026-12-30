@@ -96,7 +96,8 @@ def validate(batch, arms=ARMS):
     return requests
 
 
-def evaluate(batch, classify, usage, arms=ARMS):
+def evaluate(batch, classify, usage, arms=ARMS, *, max_input=768):
+    require(type(max_input) is int and max_input in (768, 3072))
     requests = validate(batch, arms=arms)
     receipts = {}
     meter = lambda: {k:usage.get(k,0) for k in ("calls","input","output")}
@@ -114,7 +115,7 @@ def evaluate(batch, classify, usage, arms=ARMS):
                 raise
             yes,status = None,"blocked"
         cost = {k:v-before[k] for k,v in meter().items()}
-        require(cost["calls"] in (0,1) and cost["calls"] <= cost["input"] <= 768*cost["calls"]
+        require(cost["calls"] in (0,1) and cost["calls"] <= cost["input"] <= max_input*cost["calls"]
                 and 0 <= cost["output"] <= 256*cost["calls"]
                 and (status == "blocked") == (cost["calls"] == 0))
         verdict = ("yes" if yes else "no") if status == "valid" and type(yes) is bool else "unresolved"
