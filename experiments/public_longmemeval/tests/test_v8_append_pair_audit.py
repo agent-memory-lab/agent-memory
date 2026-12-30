@@ -88,5 +88,28 @@ class AppendPairAuditTests(unittest.TestCase):
             audit.physical_reader_metrics([r])
 
 
+
+    def test_failure_partition_separates_coverage_and_reader_status(self):
+        rows = [self.receipt_row(), self.receipt_row(status="invalid", verdict="no"),
+                self.receipt_row(status="abstain", verdict="no"),
+                self.receipt_row(verdict="no"), self.receipt_row(abstain=True)]
+        for row, (ranked, packed) in zip(rows, [(2,2),(2,2),(2,1),(1,1),(0,0)]):
+            row["required"] = 2 if not row["abstain"] else 0
+            for arm in audit.ARMS:
+                a = row["arms"][arm]
+                a.update(ranked_hits=ranked, packed_hits=packed)
+        for arm in audit.ARMS:
+            rows[1]["arms"][arm]["logical_reader_usage"]["output"] = 64
+        p = audit.failure_partition(rows)
+        g = p["by_arm"]["control"]
+        self.assertEqual((g["whole"]["n"], g["whole"]["strict_yes"],
+                          g["whole"]["status_invalid"], g["whole"]["invalid_at_output_cap"]),
+                         (2,1,1,1))
+        self.assertEqual(g["packing_gap"]["status_abstain"], 1)
+        self.assertEqual(g["candidate_gap"]["hypothesis_wrong"], 1)
+        self.assertEqual(p["both_complete_both_wrong"], {"invalid/invalid":1})
+        self.assertFalse(p["output_cap_is_finish_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

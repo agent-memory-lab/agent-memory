@@ -183,6 +183,56 @@ def physical_reader_metrics(rs):
                 shared_savings={k: logical[k] - physical[k] for k in ("calls", "input", "output")})
 
 
+
+def failure_partition(rs):
+    """Post-hoc label coverage vs Reader status, never an online policy input.
+
+    A complete labelled packet is not semantic sufficiency. A generation at
+    the output cap is not a recorded finish reason. Keep unresolved distinct.
+    """
+    strata = ("whole", "packing_gap", "candidate_gap")
+    result = {}
+    common = Counter()
+    for arm in ARMS:
+        bins = {key: Counter() for key in strata}
+        for r in rs:
+            if r["abstain"]:
+                continue
+            a = r["arms"][arm]
+            required, ranked, packed = r["required"], a["ranked_hits"], a["packed_hits"]
+            need(all(type(v) is int for v in (required, ranked, packed))
+                 and 0 <= packed <= ranked <= required and required > 0)
+            group = "whole" if packed == required else (
+                "packing_gap" if ranked == required else "candidate_gap")
+            c = bins[group]
+            status, verdict = a["proposal_status"], a["strict"]
+            need(status in ("absent", "invalid", "abstain", "hypothesis")
+                 and verdict in ("yes", "no", "unresolved"))
+            c["n"] += 1
+            c["strict_" + verdict] += 1
+            c["supported_" + supported_state(r, arm)] += 1
+            c["status_" + status] += 1
+            c["hypothesis_wrong"] += int(status == "hypothesis" and verdict == "no")
+            c["invalid_at_output_cap"] += int(
+                status == "invalid" and a["logical_reader_usage"]["output"] == 64)
+            c["full_no_cited_yes"] += int(
+                view(a, "full") == "no" and view(a, "cited") == "yes")
+        fields = ("n", "strict_yes", "strict_no", "strict_unresolved",
+                  "supported_yes", "supported_no", "supported_unresolved",
+                  "status_hypothesis", "status_abstain", "status_invalid", "status_absent",
+                  "hypothesis_wrong", "invalid_at_output_cap", "full_no_cited_yes")
+        result[arm] = {k: {f: c[f] for f in fields} for k, c in bins.items()}
+    for r in rs:
+        if r["abstain"]:
+            continue
+        a, b = (r["arms"][arm] for arm in ARMS)
+        if all(x["packed_hits"] == r["required"] and x["strict"] == "no" for x in (a, b)):
+            common[a["proposal_status"] + "/" + b["proposal_status"]] += 1
+    return dict(by_arm=result, both_complete_both_wrong=dict(common),
+                label_completeness_is_semantic_proof=False,
+                output_cap_is_finish_reason=False)
+
+
 def read_preflight(lines):
     m = markers(lines)
     need(one(m, "APPEND_CONTROL_FROZEN") == SELECTION)
@@ -257,6 +307,7 @@ def analyze(preflight, shard0, shard1):
                          reader={arm: reader_metrics(rs, arm) for arm in ARMS},
                          physical_reader=physical_reader_metrics(rs))
     return dict(experiment="R12-R10k", formal_gate=False, groups=result,
+                failure_partition=failure_partition(groups["all"]),
                 prediction_sha=[ra["prediction_sha"],rb["prediction_sha"]],
                 reader_usage=[ra["reader_usage"],rb["reader_usage"]],
                 judge_usage=[ra["judge_usage"],rb["judge_usage"]])

@@ -1,0 +1,60 @@
+name: R12 R10p frozen real log failure audit
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-append-failure-audit-1230.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'f57a70615b0ae77d2025395a1e308d316a885717'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run audit contracts
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_append_pair_audit
+      - name: Reconcile existing redacted logs without generation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          fetch() {
+            curl --fail --silent --show-error --location --max-time 60 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/agent-memory-lab/agent-memory/actions/jobs/$1/logs" \
+              -o "$2"
+          }
+          fetch 162987337744 "$dir/preflight.log"
+          fetch 163045448119 "$dir/shard0.log"
+          fetch 163045447911 "$dir/shard1.log"
+          python -m experiments.public_longmemeval.v8_append_pair_audit \
+            "$dir/preflight.log" "$dir/shard0.log" "$dir/shard1.log" > "$dir/audit.json"
+          python - "$dir/audit.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              r = json.load(f)
+          assert r["formal_gate"] is False
+          g = r["groups"]["all"]
+          assert g["strict"]["known_yes"] == {"control":18, "guided":16}
+          assert g["supported"]["known_yes"] == {"control":11, "guided":11}
+          p = r["failure_partition"]
+          d, a = (p["by_arm"][k] for k in ("control", "guided"))
+          assert [(d[k]["n"],a[k]["n"]) for k in ("whole","packing_gap","candidate_gap")] == [(28,31),(11,8),(5,5)]
+          assert (d["whole"]["strict_yes"],a["whole"]["strict_yes"]) == (13,12)
+          assert (d["whole"]["hypothesis_wrong"],a["whole"]["hypothesis_wrong"]) == (9,12)
+          assert sum(p["both_complete_both_wrong"].values()) == 14
+          assert sum(c["invalid_at_output_cap"] for groups in p["by_arm"].values() for c in groups.values()) == 6
+          print("APPEND_FAILURE_AUDIT_RESULT", json.dumps(p, sort_keys=True))
+          PY
