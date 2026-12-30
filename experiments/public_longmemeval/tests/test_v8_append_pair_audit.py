@@ -43,5 +43,50 @@ class AppendPairAuditTests(unittest.TestCase):
             audit.rows(audit.markers([line,line]),"APPEND_REAL_VERDICT")
 
 
+    @staticmethod
+    def receipt_row(*, abstain=False, same=True, status="hypothesis", verdict="yes", ms=5):
+        row = dict(abstain=abstain, arms={})
+        for i, name in enumerate(audit.ARMS):
+            usage = dict(calls=1, input=100, output=10, ms=ms + (0 if same else i))
+            view = None if status != "hypothesis" else {"verdict": verdict}
+            row["arms"][name] = dict(proposal_status=status, strict=verdict,
+                views={"full": view, "cited": view}, reader_usage=usage,
+                logical_reader_usage=dict(calls=1,input=100,output=10),
+                prompt_sha256=("a" if same or i == 0 else "b") * 64)
+        n = 1 if same else 2
+        row["physical_reader"] = dict(calls=n,input=100*n,output=10*n)
+        return row
+
+    def test_cost_sharing_and_reader_only_quantiles(self):
+        rows = [self.receipt_row(ms=2), self.receipt_row(same=False, ms=10)]
+        m = audit.reader_metrics(rows, "guided")
+        self.assertEqual(m["logical_reader_usage"], dict(calls=2,input=200,output=20))
+        self.assertEqual(m["reader_only_latency_ms"], dict(n=2,p50=2,p95=11))
+        self.assertEqual(m["all_cohort_reader_tokens_per_supported_answerable_bounds"], [110,110])
+        shared = audit.physical_reader_metrics(rows)
+        self.assertEqual(shared["physical"]["calls"], 3)
+        self.assertEqual(shared["logical"]["calls"], 4)
+        self.assertEqual(shared["shared_savings"]["input"], 100)
+
+    def test_unknown_cost_bounds_and_refusal_separate(self):
+        rows = [self.receipt_row(verdict="unresolved"),
+                self.receipt_row(abstain=True),
+                self.receipt_row(status="abstain", verdict="no")]
+        m = audit.reader_metrics(rows, "control")
+        self.assertEqual((m["wrong_refusal"], m["wrong_answer_on_refusal"]), (1,1))
+        self.assertEqual(m["supported_answerable_unresolved"], 1)
+        self.assertEqual(m["all_cohort_reader_tokens_per_supported_answerable_bounds"], [330,None])
+
+    def test_physical_receipt_mismatch_rejected(self):
+        r = self.receipt_row()
+        r["physical_reader"]["calls"] = 2
+        with self.assertRaises(ValueError):
+            audit.physical_reader_metrics([r])
+        r = self.receipt_row()
+        r["arms"]["guided"]["reader_usage"]["ms"] += 1
+        with self.assertRaises(ValueError):
+            audit.physical_reader_metrics([r])
+
+
 if __name__ == "__main__":
     unittest.main()

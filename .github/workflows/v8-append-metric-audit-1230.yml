@@ -1,0 +1,20 @@
+name: R12 R10m append cost audit contracts
+on:
+  push:
+    branches: [codex/v8-r12-rerank-preflight-1228]
+    paths: [.github/workflows/v8-append-metric-audit-1230.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '7f2d5005224b38e7ee1c8fb36239dd363c52b846'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run standard-library audit contracts only
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_append_pair_audit

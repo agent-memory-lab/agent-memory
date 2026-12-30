@@ -4,7 +4,7 @@ import ast
 from collections import Counter
 from hashlib import sha256
 import json
-from math import comb
+from math import ceil, comb, isfinite
 from pathlib import Path
 import random
 import re
@@ -107,6 +107,82 @@ def paired(pairs):
     return out
 
 
+
+def reader_metrics(rs, arm):
+    """Logical cost per policy; Reader wall-time only, not end-to-end latency."""
+    total = Counter()
+    times = []
+    statuses = Counter()
+    supported = Counter()
+    full = Counter()
+    cited = Counter()
+    for r in rs:
+        a = r["arms"][arm]
+        receipt = a["reader_usage"]
+        logical = a["logical_reader_usage"]
+        need(set(logical) == {"calls", "input", "output"})
+        need(all(type(v) is int and v >= 0 for v in logical.values()))
+        if receipt is None:
+            need(not any(logical.values()))
+        else:
+            need(logical == {k: receipt[k] for k in logical}
+                 and logical["calls"] == 1 and 0 < logical["input"] <= 2048
+                 and 0 <= logical["output"] <= 64
+                 and type(receipt["ms"]) in (int, float)
+                 and isfinite(receipt["ms"]) and receipt["ms"] >= 0)
+            times.append(receipt["ms"])
+        total.update(logical)
+        status = a["proposal_status"]
+        need(status in ("absent", "invalid", "abstain", "hypothesis"))
+        statuses[("refusal" if r["abstain"] else "answerable", status)] += 1
+        if not r["abstain"]:
+            supported[supported_state(r, arm)] += 1
+            full[view(a, "full")] += 1
+            cited[view(a, "cited")] += 1
+    times.sort()
+    q = lambda p: times[ceil(p * len(times)) - 1] if times else None
+    tokens = total["input"] + total["output"]
+    yes, unknown = supported["yes"], supported["unresolved"]
+    return dict(n=len(rs), logical_reader_usage={k: total[k] for k in ("calls", "input", "output")},
+                reader_only_latency_ms=dict(n=len(times), p50=q(.5), p95=q(.95)),
+                answerable=sum(not r["abstain"] for r in rs),
+                refusal_required=sum(r["abstain"] for r in rs),
+                wrong_refusal=statuses["answerable", "abstain"],
+                wrong_answer_on_refusal=statuses["refusal", "hypothesis"],
+                answerable_proposals={s: statuses["answerable", s] for s in ("absent", "invalid", "abstain", "hypothesis")},
+                refusal_proposals={s: statuses["refusal", s] for s in ("absent", "invalid", "abstain", "hypothesis")},
+                full_support_answerable=dict(full), cited_support_answerable=dict(cited),
+                supported_answerable_known_yes=yes, supported_answerable_unresolved=unknown,
+                all_cohort_reader_tokens_per_supported_answerable_bounds=[
+                    tokens / (yes + unknown) if yes + unknown else None,
+                    tokens / yes if yes else None])
+
+
+def physical_reader_metrics(rs):
+    """Identical within-case prompts share physical inference, not policy cost."""
+    physical = Counter()
+    logical = Counter()
+    for r in rs:
+        seen = {}
+        for arm in ARMS:
+            a = r["arms"][arm]
+            u = a["reader_usage"]
+            logical.update(a["logical_reader_usage"])
+            if u is None:
+                continue
+            key = a["prompt_sha256"]
+            need(isinstance(key, str) and re.fullmatch(SHA, key))
+            if key in seen:
+                need(seen[key] == u)
+            else:
+                seen[key] = u
+        expected = {k: sum(u[k] for u in seen.values()) for k in ("calls", "input", "output")}
+        need(expected == r["physical_reader"])
+        physical.update(expected)
+    return dict(physical=dict(physical), logical=dict(logical),
+                shared_savings={k: logical[k] - physical[k] for k in ("calls", "input", "output")})
+
+
 def read_preflight(lines):
     m = markers(lines)
     need(one(m, "APPEND_CONTROL_FROZEN") == SELECTION)
@@ -177,7 +253,9 @@ def analyze(preflight, shard0, shard1):
     for g, rs in groups.items():
         result[g] = dict(strict=paired(tuple(r["arms"][z]["strict"] for z in ARMS) for r in rs),
                          supported=paired(tuple(supported_state(r,z) for z in ARMS) for r in rs if not r["abstain"]),
-                         answerable=sum(not r["abstain"] for r in rs))
+                         answerable=sum(not r["abstain"] for r in rs),
+                         reader={arm: reader_metrics(rs, arm) for arm in ARMS},
+                         physical_reader=physical_reader_metrics(rs))
     return dict(experiment="R12-R10k", formal_gate=False, groups=result,
                 prediction_sha=[ra["prediction_sha"],rb["prediction_sha"]],
                 reader_usage=[ra["reader_usage"],rb["reader_usage"]],
