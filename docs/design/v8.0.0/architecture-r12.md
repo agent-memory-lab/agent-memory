@@ -363,3 +363,13 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 ### 2026-12-31 12:50 CST · R12-E 独立输入回执（待CI）
 
 原 /2 的物理摘要来自逻辑 dispatch，无法独立发现同 token 的错绑。适配器对实际接收的 UTF-8 prompt 计算 SHA-256，/3 封存要求每条物理回执的 adapter_prompt_sha256 与逻辑摘要一致；旧 /1、/2 独立可读，不将旧记录视为独立验证。缺摘要、同计量错摘要及保留新字段的降级拒绝，诊断不公开任何输入摘要。摘要校验属于可信宿主内的一致性检查，并非密码学签名或语义支持。两项新增无模型合同待云CI。保持预测、预算、守卫、默认策略与历史结果不变，不重跑模型。
+
+### 2026-12-31 17:52 CST：Answer-first 历史负结果复核与跨实验控制稳定性
+
+上一轮建议的 Answer-first 并非未运行假设。[R12-F 原作业](https://github.com/agent-memory-lab/agent-memory/actions/runs/51854466814/job/160314727028)（2026-12-26）已对同首包 50 开发题比较直接 BM25 与 Answer-first。重新读取 F、[D](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)、[G](https://github.com/agent-memory-lab/agent-memory/actions/runs/51899968835/job/160460932514) 的各 50 条唯一判分/覆盖，F/G 剔除判分字段后各 50 条完全一致，三批 ID 对齐，F/G 类别、拒答标志、标注数量一致。F 的严格状态与 raw yes 一致，提案 18/50→13/50（修 0 退 5），物理 Reader 50→84 次，31574→67949 token；所有 Answer-first 交付均 partial。可答题：初包齐且补查 14 题 7→4，耗 8904→23719 token；初包齐且无补查 12 题 6→4，7546→7954；初包不齐且补查 15 题 0→0，9443→25208；初包不齐且不补查 3 题 0→0，1908→2010。拒答 5/6→5/6。F 的 unknown 16 题 7→5，conflict 4 题 2→0，missing 30 题 9→8；不据后验标注或题号路由。
+
+D 中首包齐却 review_invalid 未执行 ANSWER 的 8 道可答题，D 紧凑 BM25 判对 5/8，F BM25 与 G direct 各 7/8，F Answer-first 私有提案 5/8，其中标注引用齐全 3/8。这说明存在候选恢复潜力，但现有 Answer-first 未在这组超越直接回答，也未证明安全交付。跨协议、未校准裁判，不能据此估计因果收益。
+
+D/F/G 的三批直接控制输入 token 对每题均相等，D 与 F 输出 token 有 11/50 不等、裁判有 5/50 不一致；F 与 G 输出 token 全部相等，但仍有 1/50 裁判不一致。三个直接控制正确判分并集 19/50、交集 15/50、31/50 均未判对。计量相等不证明完整 prompt 或答案相同，不能区分生成、模板、裁判及环境变化；不把跨运行控制分差当记忆收益。原始预测 artifact 不可用，无法事后人工裁定差异。
+
+外部诊断参考：[PrecisionMemBench](https://github.com/tenurehq/precisionMemBench) 的 89 个检索/会话断言明确惩罚无关、失效、越域事实混入，可作为阶段 01/03 的补充鲁棒性测试候选，不替代真实 QA 或既有留出协议。公开 OmniMemEval 当前 Counterparts 98.4%/8757、Maasv 91.2%/3999、cachly 90.4%/6371，仍不同协议、未独立复现。
