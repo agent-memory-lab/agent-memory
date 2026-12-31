@@ -180,7 +180,9 @@ def strict_diagnostic(row, policy, channel="delivery"):
     """Keep old judge yes/no intact, but require the expected answer status.
 
     Only for redacted, independently scored rows. This is not a calibrated
-    judge or a semantic-support measure; unresolved remains unresolved.
+    judge or a semantic-support measure. A known wrong answer state is a
+    failure even when its semantic verdict is unresolved; otherwise preserve
+    unresolved and no_delivery, consistent with the matched QA scorer.
     """
     if channel not in ("proposal", "delivery"):
         raise ValueError("unknown shadow score channel")
@@ -188,10 +190,10 @@ def strict_diagnostic(row, policy, channel="delivery"):
     verdict = arm[channel + "_verdict"]
     if verdict not in ("yes", "no", "unresolved", "no_delivery"):
         raise ValueError("unknown shadow score verdict")
-    if verdict != "yes":
+    if verdict == "no_delivery":
         return verdict
     expected = "abstain" if row["abstain"] else "hypothesis"
-    return "yes" if arm[channel + "_status"] == expected else "no"
+    return verdict if arm[channel + "_status"] == expected else "no"
 
 def validate_relations(req, report):
     """N3 opt-in evidence relation review; state is derived, never trusted.

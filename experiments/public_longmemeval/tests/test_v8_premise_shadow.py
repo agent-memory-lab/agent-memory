@@ -5,6 +5,7 @@ import unittest
 
 from experiments.public_longmemeval import v8_premise_shadow as shadow
 from experiments.public_longmemeval import v8_active_qa as qa
+from experiments.public_longmemeval import v8_matched_score as score
 from experiments.public_longmemeval.public_retrieval import BlindSession
 from experiments.public_longmemeval.tests.test_v8_matched_qa import seal_fixture
 
@@ -128,6 +129,21 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "yes")
         row["arms"]["adaptive"]["delivery_verdict"] = "unresolved"
         self.assertEqual(shadow.strict_diagnostic(row, "adaptive"), "unresolved")
+
+    def test_shadow_strict_state_matches_matched_scoring(self):
+        for abstain in (False, True):
+            expected = "abstain" if abstain else "hypothesis"
+            for channel in ("proposal", "delivery"):
+                for status in ("hypothesis", "abstain", "partial", "absent"):
+                    for verdict in ("yes", "no", "unresolved", "no_delivery"):
+                        with self.subTest(abstain=abstain, channel=channel,
+                                          status=status, verdict=verdict):
+                            row = dict(abstain=abstain, arms={"adaptive": {
+                                channel + "_status": status, channel + "_verdict": verdict}})
+                            want = (verdict if verdict == "no_delivery" or status == expected
+                                    else "no")
+                            self.assertEqual(shadow.strict_diagnostic(row, "adaptive", channel), want)
+                            self.assertEqual(score.strict_verdict(row, "adaptive", channel), want)
 
     def test_relation_review_retains_counter_with_support_and_uncertainty(self):
         req = self.req()
