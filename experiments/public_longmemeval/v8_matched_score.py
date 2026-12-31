@@ -110,6 +110,11 @@ def diagnose_case(row, gold, required, classify=None):
     for policy, arm in arms.items():
         diag = {k: arm[k] for k in (*matched.METERS, "ms", "retrieval_ms", "probes", "state", "recovery")}
         diag["stop"] = arm["stop"] if arm["stop"] in original.STOPS else "other"
+        if "physical_receipts" in arm:
+            diag["physical_completion"] = [
+                dict(stage=step["stage"], **{k: receipt[k] for k in
+                     ("call_index", "input", "output", "finish_reason", "adapter_discarded")})
+                for step, receipt in zip(arm["dispatches"], arm["physical_receipts"], strict=True)]
         for field in ("initial", "sent", "cited"):
             diag[field + "_complete"] = int(bool(required) and required <= set(arm[field]))
         for channel in CHANNELS:

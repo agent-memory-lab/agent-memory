@@ -23,20 +23,8 @@ LIMIT = 100
 PINS = dict(matched.PINS, schema="v8-reader-blind/1", call_limit=LIMIT)
 STATUSES = ("ready", "no_evidence", "over_budget")
 RECEIPT_PINS = dict(PINS, schema="v8-reader-blind/2")
-RECEIPT_FIELDS = {"call_index", "input", "output", "finish_reason",
-                  "adapter_discarded", "adapter_prompt_sha256"}
-
-
-def validate_receipt(receipt, index, inp, out, digest):
-    need = matched.require
-    need(type(receipt) is dict and set(receipt) == RECEIPT_FIELDS
-         and type(receipt["call_index"]) is int and receipt["call_index"] == index
-         and type(receipt["input"]) is int and receipt["input"] == inp
-         and type(receipt["output"]) is int and receipt["output"] == out
-         and receipt["finish_reason"] in ("stop", "length", "other")
-         and type(receipt["adapter_discarded"]) is bool
-         and receipt["adapter_discarded"] == (receipt["finish_reason"] != "stop")
-         and receipt["adapter_prompt_sha256"] == digest)
+RECEIPT_FIELDS = matched.RECEIPT_FIELDS
+validate_receipt = matched.validate_receipt
 
 
 def validate_seal(seal, cohort, visible=None):

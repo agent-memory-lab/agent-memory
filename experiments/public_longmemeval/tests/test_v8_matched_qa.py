@@ -1,5 +1,6 @@
 """Offline receipt and isolation regressions; no model downloads or credentials."""
 from copy import deepcopy
+from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -29,6 +30,77 @@ def seal_fixture():
     ids = {r["case_id"] for r in rows}
     return dict(matched.PINS, rows=rows, usage=dict(calls=300, input=30000, output=2400)), ids, {
         k: {source} for k in ids}
+
+
+def observed_fixture():
+    seal, ids, visible = seal_fixture()
+    seal.update(matched.RECEIPT_PINS)
+    call_index = 0
+    for index, row in enumerate(seal["rows"]):
+        start = index % len(matched.POLICIES)
+        for policy in matched.POLICIES[start:] + matched.POLICIES[:start]:
+            arm = row["arms"][policy]
+            arm["physical_receipts"] = []
+            for step in arm["dispatches"]:
+                call_index += 1
+                arm["physical_receipts"].append(dict(
+                    call_index=call_index, input=step["input"], output=step["output"],
+                    finish_reason="stop", adapter_discarded=False,
+                    adapter_prompt_sha256=step["prompt_sha256"]))
+    return seal, ids, visible
+
+
+class TestIndependentReceipts(unittest.TestCase):
+    def test_roundtrip_rotation_and_discard_contract(self):
+        seal, ids, visible = observed_fixture()
+        self.assertEqual(len(matched.validate_seal(seal, ids, visible)), 50)
+        self.assertEqual(len(matched.validate_seal(
+            json.loads(json.dumps(seal, sort_keys=True)), ids, visible)), 50)
+        for mutate in (
+            lambda s: s.update(schema=matched.PINS["schema"]),
+            lambda s: s["rows"].reverse(),
+            lambda s: s["rows"][0]["arms"]["adaptive"]["physical_receipts"].pop(),
+            lambda s: s["rows"][1]["arms"]["adaptive"]["physical_receipts"][0].update(call_index=1),
+            lambda s: s["rows"][0]["arms"]["adaptive"]["physical_receipts"][1].update(
+                adapter_prompt_sha256="a" * 64),
+            lambda s: s["rows"][0]["arms"]["adaptive"]["physical_receipts"][0].update(
+                finish_reason="length", adapter_discarded=True),
+            lambda s: s["rows"][0]["arms"]["adaptive"]["physical_receipts"][1].update(
+                finish_reason="other", adapter_discarded=True),
+        ):
+            broken = deepcopy(seal)
+            mutate(broken)
+            with self.assertRaises(ValueError):
+                matched.validate_seal(broken, ids, visible)
+        arm = seal["rows"][0]["arms"]["adaptive"]
+        arm["physical_receipts"][1].update(finish_reason="length", adapter_discarded=True)
+        invalid = dict(status="invalid", private_answer="", cited=[])
+        arm.update(invalid, proposal=dict(invalid), stop="invalid")
+        matched.validate_seal(seal, ids, visible)
+
+    def test_same_size_wrong_prompt_aborts_before_second_dispatch(self):
+        queries = {f"case-{i:024d}": dict(case_id=f"case-{i:024d}", question_date="date")
+                   for i in range(50)}
+        meter, receipts = Counter(), []
+
+        def predict(prompt):
+            meter.update(calls=1, input=100, output=8)
+            receipts.append(dict(call_index=meter["calls"], input=100, output=8,
+                                 finish_reason="stop", adapter_discarded=False,
+                                 adapter_prompt_sha256=sha256(b"wrong").hexdigest()))
+            return "OK|1|-", 100, 8
+
+        async def run_arm(policy, query, pool, count, dispatch):
+            dispatch("actual")
+            dispatch("must not execute")
+            self.fail("mismatched adapter prompt accepted")
+
+        with (patch.object(matched.qa, "projection", return_value={}),
+              patch.object(matched.qa, "run_matched_arm", side_effect=run_arm)):
+            with self.assertRaises(ValueError):
+                asyncio.run(matched.collect(queries, dict(queries), len, predict,
+                                            meter, receipts=receipts))
+        self.assertEqual(meter["calls"], 1)
 
 
 class TestMatchedSeal(unittest.TestCase):

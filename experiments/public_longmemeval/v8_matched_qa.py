@@ -22,11 +22,26 @@ PINS = dict(dataset=qa.DATASET_SHA256, revision=qa.REVISION, weight_sha=qa.WEIGH
             template_sha=qa.TEMPLATE, seed=20261225, initial_limit=qa.INITIAL,
             input_limit=qa.INPUT, output_limit=qa.OUTPUT,
             schema="v8-matched-qa/2", call_limit=LIMIT)
+RECEIPT_PINS = dict(PINS, schema="v8-matched-qa/3")
+RECEIPT_FIELDS = {"call_index", "input", "output", "finish_reason",
+                  "adapter_discarded", "adapter_prompt_sha256"}
 
 
 def require(ok):
     if not ok:
         raise ValueError("invalid matched QA seal")
+
+
+def validate_receipt(receipt, index, inp, out, digest):
+    need = require
+    need(type(receipt) is dict and set(receipt) == RECEIPT_FIELDS
+         and type(receipt["call_index"]) is int and receipt["call_index"] == index
+         and type(receipt["input"]) is int and receipt["input"] == inp
+         and type(receipt["output"]) is int and receipt["output"] == out
+         and receipt["finish_reason"] in ("stop", "length", "other")
+         and type(receipt["adapter_discarded"]) is bool
+         and receipt["adapter_discarded"] == (receipt["finish_reason"] != "stop")
+         and receipt["adapter_prompt_sha256"] == digest)
 
 
 def number(value):
@@ -118,19 +133,38 @@ def validate_seal(seal, cohort, visible_by_case=None):
     An independent evaluator supplies its own visible occurrence sets after
     verifying the frozen cohort. No source text or answer is printed here.
     """
-    require(all(seal.get(k) == v for k, v in PINS.items()))
+    observed = seal.get("schema") == RECEIPT_PINS["schema"]
+    pins = RECEIPT_PINS if observed else PINS
+    require(all(seal.get(k) == v for k, v in pins.items()))
     rows = seal["rows"]
     require(len(cohort) == len(rows) == 50 and {r["case_id"] for r in rows} == set(cohort))
     if visible_by_case is not None:
         require(set(visible_by_case) == set(cohort))
     total = Counter()
-    for row in rows:
+    if observed:
+        require([r["case_id"] for r in rows] == sorted(cohort))
+    for index, row in enumerate(rows):
         arms = row["arms"]
         require(set(arms) == set(POLICIES))
         visible = None if visible_by_case is None else visible_by_case[row["case_id"]]
-        for policy in POLICIES:
+        start = index % len(POLICIES)
+        for policy in POLICIES[start:] + POLICIES[:start]:
             item = arms[policy]
             validate_arm(policy, item, visible)
+            require(("physical_receipts" in item) == observed)
+            if observed:
+                bound = item["physical_receipts"]
+                require(type(bound) is list and len(bound) == item["calls"])
+                for offset, (receipt, step) in enumerate(zip(bound, item["dispatches"]), 1):
+                    validate_receipt(receipt, total["calls"] + offset, step["input"],
+                                     step["output"], step["prompt_sha256"])
+                    if receipt["adapter_discarded"]:
+                        if step["stage"] == "review":
+                            require(item["state"] == "unknown")
+                        else:
+                            proposal = item["proposal"]
+                            require((proposal is None or proposal["status"] == "invalid")
+                                    and item["status"] not in ("hypothesis", "abstain"))
             total.update({k: item[k] for k in METERS})
         require(all(arms[p]["initial"] == arms[POLICIES[0]]["initial"] for p in POLICIES))
         review = [(a["dispatches"][0]["input"], a["dispatches"][0]["prompt_sha256"])
@@ -150,8 +184,10 @@ def read_seal(path, digest, cohort, visible_by_case=None):
     return seal
 
 
-async def collect(queries, corpus, count, predict, physical):
-    require(len(queries) == 50 and set(queries) == set(corpus))
+async def collect(queries, corpus, count, predict, physical, *, receipts=None):
+    require(len(queries) == 50 and set(queries) == set(corpus)
+            and all(physical.get(k, 0) == 0 for k in METERS))
+    require(receipts is None or (type(receipts) is list and not receipts))
     rows, visible = [], {}
     for index, key in enumerate(sorted(queries)):
         q = queries[key]
@@ -159,11 +195,37 @@ async def collect(queries, corpus, count, predict, physical):
         pool = qa.projection(corpus[key], q["question_date"])
         visible[key] = set(pool)
         order = index % len(POLICIES)
-        arms = {p: await qa.run_matched_arm(p, q, pool, count, predict)
-                for p in POLICIES[order:] + POLICIES[:order]}
+        arms = {}
+        for policy in POLICIES[order:] + POLICIES[:order]:
+            bound = []
+
+            def dispatch(prompt):
+                before = {k: physical.get(k, 0) for k in METERS}
+                require(before["calls"] < LIMIT)
+                if receipts is not None:
+                    require(len(receipts) == before["calls"])
+                raw, inp, out = predict(prompt)
+                require({k: physical.get(k, 0) - before[k] for k in METERS}
+                        == dict(calls=1, input=inp, output=out))
+                if receipts is not None:
+                    require(len(receipts) == before["calls"] + 1)
+                    receipt = receipts[-1]
+                    validate_receipt(receipt, before["calls"] + 1, inp, out,
+                                     sha256(prompt.encode()).hexdigest())
+                    require(not receipt["adapter_discarded"] or raw == "INVALID")
+                    bound.append(dict(receipt))
+                return raw, inp, out
+
+            arm = await qa.run_matched_arm(policy, q, pool, count, dispatch)
+            if receipts is not None:
+                arm["physical_receipts"] = bound
+            arms[policy] = arm
         rows.append(dict(case_id=key, arms=arms))
         print("MATCHED_FROZEN_CASE", index + 1, {k: physical[k] for k in METERS}, flush=True)
-    seal = dict(PINS, rows=rows, usage={k: physical[k] for k in METERS})
+    pins = RECEIPT_PINS if receipts is not None else PINS
+    if receipts is not None:
+        require(len(receipts) == physical.get("calls", 0))
+    seal = dict(pins, rows=rows, usage={k: physical[k] for k in METERS})
     validate_seal(seal, set(queries), visible)
     return seal, visible
 
@@ -189,13 +251,17 @@ def reserve_output(output, *, pins=PINS):
 
 async def main(prepared, weights, output):
     queries, corpus = qa.dev_inputs(prepared)
-    output = reserve_output(output)
-    count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=LIMIT)
-    seal, visible = await collect(queries, corpus, count, predict, physical)
+    output = reserve_output(output, pins=RECEIPT_PINS)
+    receipts = []
+    count, predict, physical = qa.load_model(weights / qa.MODEL, max_calls=LIMIT,
+                                             receipt_observer=receipts.append)
+    seal, visible = await collect(queries, corpus, count, predict, physical, receipts=receipts)
     raw = json.dumps(seal, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
     # Do not overwrite or publicly export a private frozen prediction.
     with os.fdopen(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
         file.write(raw)
+        file.flush()
+        os.fsync(file.fileno())
     digest = sha256(raw).hexdigest()
     read_seal(output, digest, set(queries), visible)
     print("MATCHED_PREDICTIONS", digest, seal["usage"], flush=True)
