@@ -353,3 +353,8 @@ Compact 相对同批 BM25 轮次覆盖6题改善、3题退化；整题齐全4改
 重新匹配两个历史分片50条覆盖与50条判分的全部共同字段，发现固定补查有1道应拒知识更新题生成 hypothesis，却被裁判判yes（提案及交付同一错误状态）；不能计为正确状态。修正提案为 review_only/adaptive/fixed 17/17/16，交付12/7/4；此前并集20/14与共同正确14/3不变。raw yes 仍为17/17/17与12/7/5。基于正确状态且judge=yes，adaptive相对review_only提案修2退2、0pp，题级配对经验bootstrap精确分布95%分位区间[-8,+8]pp；交付修1退6、-10pp，[-20,0]pp，精确McNemar p=0.125。fixed相对review_only提案修2退3、-2pp，[-10,+6]pp；交付修1退9、-16pp，[-28,-4]pp，p=0.021484375。未经裁判校准、未按对话聚类，均探索性，不是正式验收或因果结论。
 
 新增离线 scorer 的 strict_verdict、strict计数、strict_paired、wrong_state 和每strict-yes token；旧raw诊断保持，预测/裁判调用/生产终验不变；两项非模型合同待云CI。历史原始回答不可恢复，不重复推理。源码另核实 v8_active_qa.load_model 已有 receipt_observer，但 v8_matched_qa 与 v8_reader_blind 入口未传入，下一批需将脱敏物理回执与逐阶段解析类别绑定，复用 v8_reader_span_probe 的约束而非重造适配器。仍需独立人审及费用账本。
+
+
+### 2026-12-31 09:54 CST · R12-E 真实分片回执绑定（待CI）
+
+实际共享分片入口接入现有 `receipt_observer`，新预测采用 `v8-matched-qa/shared-shard/2`，旧 /1 仍可独立读取且不能混入回执。每题物理 REVIEW 只有一次，按 owner 恢复轮转顺序并关联三个逻辑臂，ANSWER 分别绑定；校验连续物理调用序号、输入/输出 token、阶段、prompt 摘要及 finish_reason/adapter_discarded，缺失、重复、错归属、错误计费或不一致即拒绝封存。冻结并回读后只公开脱敏完成状态和逐臂解析/交付类别，不输出原始问题、回答、来源或 prompt 摘要。完成状态不是语义正确性；非 stop 仍沿原守卫丢弃。三项新增无模型合同待云CI，旧预测、工作流触发条件、生产默认策略及模型预算不变。不重跑旧推理。上一 SHA 101ffbfe CI复测22/24（macOS SQLite/3.14 Packages恢复，LongMemEval Offline/Evidence Experiment仍取消，日志404），容器2/2；不能将旧SHA检查继承给本批。

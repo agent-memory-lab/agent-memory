@@ -58,6 +58,71 @@ def row_physical(row):
     return usage(logical)
 
 
+# Only the adapter's sanitized receipt fields are accepted. The binding is
+# reconstructed from the independent logical dispatch ledger, not the model.
+RECEIPT_FIELDS = ("call_index", "input", "output", "finish_reason", "adapter_discarded")
+
+
+def bind_receipts(row, receipts, offset):
+    """Bind the physical sequence to a review owner and distinct answer arms.
+
+    The REVIEW is performed once; all three logical review dispatches refer
+    to that same call. The rotation comes from the owner, not dict order
+    (which can change when the private prediction is serialized).
+    """
+    physical = row_physical(row)
+    expected = []
+    review = row["review"]
+    if review is not None:
+        owner = review["owner"]
+        expected.append((owner, list(matched.POLICIES), review["dispatch"]))
+        start = matched.POLICIES.index(owner)
+        for policy in matched.POLICIES[start:] + matched.POLICIES[:start]:
+            steps = row["arms"][policy]["dispatches"]
+            if len(steps) == 2:
+                expected.append((policy, [policy], steps[1]))
+    matched.require(type(offset) is int and offset >= 0 and
+                    type(receipts) is list and
+                    len(receipts) == len(expected) == physical["calls"])
+    bound = []
+    for index, (receipt, (owner, consumers, step)) in enumerate(zip(receipts, expected), offset + 1):
+        matched.require(type(receipt) is dict and set(receipt) == set(RECEIPT_FIELDS)
+                        and type(receipt["call_index"]) is int and receipt["call_index"] == index
+                        and type(receipt["input"]) is int and receipt["input"] == step["input"]
+                        and type(receipt["output"]) is int and receipt["output"] == step["output"]
+                        and receipt["finish_reason"] in ("stop", "length", "other")
+                        and type(receipt["adapter_discarded"]) is bool
+                        and receipt["adapter_discarded"] == (receipt["finish_reason"] != "stop"))
+        bound.append(dict(receipt, stage=step["stage"], owner=owner, consumers=consumers,
+                          prompt_sha256=step["prompt_sha256"]))
+    return bound
+
+
+def validate_receipt_rows(rows, *, observed):
+    """Old seals have no adapter observations; new seals require all of them."""
+    offset = 0
+    for row in rows:
+        matched.require(("physical_receipts" in row) == observed)
+        if observed:
+            bound = row["physical_receipts"]
+            matched.require(type(bound) is list and all(
+                type(r) is dict and set(RECEIPT_FIELDS) <= set(r) for r in bound))
+            raw = [{k: r[k] for k in RECEIPT_FIELDS} for r in bound]
+            matched.require(bound == bind_receipts(row, raw, offset))
+        offset += row_physical(row)["calls"]
+
+
+def receipt_diagnostic(row):
+    """Publish only counts, completion state and parsed outcome categories."""
+    return dict(case_id=row["case_id"], receipts=[
+        {k: v for k, v in r.items() if k != "prompt_sha256"}
+        for r in row["physical_receipts"]], arms={
+        p: dict(state=a["state"], recovery=a["recovery"], stop=a["stop"],
+                proposal_status=a["proposal"]["status"] if a["proposal"] is not None else None,
+                delivery_status=a["status"])
+        for p, a in row["arms"].items()})
+
+
 def validate_seal(seal, cohort, visible_by_case=None):
     matched.require(all(seal.get(k) == v for k, v in PINS.items()))
     rows = matched.validate_seal(dict(matched.PINS, rows=seal["rows"],
@@ -78,10 +143,12 @@ def read_seal(path, digest, cohort, visible_by_case=None):
     return seal
 
 
-async def run_case(query, pool, count, predict, physical, *, order=0):
+async def run_case(query, pool, count, predict, physical, *, order=0, receipts=None):
     """Only share identical review input/output, never a delivery decision."""
     matched.require(type(order) is int and 0 <= order < len(matched.POLICIES))
     before = usage(physical)
+    if receipts is not None:
+        matched.require(type(receipts) is list and len(receipts) == before["calls"])
     cached, review = None, None
     arms = {}
     for policy in matched.POLICIES[order:] + matched.POLICIES[:order]:
@@ -115,6 +182,9 @@ async def run_case(query, pool, count, predict, physical, *, order=0):
         matched.validate_arm(policy, arm, set(pool))
     after = usage(physical)
     matched.require({k: after[k] - before[k] for k in matched.METERS} == row_physical(row))
+    if receipts is not None:
+        matched.require(len(receipts) == after["calls"])
+        row["physical_receipts"] = bind_receipts(row, receipts[before["calls"]:], before["calls"])
     return row
 
 

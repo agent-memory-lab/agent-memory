@@ -53,6 +53,33 @@ class TestSharedShard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shard.validate_seal(seal, ids, 0, va)
 
+    def test_versioned_physical_receipts_reject_missing_duplicate_or_wrong_owner(self):
+        a, ids, va = part(0)
+        a.update(shard.RECEIPT_PINS)
+        offset = 0
+        for row in a["rows"]:
+            raw = [dict(call_index=offset + i + 1, input=100, output=8,
+                        finish_reason="stop", adapter_discarded=False)
+                   for i in range(4)]
+            row["physical_receipts"] = shared.bind_receipts(row, raw, offset)
+            offset += len(raw)
+        self.assertEqual(len(shard.validate_seal(a, ids, 0, va)), 25)
+        for change in (
+            lambda s: s["rows"][0].pop("physical_receipts"),
+            lambda s: s["rows"][0]["physical_receipts"].pop(),
+            lambda s: s["rows"][1]["physical_receipts"][0].update(call_index=1),
+            lambda s: s["rows"][0]["physical_receipts"][0].update(owner="adaptive"),
+            lambda s: s["rows"][0]["physical_receipts"][0].update(consumers=["review_only"]),
+            lambda s: s["rows"][0]["physical_receipts"][1].update(input=99),
+            lambda s: s["rows"][0]["physical_receipts"][1].update(prompt_sha256="0" * 64),
+            lambda s: s["rows"][0]["physical_receipts"][1].update(finish_reason="length"),
+            lambda s: s.update(schema=shard.PINS["schema"]),
+        ):
+            seal = deepcopy(a)
+            change(seal)
+            with self.assertRaises(ValueError):
+                shard.validate_seal(seal, ids, 0, va)
+
     def test_report_requires_both_shards(self):
         _, ids, _ = part(0)
         ordered = sorted(ids)

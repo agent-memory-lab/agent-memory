@@ -48,6 +48,48 @@ class TestSharedReview(unittest.IsolatedAsyncioTestCase):
         await shared.run_case(QUERY, pool, count, predict, meter)
         self.assertEqual(meter["calls"], 8)  # No cache reuse across case executions.
 
+    async def test_observed_shared_review_discard_is_not_three_physical_calls(self):
+        pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+        meter, receipts = Counter(), []
+
+        def predict(text):
+            review = text.startswith(shared.REVIEW_PREFIX)
+            meter.update(calls=1, input=count(text), output=8)
+            return qa._completion_receipt(
+                dict(text="OK|1|-" if review else "1: Kyoto",
+                     finish_reason="length" if review else "stop"),
+                count(text), 8, meter["calls"], receipts.append)
+
+        row = await shared.run_case(QUERY, pool, count, predict, meter,
+                                    order=1, receipts=receipts)
+        physical = row["physical_receipts"]
+        self.assertEqual(len(physical), meter["calls"])
+        self.assertEqual(len(physical), 4)
+        self.assertEqual([x["stage"] for x in physical], ["review"] + ["answer"] * 3)
+        self.assertEqual(physical[0]["owner"], "fixed_probe")
+        self.assertEqual(physical[0]["consumers"], list(matched.POLICIES))
+        self.assertTrue(physical[0]["adapter_discarded"])
+        self.assertTrue(all(a["recovery"] == "review_invalid"
+                            for a in row["arms"].values()))
+        self.assertTrue(all(a["status"] not in ("hypothesis", "abstain")
+                            for a in row["arms"].values()))
+        shared.validate_receipt_rows([row], observed=True)
+        diagnostic = shared.receipt_diagnostic(row)
+        self.assertNotIn("prompt_sha256", str(diagnostic))
+        self.assertNotIn("Kyoto", str(diagnostic))
+
+    async def test_missing_adapter_receipt_fails_closed(self):
+        pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+        meter = Counter()
+
+        def predict(text):
+            meter.update(calls=1, input=count(text), output=8)
+            return ("OK|1|-" if text.startswith(shared.REVIEW_PREFIX) else "1: Kyoto",
+                    count(text), 8)
+
+        with self.assertRaises(ValueError):
+            await shared.run_case(QUERY, pool, count, predict, meter, receipts=[])
+
     async def test_review_prompt_drift_fails_before_second_physical_review(self):
         pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
         meter = Counter()
