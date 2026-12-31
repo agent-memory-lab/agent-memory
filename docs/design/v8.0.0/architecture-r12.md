@@ -393,3 +393,12 @@ D/F/G 的三批直接控制输入 token 对每题均相等，D 与 F 输出 toke
 44可答题按仅复答→主动补查的最终标注证据齐全状态：1→1 26题，候选12→12（1修1退），交付7→2（0修5退），增7175逻辑token；0→1 3题，候选及交付均0→1，增1176 token；0→0 15题，候选及交付均0→0，增5086 token。固定补查对应组26/3/15，候选12/1/0，交付0/1/0，增6983/1271/4887 token。两种补查分别39次（35 missing、4 conflict；11 unknown 均未补查），主动逻辑总80755 vs 仅复答65419，增加15336（23.4%）。两分片真实共享Reader 200次/156444输入/2537输出，独立诊断裁判82次/20199输入/3742输出；合计182922 token，不能据此估独立部署P95或真实货币成本。
 
 新增核查：MAPE（2026-11-12，https://arxiv.org/abs/2611.17068）表3同Qwen3-30B-A3B Reader 的 LongMemEval完整77.00、去原文70.50、去意图路由组合70.75、去两者63.00；固定检索后任务特定抽取及确定性计算值得独立消融，不复制无界进化。T-MEM（2026-12-21，https://arxiv.org/abs/2612.34037）表3 LoCoMo 去版本链一致性98.10→82.76，去置信信号边界识别89.97→52.64（作者裁判，非V8同协议结果）。结合现有 TemporalJoin/IdentityJoin/ProofGraph 优先验证证据版本、任务关系与操作数语义，而非增加无条件补查。#82影子 strict_diagnostic 对错误状态+未决曾与 matched_score.strict_verdict 不一致，本批统一为已知错误状态判 no、合法状态保留 unresolved、无交付保持 no_delivery；新合同覆盖双通道、双预期、四状态及四裁判输出，待CI。无生产默认、模型调用、数据、预算或原生授权变化。
+
+
+### 2027-01-01 03:56 CST · 三批历史真实 Reader 的共同失败与反事实边界
+
+R12-A、R12-E 与 N3c 共五个原始作业（[A](https://github.com/agent-memory-lab/agent-memory/actions/runs/51746367897/job/159968876008)、[E0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693426)、[E1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52072624528/job/161010693084)、[N3c0](https://github.com/agent-memory-lab/agent-memory/actions/runs/52156166823/job/161278257861)、[N3c1](https://github.com/agent-memory-lab/agent-memory/actions/runs/52156166823/job/161278258080)）。50 个开发 ID 与题型/拒答/必要轮次数逐题相同，数据 SHA 同冻结协议；各作业 coverage/verdict 对齐，CONTROL/RESULT 预测 SHA 一致。通过连接器读取日志并计算，不重新运行模型或仓库 Python。历史裁判未校准；该后验并集不是可部署路由、正式 QA 或未来 Reader 上界。
+
+A/E 中任一历史严格正确交付或私有提案覆盖 23/50；加入 N3c control/guided（分别 17/50、18/50）扩至 27/50，新增 4 题（control 独有 1、guided 独有 3）。剩余 23 题：22 可答、1 应拒。22 可答共同失败中，11 题至少一次实际 Reader 输入标注齐全，另 11 题从未齐全（其中 3 题原可见历史本身缺标注证据，不能归咎选择器）；8 题至少一次标注引用齐全，16 题曾生成 hypothesis。多会话仍失败 5/11，全部从未交齐；时间仍失败 6/11，其中 3 题曾交齐；助手事实失败 3/6，均曾交齐；知识更新失败 4/7，其中 3 题曾交齐；偏好失败 3/3，其中 2 题曾交齐；用户事实失败 1/6，未交齐。标注齐全不是语义充分，不能据此自动放行或在线路由。
+
+源码复核：temporal_join.py 的 DayJoinResolver/assess_day_join 已支持确定性日期差与事件顺序，但依赖宿主见证绑定，不负责自由文本日期抽取或实体消歧；v8_premise_selection.py 的 N3c 仅对原文候选轮转排序，不验证关系/操作数语义，不能当作任务级证据组合已实现。优先并行验证真实证据发现与固定原文包上的任务关系/操作数抽取，不把“再查一次”作为通用恢复。保留所有原生授权、来源版本、撤权和冲突终验。
