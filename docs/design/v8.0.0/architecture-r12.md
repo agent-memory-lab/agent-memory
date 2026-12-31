@@ -373,3 +373,8 @@ D 中首包齐却 review_invalid 未执行 ANSWER 的 8 道可答题，D 紧凑 
 D/F/G 的三批直接控制输入 token 对每题均相等，D 与 F 输出 token 有 11/50 不等、裁判有 5/50 不一致；F 与 G 输出 token 全部相等，但仍有 1/50 裁判不一致。三个直接控制正确判分并集 19/50、交集 15/50、31/50 均未判对。计量相等不证明完整 prompt 或答案相同，不能区分生成、模板、裁判及环境变化；不把跨运行控制分差当记忆收益。原始预测 artifact 不可用，无法事后人工裁定差异。
 
 外部诊断参考：[PrecisionMemBench](https://github.com/tenurehq/precisionMemBench) 的 89 个检索/会话断言明确惩罚无关、失效、越域事实混入，可作为阶段 01/03 的补充鲁棒性测试候选，不替代真实 QA 或既有留出协议。公开 OmniMemEval 当前 Counterparts 98.4%/8757、Maasv 91.2%/3999、cachly 90.4%/6371，仍不同协议、未独立复现。
+
+
+### 2026-12-31 18:54 CST · 独立 blind Reader 输入回执（待CI）
+
+把 shared /3 的独立适配器输入绑定接入 R12-G blind 实际入口；新版 v8-reader-blind/2 按交替顺序校验调用序号、完整 prompt 摘要、实际输入输出计量、finish_reason 和 discard，拒绝缺失、错绑、重排及保留回执的降级。旧 /1 可读，不虚构历史回执。评分只输出非文本完成状态；不输出 prompt 摘要、原始回答或私有证据，不改变原有预测或守卫。回执一致不是语义支持。新增两项无模型反例待CI；不重跑旧 G。

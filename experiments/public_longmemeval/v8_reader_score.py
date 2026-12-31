@@ -51,6 +51,10 @@ def evaluate(prediction, checksum, cohort, data, judge=None):
                      sent_complete=int(bool(proposal) and packet_complete),
                      proposal_cited_complete=int(bool(required and proposal)
                                                  and required <= set(proposal["cited"])))
+            receipt = proposal.get("physical_receipt") if proposal else None
+            if receipt is not None:
+                a.update(finish_reason=receipt["finish_reason"],
+                         adapter_discarded=receipt["adapter_discarded"])
             if judge is not None:
                 verdict = "no_delivery"
                 if status in ("hypothesis", "abstain"):
@@ -83,6 +87,10 @@ def summarize(rows, semantic):
             a = r["arms"][name]
             counts.update({k: a[k] for k in (*matched.METERS, "sent_complete")})
             counts["proposal_" + a["proposal_status"]] += 1
+            if "finish_reason" in a:
+                counts["receipt_observed"] += 1
+                counts["finish_" + a["finish_reason"]] += 1
+                counts["adapter_discarded"] += int(a["adapter_discarded"])
             counts["hypothesis_on_refusal"] += int(r["abstain"] and a["proposal_status"] == "hypothesis")
             counts["abstain_on_answerable"] += int(not r["abstain"] and a["proposal_status"] == "abstain")
             if semantic:
