@@ -80,6 +80,31 @@ class TestSharedShard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shard.validate_seal(seal, ids, 0, va)
 
+    def test_input_bound_schema_rejects_missing_digest_and_downgrade(self):
+        a, ids, va = part(0)
+        a.update(shard.INPUT_RECEIPT_PINS)
+        offset = 0
+        for row in a["rows"]:
+            raw = [dict(call_index=offset + i + 1, input=100, output=8,
+                        finish_reason="stop", adapter_discarded=False)
+                   for i in range(4)]
+            legacy = shared.bind_receipts(row, raw, offset)
+            for receipt, dispatch in zip(raw, legacy):
+                receipt["adapter_prompt_sha256"] = dispatch["prompt_sha256"]
+            row["physical_receipts"] = shared.bind_receipts(
+                row, raw, offset, independent_prompt=True)
+            offset += len(raw)
+        self.assertEqual(len(shard.validate_seal(a, ids, 0, va)), 25)
+        for change in (
+            lambda s: s["rows"][0]["physical_receipts"][0].pop("adapter_prompt_sha256"),
+            lambda s: s["rows"][0]["physical_receipts"][0].update(adapter_prompt_sha256="0" * 64),
+            lambda s: s.update(schema=shard.RECEIPT_PINS["schema"]),
+        ):
+            seal = deepcopy(a)
+            change(seal)
+            with self.assertRaises(ValueError):
+                shard.validate_seal(seal, ids, 0, va)
+
     def test_report_requires_both_shards(self):
         _, ids, _ = part(0)
         ordered = sorted(ids)

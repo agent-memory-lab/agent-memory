@@ -23,8 +23,9 @@ LIMIT = 4 * SIZE
 JUDGE_LIMIT = len(matched.POLICIES) * SIZE
 PINS = dict(shared.PINS, schema="v8-matched-qa/shared-shard/1",
             shard_count=SHARDS, call_limit=LIMIT, logical_call_limit=6 * SIZE)
-# /1 is the immutable historical schema, /2 adds verified adapter observations.
+# /1 and /2 remain historical; /3 additionally binds the adapter input digest.
 RECEIPT_PINS = dict(PINS, schema="v8-matched-qa/shared-shard/2")
+INPUT_RECEIPT_PINS = dict(PINS, schema="v8-matched-qa/shared-shard/3")
 
 
 def partition(cohort, shard):
@@ -51,8 +52,9 @@ def official_cohort():
 
 def validate_seal(seal, cohort, shard, visible=None):
     selected = partition(cohort, shard)
-    observed = seal.get("schema") == RECEIPT_PINS["schema"]
-    pins = RECEIPT_PINS if observed else PINS
+    independent_prompt = seal.get("schema") == INPUT_RECEIPT_PINS["schema"]
+    observed = independent_prompt or seal.get("schema") == RECEIPT_PINS["schema"]
+    pins = INPUT_RECEIPT_PINS if independent_prompt else RECEIPT_PINS if observed else PINS
     matched.require(all(seal.get(k) == v for k, v in pins.items())
                     and type(seal.get("shard")) is int and seal["shard"] == shard
                     and seal.get("cohort_sha") == cohort_digest(cohort))
@@ -70,7 +72,7 @@ def validate_seal(seal, cohort, shard, visible=None):
         matched.require(all(a["initial"] == arms[matched.POLICIES[0]]["initial"]
                             for a in arms.values()))
         physical.update(shared.row_physical(row))
-    shared.validate_receipt_rows(rows, observed=observed)
+    shared.validate_receipt_rows(rows, observed=observed, independent_prompt=independent_prompt)
     matched.require(seal["usage"] == shared.usage(physical)
                     and seal["logical_usage"] == shared.usage(logical)
                     and shared.usage(seal["usage"]) == seal["usage"]
@@ -88,7 +90,8 @@ def read_seal(path, digest, cohort, shard, visible=None):
     return seal
 
 
-async def collect(queries, corpus, count, predict, meter, shard, cohort, *, receipts=None):
+async def collect(queries, corpus, count, predict, meter, shard, cohort, *, receipts=None,
+                  independent_prompt=False):
     matched.require(set(queries) == set(corpus) == set(cohort)
                     and not any(shared.usage(meter).values()))
     selected = partition(cohort, shard)
@@ -100,13 +103,13 @@ async def collect(queries, corpus, count, predict, meter, shard, cohort, *, rece
         visible[key] = set(pool)
         row = await shared.run_case(query, pool, count, predict, meter,
                                     order=(index * SHARDS + shard) % len(matched.POLICIES),
-                                    receipts=receipts)
+                                    receipts=receipts, independent_prompt=independent_prompt)
         rows.append(row)
         for arm in row["arms"].values():
             logical.update({k: arm[k] for k in matched.METERS})
         matched.require(meter["calls"] <= LIMIT)
         print("SHARD_FROZEN_CASE", shard, index + 1, shared.usage(meter), flush=True)
-    pins = RECEIPT_PINS if receipts is not None else PINS
+    pins = INPUT_RECEIPT_PINS if independent_prompt else RECEIPT_PINS if receipts is not None else PINS
     seal = dict(pins, shard=shard, cohort_sha=cohort_digest(cohort), rows=rows,
                 usage=shared.usage(meter), logical_usage=shared.usage(logical))
     validate_seal(seal, cohort, shard, visible)
@@ -118,13 +121,13 @@ async def collect_main(prepared, weights, output, shard):
     partition(cohort, shard)
     queries, corpus = qa.dev_inputs(prepared)
     matched.require(set(queries) == set(corpus) == cohort)
-    output = matched.reserve_output(output, pins=dict(RECEIPT_PINS, shard=shard,
+    output = matched.reserve_output(output, pins=dict(INPUT_RECEIPT_PINS, shard=shard,
                                     cohort_sha=cohort_digest(cohort)))
     receipts = []
     count, predict, meter = qa.load_model(weights / qa.MODEL, max_calls=LIMIT,
                                          receipt_observer=receipts.append)
     seal = await collect(queries, corpus, count, predict, meter, shard, cohort,
-                         receipts=receipts)
+                         receipts=receipts, independent_prompt=True)
     raw = json.dumps(seal, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
     with os.fdopen(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
         file.write(raw)

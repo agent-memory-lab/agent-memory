@@ -63,7 +63,7 @@ def row_physical(row):
 RECEIPT_FIELDS = ("call_index", "input", "output", "finish_reason", "adapter_discarded")
 
 
-def bind_receipts(row, receipts, offset):
+def bind_receipts(row, receipts, offset, *, independent_prompt=False):
     """Bind the physical sequence to a review owner and distinct answer arms.
 
     The REVIEW is performed once; all three logical review dispatches refer
@@ -86,19 +86,22 @@ def bind_receipts(row, receipts, offset):
                     len(receipts) == len(expected) == physical["calls"])
     bound = []
     for index, (receipt, (owner, consumers, step)) in enumerate(zip(receipts, expected), offset + 1):
-        matched.require(type(receipt) is dict and set(receipt) == set(RECEIPT_FIELDS)
+        fields = set(RECEIPT_FIELDS) | ({"adapter_prompt_sha256"} if independent_prompt else set())
+        matched.require(type(receipt) is dict and set(receipt) == fields
                         and type(receipt["call_index"]) is int and receipt["call_index"] == index
                         and type(receipt["input"]) is int and receipt["input"] == step["input"]
                         and type(receipt["output"]) is int and receipt["output"] == step["output"]
                         and receipt["finish_reason"] in ("stop", "length", "other")
                         and type(receipt["adapter_discarded"]) is bool
                         and receipt["adapter_discarded"] == (receipt["finish_reason"] != "stop"))
+        if independent_prompt:
+            matched.require(receipt["adapter_prompt_sha256"] == step["prompt_sha256"])
         bound.append(dict(receipt, stage=step["stage"], owner=owner, consumers=consumers,
                           prompt_sha256=step["prompt_sha256"]))
     return bound
 
 
-def validate_receipt_rows(rows, *, observed):
+def validate_receipt_rows(rows, *, observed, independent_prompt=False):
     """Old seals have no adapter observations; new seals require all of them."""
     offset = 0
     for row in rows:
@@ -107,15 +110,18 @@ def validate_receipt_rows(rows, *, observed):
             bound = row["physical_receipts"]
             matched.require(type(bound) is list and all(
                 type(r) is dict and set(RECEIPT_FIELDS) <= set(r) for r in bound))
-            raw = [{k: r[k] for k in RECEIPT_FIELDS} for r in bound]
-            matched.require(bound == bind_receipts(row, raw, offset))
+            fields = set(RECEIPT_FIELDS) | ({"adapter_prompt_sha256"} if independent_prompt else set())
+            matched.require(all(fields <= set(r) for r in bound))
+            raw = [{k: r[k] for k in fields} for r in bound]
+            matched.require(bound == bind_receipts(row, raw, offset,
+                                                  independent_prompt=independent_prompt))
         offset += row_physical(row)["calls"]
 
 
 def receipt_diagnostic(row):
     """Publish only counts, completion state and parsed outcome categories."""
     return dict(case_id=row["case_id"], receipts=[
-        {k: v for k, v in r.items() if k != "prompt_sha256"}
+        {k: v for k, v in r.items() if k not in ("prompt_sha256", "adapter_prompt_sha256")}
         for r in row["physical_receipts"]], arms={
         p: dict(state=a["state"], recovery=a["recovery"], stop=a["stop"],
                 proposal_status=a["proposal"]["status"] if a["proposal"] is not None else None,
@@ -143,10 +149,12 @@ def read_seal(path, digest, cohort, visible_by_case=None):
     return seal
 
 
-async def run_case(query, pool, count, predict, physical, *, order=0, receipts=None):
+async def run_case(query, pool, count, predict, physical, *, order=0, receipts=None,
+                   independent_prompt=False):
     """Only share identical review input/output, never a delivery decision."""
     matched.require(type(order) is int and 0 <= order < len(matched.POLICIES))
     before = usage(physical)
+    matched.require(not independent_prompt or receipts is not None)
     if receipts is not None:
         matched.require(type(receipts) is list and len(receipts) == before["calls"])
     cached, review = None, None
@@ -184,7 +192,8 @@ async def run_case(query, pool, count, predict, physical, *, order=0, receipts=N
     matched.require({k: after[k] - before[k] for k in matched.METERS} == row_physical(row))
     if receipts is not None:
         matched.require(len(receipts) == after["calls"])
-        row["physical_receipts"] = bind_receipts(row, receipts[before["calls"]:], before["calls"])
+        row["physical_receipts"] = bind_receipts(row, receipts[before["calls"]:], before["calls"],
+                                                  independent_prompt=independent_prompt)
     return row
 
 

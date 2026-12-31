@@ -435,7 +435,7 @@ async def run_answer_first(query, pool, count, predict):
     return await run_arm("active", query, pool, count, predict, answer_first=True)
 
 
-def _completion_receipt(item, inp, out, call_index, observer=None):
+def _completion_receipt(item, inp, out, call_index, observer=None, *, prompt_sha256=None):
     """Report only the adapter finish state and physical counts, never text.
 
     The legacy return value remains unchanged: non-stop completions are
@@ -443,9 +443,12 @@ def _completion_receipt(item, inp, out, call_index, observer=None):
     """
     finish = item["finish_reason"]
     if observer is not None:
-        observer(dict(call_index=call_index, input=inp, output=out,
-                      finish_reason=finish if finish in ("stop", "length") else "other",
-                      adapter_discarded=finish != "stop"))
+        receipt = dict(call_index=call_index, input=inp, output=out,
+                       finish_reason=finish if finish in ("stop", "length") else "other",
+                       adapter_discarded=finish != "stop")
+        if prompt_sha256 is not None:
+            receipt["adapter_prompt_sha256"] = prompt_sha256
+        observer(receipt)
     return item["text"] if finish == "stop" else "INVALID", inp, out
 
 
@@ -480,7 +483,8 @@ def load_model(path, *, max_calls=200, receipt_observer=None):
         meter.update(calls=1, input=inp, output=out)
         # Do not accept truncated answers as complete claims.
         item = result["choices"][0]
-        return _completion_receipt(item, inp, out, meter["calls"], receipt_observer)
+        return _completion_receipt(item, inp, out, meter["calls"], receipt_observer,
+                                   prompt_sha256=sha256(s.encode()).hexdigest())
 
     return lambda s: len(encode(s)), predict, meter
 

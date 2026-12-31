@@ -78,6 +78,32 @@ class TestSharedReview(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("prompt_sha256", str(diagnostic))
         self.assertNotIn("Kyoto", str(diagnostic))
 
+    async def test_independent_prompt_receipt_rejects_equal_usage_wrong_input(self):
+        pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
+        for wrong in (False, True):
+            meter, receipts = Counter(), []
+
+            def predict(text):
+                raw = "OK|1|-" if text.startswith(shared.REVIEW_PREFIX) else "1: Kyoto"
+                meter.update(calls=1, input=count(text), output=8)
+                actual = ("X" + text[1:]) if wrong else text
+                return qa._completion_receipt(
+                    dict(text=raw, finish_reason="stop"), count(text), 8,
+                    meter["calls"], receipts.append,
+                    prompt_sha256=sha256(actual.encode()).hexdigest())
+
+            if wrong:
+                with self.assertRaises(ValueError):
+                    await shared.run_case(QUERY, pool, count, predict, meter,
+                                          receipts=receipts, independent_prompt=True)
+            else:
+                row = await shared.run_case(QUERY, pool, count, predict, meter,
+                                            receipts=receipts, independent_prompt=True)
+                shared.validate_receipt_rows([row], observed=True, independent_prompt=True)
+                self.assertTrue(all(r["adapter_prompt_sha256"] == r["prompt_sha256"]
+                                    for r in row["physical_receipts"]))
+                self.assertNotIn("sha256", str(shared.receipt_diagnostic(row)))
+
     async def test_missing_adapter_receipt_fails_closed(self):
         pool = qa.projection(fixture("Orion meets in Kyoto"), NOW)
         meter = Counter()
