@@ -288,3 +288,8 @@ SQLite 扩展 490 项通过，缺 MCP 的测试已在隔离依赖下另行复验
 ### 2026-12-25 · V8-03/20 · 长期问题刷新写入成本配对（待 CI）
 
 复用四臂真实 SQLite/PG 隔离刷新试验，风险组 1/4/16，状态变更后比较标量/批量证明复用与各自直接全量。计量实际 question_content/question_certificate put、不同 revision ID 数及提交后的真实记录增量；逻辑 JSON UTF-8 字节只在计时结束后计算，不等于数据库磁盘/WAL 字节。证明复用必须无内容 put，直接全量必须记录内容 put，不将重复同键写误算为新增版本；各臂继续校验值、结构、证书支持、时间覆盖、完整 guard/CAS 与读回。默认策略不变，禁止根据单次延迟或合成测试推断生产阈值。复现 `AGENT_MEMORY_BATCH_PAIRS=8 python -m pytest -q tests/test_v8_source_batch.py -k end_to_end --junitxml=refresh-cost.xml -o junit_family=legacy`，真实 PG 使用既有 postgres-live 配置。新测尚待 CI，较大组、真实持久化/WAL 成本、变更比例及独立配对区间待验证。回退本提交即可。
+
+### 2027-01-01 · #80 增量与学习
+
+- [x] 基于 8e02203b 的 SQLite 四臂、每档 8 对及 54 个静默轮换压力场景。增量时间 15/24 更快，各档区间跨零。近期拟合对同信息确定性策略净收益为零。命令和计量见[阶段记录](r12-batch-transfer.md)。
+- [ ] PostgreSQL 重复配对和相关变更经济性仍待验证。先引入可观测版本和失效信号，再比较真实跨用户、跨时间与跨任务族迁移。学习不启用。
