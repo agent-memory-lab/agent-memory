@@ -200,8 +200,8 @@
     "experiments/public_longmemeval/v8_decomposition_probe.py": "254da9b12c8153884aa868e03427c79561d3280e",
     "experiments/public_longmemeval/tests/test_v8_decomposition_probe.py": "592b7489a0ebe87ba6060fda7b017ff3409ce49b",
     ".github/workflows/v8-decomposition-probe.yml": "7973a1ba84c41aaa50d3147f238dfa18a7918703",
-    "experiments/public_longmemeval/v8_ranked_pair.py": "52fd3b03d57e8966a52753724988d323e8539320",
-    "experiments/public_longmemeval/tests/test_v8_ranked_pair.py": "3d4b8c08a2f66da5638345d4768ed1ab68968c6b"
+    "experiments/public_longmemeval/v8_ranked_pair.py": "057997142ecf1e0b8b39a3f0994169147043d16e",
+    "experiments/public_longmemeval/tests/test_v8_ranked_pair.py": "e21a015f5baa27445a0acb94296b52979ab9574d"
   },
   "sha256": "347141e21a6c0d544f0227b898a5ff999349b2379c4bb27977152221b20943f6",
   "document_hashes": {

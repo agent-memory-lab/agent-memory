@@ -110,3 +110,41 @@ class RankedPair(unittest.IsolatedAsyncioTestCase):
             arm.frozen = replace(frozen, order=tuple(reversed(frozen.order)))
             with self.assertRaisesRegex(ValueError, "drift"):
                 await arm.finalize(contract, (a.bundle, b.bundle), (), None)
+
+
+    async def test_compact_repack_binds_count_and_native_citations(self):
+        original = freeze(*data())
+        measured = []
+        def meter(prompt):
+            measured.append(prompt)
+            return count(prompt)
+        compact = pair.repack(original, count=meter, budget=1024, first_cap=1024,
+                              compact_references=True)
+        self.assertEqual(original.order, compact.order)
+        self.assertNotEqual(original.fingerprint, compact.fingerprint)
+        calls = []
+
+        async def read(prompt, allowance):
+            calls.append(prompt)
+            rows = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+            self.assertEqual([r["key"] for r in rows], ["e1", "e2"])
+            body = dict(answer="Oslo", supports=[dict(requirement_id="fact",
+                        evidence_keys=["e1"])], gaps=[])
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        async def plan(prompt, allowance):
+            return ResearchModelReply("[]", count(prompt), 2, "stop")
+
+        async def review(prompt, allowance):
+            row = json.loads(prompt.split("INPUT_JSON=", 1)[1])["proposal"]["supports"][0]
+            self.assertEqual(row["evidence_keys"], ["e1"])
+            return ResearchModelReply(json.dumps({"dispositions": [dict(row, state="supported")]}),
+                                      count(prompt), 25, "stop")
+
+        result = await pair.run_pair(compact, read=read, plan=plan, review=review,
+                                     count=count, observe=lambda *r: None)
+        self.assertEqual(calls, [measured[-1], measured[-1]])
+        a, b = result["rag"], result["candidate"]
+        self.assertEqual((a.result.answer, b.result.answer), ("Oslo", "Oslo"))
+        self.assertEqual(a.citations, b.citations)
+        self.assertEqual(a.citations, (("fact", (("session-0000.t0000", a.result.evidence[0].key),)),))
