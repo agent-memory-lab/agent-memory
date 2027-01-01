@@ -270,7 +270,10 @@
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "0d91f7f235fd3dfd2542730cd606c4cb5f873723",
     "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
-    "experiments/public_longmemeval/v8_temporal_normalize.py": "c949ba5a68f2bb7d6744cffb0ac38c154a063e42"
+    "experiments/public_longmemeval/v8_temporal_normalize.py": "c949ba5a68f2bb7d6744cffb0ac38c154a063e42",
+    "packages/postgres/src/agent_memory_postgres/receipt_authority.py": "d39864b2ad1695619638bb640e7168676d3103ef",
+    "src/agent_memory/retrieval/sqlite_census_receipt_inbox.py": "fcfbc3cdac9f2241691daeed12ca06ee3a8acf4d",
+    "tests/test_v8_independent_census_receipt.py": "2b7cea654fb7c8b47aa64b92732fd02a1ea11f03"
   },
   "sha256": "078b36a96b0ab51e8417439dc084652a1a7971438a55e5ec954432177a9a56e4",
   "document_hashes": {
@@ -312,7 +315,7 @@
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
-    "docs/design/v8.0.0/task.md": "b438ff8911936e59688fe4c22bd8ab3ca8f4e8126f8d57fd24dfc4001489d2a0",
+    "docs/design/v8.0.0/task.md": "78a9229519a114e5a8e29acba22f36b791d8f8e0f7d51cdfc3392825d1b93645",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
