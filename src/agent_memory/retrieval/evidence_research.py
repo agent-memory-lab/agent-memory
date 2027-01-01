@@ -89,6 +89,36 @@ def premise_review_digest(contract, assessment, records):
                    tuple(asdict(r) for r in records)))
 
 
+def _review_failure(error):
+    """Do not log model output or untrusted exception strings."""
+    from json import JSONDecodeError
+
+    if isinstance(error, (JSONDecodeError, RecursionError)):
+        return "json"
+    if type(error) is not ValueError or len(error.args) != 1 or type(error.args[0]) is not str:
+        return "adapter"
+    code = error.args[0]
+    if code in ("duplicate_reader_json_key", "nonfinite_reader_json"):
+        return "json"
+    if code in ("invalid_premise_json_fields", "invalid_premise_dispositions",
+                "invalid_premise_disposition_fields"):
+        return "schema"
+    if code in ("invalid_premise_review_requirements", "duplicate_premise_disposition",
+                "invalid_support_requirement"):
+        return "requirement"
+    if code in ("invalid_premise_review_witness", "unknown_request_local_reference",
+                "duplicate_evidence_keys", "invalid_evidence_keys", "invalid_evidence_key"):
+        return "citation"
+    if code in ("invalid_premise_state", "invalid_premise_witnesses"):
+        return "state_or_witness"
+    if code in ("premise_full_input_budget_exceeded", "premise_prompt_exceeds_reservation"):
+        return "input_limit"
+    if code in ("premise_model_usage_mismatch", "complete_premise_model_reply_required",
+                "premise_response_body_budget_exceeded"):
+        return "receipt_or_output"
+    return "adapter"
+
+
 class _Stop(Exception):
     pass
 
@@ -141,6 +171,10 @@ class _Session:
             raise
         except Exception as error:
             self.unknown_usage += models
+            if stage == "premise_review":
+                self.events.append(ResearchEvent(
+                    "review_rejection", _review_failure(error), allowance.call_id,
+                ))
             self.events.append(ResearchEvent(stage, "failed", allowance.call_id, reserved))
             raise _Stop("callback_failed") from error
         if isinstance(result, (ReaderAssessment, PremiseReview, ResearchPlan, RetrievalBatch)):

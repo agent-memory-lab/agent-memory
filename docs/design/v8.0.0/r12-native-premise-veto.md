@@ -80,3 +80,19 @@ PYTHONPATH=src python -m pytest -q experiments/public_longmemeval/tests/test_v8_
 [489f0793 实测](https://github.com/agent-memory-lab/agent-memory/actions/runs/53107994880/job/164455383173) 使用固定 Qwen3.5-9B Q4。两题均确认两路收到相同完整原文。直答正确且引用两源 2/2，规划复核 1/2，净退化一题。规划两次，其中一次有额外前提。仅一次到达复核，另一次回调失败、有一次未知计量。6 次物理生成、1 次共享，输入 4553、输出 971，生成合计 318085 ms。旧检查允许一次复核成功即通过，绿色状态不能证明逐题流程完整。旧日志没有分阶段完成原因，无法将失败确定归因为长度或键抄写。
 
 新控制保持相同输入、权重与两路上限，显式启用 compact_references。每次模型请求仅使用 e1、e2 等局部引用，模型返回后立即按相同请求的有序记录解析回完整键。审查、版本绑定、终验仍使用完整键，拒绝未见或非规范别名。未改默认。增加按阶段的失败、上限命中、非完整输出、原始回执和逻辑计量，要求两题均完成复核且两路均无回调失败。实际结果待新运行，保留两题分母和错误，不自动重试。两题的引用检查无法替代独立语义裁判或 50 题对照。受控回归 54 项通过。
+
+### 2027-01-01 · 紧凑引用对照与失败分型
+
+[36783f40 两源对照](https://github.com/agent-memory-lab/agent-memory/actions/runs/53109205768/job/164459127904) 真实运行结束。结果仍为直答准确且引用两源 2/2、规划复核 1/2。两次规划没有生成额外需求，两次 Reader 均复用同包回复，两次复核均有物理回执，只有一次通过复核接口。另一次在 premise_review 回调失败，新工作流依约报错。各阶段未触及输出上限，完整性标志均正常。日志不足以区分格式、字段、状态和见证错误，不能假定已定位具体原因，更不能把拒绝当成正确拒答。
+
+6 次物理派发、8 条逻辑回执。输入和输出共 3967 + 254，前置实验 4553 + 971。规划结果和物理复用次数也不同，禁止归因于短键或声称成本稳定降低。本次直答逻辑计量 1698 + 133，规划复核按包括失败在内的原始回执计 3967 + 254。前者每题一次、后者每题三次，同为上限三次。这里没有真实开发集的强 RAG 优劣结论。
+
+工作头 36783f40 扩展回归 803 项通过，115 项需要实际 PostgreSQL 环境。独立接续 0b66fb34 修复 freeze、主动补查、repack、Reader 及复核之间的短引用输入计量差异，含原生入口的 27 项受控回归通过。未把接续提交计入前置 CI。
+
+本批为后续诊断增加封闭枚举 review_rejection，按调用 ID 对齐失败与回执。区分 JSON、字段、前提、引文、状态/见证、输入限额、回执/输出和其他适配器异常。不得记录模型文本、异常内容、未审查引文或私有数据。不增加重试，不改变失败交付、已知计量或未知用量标志。前置运行没有这些字段。下一轮先校验独立复核的结构化输出、空规划与错误拒答，保留同一道原题及反证负对照，不通过单纯重跑旧模型修复失败。
+
+接续验证使用 Python 3.13，运行下列用例共 191 通过、1 项需 PostgreSQL DSN。
+
+```bash
+PYTHONPATH=src:tests:packages/postgres/src python -m pytest -q tests/test_v8_reviewed_qa.py tests/test_v8_review_freshness.py tests/test_evidence_research*.py tests/test_architecture.py experiments/public_longmemeval/tests/test_v8_{ranked_pair,paired_acceptance,decomposition_probe}.py
+```
