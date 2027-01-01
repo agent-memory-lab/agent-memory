@@ -8,6 +8,16 @@ from experiments.public_longmemeval import development_retrieval as dev
 
 
 class AttributionContracts(unittest.TestCase):
+    def test_mode_is_bound_to_distinct_protocol(self):
+        for mode, protocol in (("raw", diag.RAW_PROTOCOL), ("turn-aligned", diag.PROTOCOL)):
+            self.assertEqual(diag.protocol_for_mode(mode), protocol)
+            self.assertEqual(diag.window_mode_for_run({"protocol": protocol, "window_mode": mode}), mode)
+        for run in ({"protocol": diag.PROTOCOL, "window_mode": "raw"},
+                    {"protocol": diag.RAW_PROTOCOL, "window_mode": "turn-aligned"},
+                    {"protocol": diag.PROTOCOL}, {"window_mode": "raw"}):
+            with self.assertRaises(ValueError):
+                diag.window_mode_for_run(run)
+
     def test_union_projection_excludes_prefix_and_duplicate_occurrences(self):
         windows = {"a": {"text": "date:abcdef", "session_id": "s", "prefix_chars": 5, "body_start": 0},
                    "b": {"text": "date:ghijkl", "session_id": "s", "prefix_chars": 5, "body_start": 6},
@@ -58,15 +68,18 @@ class AttributionContracts(unittest.TestCase):
 
 class ActualKernelIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_recorder_preserves_real_native_delivery(self):
-        windows = dev.make_windows({"case_id":"fixture", "sessions": [
+        record = {"case_id":"fixture", "sessions": [
             {"source_id":f"session-{i:04d}", "occurred_at":"2025-01-01T00:00:00+00:00",
              "turns":[{"role":"user", "content":f"Orchid caretaker record {i}. " * 30}]}
-            for i in range(12)]}, window_mode="turn-aligned")
-        with tempfile.TemporaryDirectory() as tmp:
-            baseline = await dev.native_arm("orchid caretaker", windows, Path(tmp)/"baseline.db")
-            report = await diag.retrieve_case("orchid caretaker", windows, Path(tmp)/"instrumented.db")
-        for key in ("ranking","window_spans","delivered_items","estimated_content_tokens","delivered_window_chars"):
-            self.assertEqual(baseline[key], report["delivery"][key])
-        self.assertTrue(report["stages"]["candidate_exact"])
-        self.assertEqual(report["stages"]["delivered_exact"], baseline["window_spans"])
-        self.assertEqual(report["stages"]["candidate_exact"],report["stages"]["reranked_exact"])
+            for i in range(12)]}
+        for mode in dev.WINDOW_MODES:
+            with self.subTest(mode=mode):
+                windows = dev.make_windows(record, window_mode=mode)
+                with tempfile.TemporaryDirectory() as tmp:
+                    baseline = await dev.native_arm("orchid caretaker", windows, Path(tmp)/"baseline.db")
+                    report = await diag.retrieve_case("orchid caretaker", windows, Path(tmp)/"instrumented.db")
+                for key in ("ranking","window_spans","delivered_items","estimated_content_tokens","delivered_window_chars"):
+                    self.assertEqual(baseline[key], report["delivery"][key])
+                self.assertTrue(report["stages"]["candidate_exact"])
+                self.assertEqual(report["stages"]["delivered_exact"], baseline["window_spans"])
+                self.assertEqual(report["stages"]["candidate_exact"],report["stages"]["reranked_exact"])
