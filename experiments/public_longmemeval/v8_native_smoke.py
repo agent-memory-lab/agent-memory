@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import subprocess
 from collections import Counter
@@ -105,6 +106,35 @@ def verifier_wire_schema():
     }
 
 
+def planner_wire_schema(question):
+    """Bounded synthetic experiment: every allowed quote is a literal question span.
+
+    Word endpoints are independent of labels, expected answers and evidence.
+    An empty plan and all existing roles remain available. Host validation and
+    semantic review are unchanged; extractiveness alone proves no necessity.
+    """
+    words = tuple(re.finditer(r"\w+", question))
+    require(0 < len(words) <= 32 and len(question) <= 512)
+    spans = tuple(dict.fromkeys(
+        question[first.start():last.end()]
+        for i, first in enumerate(words) for last in words[i:]
+        if last.end() - first.start() <= 128
+    ))
+    require(bool(spans))
+    return {
+        "type": "array", "minItems": 0, "maxItems": 4,
+        "items": {
+            "type": "object",
+            "properties": {
+                "role": {"enum": ["original", "current", "effective", "operand",
+                                  "condition", "exception", "entity", "event"]},
+                "quote": {"enum": list(spans)},
+            },
+            "required": ["role", "quote"], "additionalProperties": False,
+        },
+    }
+
+
 class NativeCallGate:
     """A cancelled await is not proof that the native worker has stopped."""
     def __init__(self):
@@ -129,7 +159,7 @@ class NativeCallGate:
 
 
 async def case(model, memory, fact, question, expected, *, verifier_grammar=None,
-               diagnostic=False, both_sources=True):
+               diagnostic=False, both_sources=True, constrained_planner=False):
     implicit = isinstance(fact, tuple)
     limits, cap = (PLAN_LIMITS, 2048) if implicit else (LIMITS, INPUT)
     for text in fact if implicit else (fact,):
@@ -185,6 +215,13 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
         meter["calls"] += 1
         start = monotonic()
         options = {}
+        if stage == "plan" and constrained_planner:
+            from llama_cpp import LlamaGrammar
+            question_input = json.loads(prompt.split("INPUT_JSON=", 1)[1])["question"]
+            schema = planner_wire_schema(question_input)
+            options["grammar"] = LlamaGrammar.from_json_schema(json.dumps(schema), verbose=False)
+            meter["reviewed_plan_grammar_calls"] += 1
+            meter["reviewed_plan_allowed_spans"] = len(schema["items"]["properties"]["quote"]["enum"])
         if stage == "verify" and verifier_grammar is not None:
             options["grammar"] = verifier_grammar
             meter["reviewed_verify_grammar_calls"] += 1
@@ -369,7 +406,8 @@ async def challenge_child(path, name):
         with TemporaryDirectory() as root:
             async with AgentMemory.local(Path(root) / "case.sqlite") as memory:
                 row = await case(model, memory, facts, question, expected,
-                                 verifier_grammar=grammar, diagnostic=True, both_sources=both)
+                                 verifier_grammar=grammar, diagnostic=True, both_sources=both,
+                                 constrained_planner=True)
         row["plan_expected_match"] = int(
             row["validated_plan_size"] >= 2 if should_plan else row["validated_plan_size"] == 0)
         for arm in ("direct", "reviewed"):
@@ -387,11 +425,10 @@ async def challenge_child(path, name):
 
 
 def challenge_isolated(path):
-    # Only the two previously observed quality failures. Fixed diagnostic
-    # counters distinguish invalid anchors, missing Reader support and
-    # disagreement on cited witnesses. No change to generation or acceptance.
-    # This subset is not a fresh five-case paired result.
-    names = ("correction", "missing_operand")
+    # The two observed extractiveness failures and an atomic negative control.
+    # Only planner decoding is changed; original prompts, limits and host gates
+    # are kept. This targeted subset is not a full five-case acceptance run.
+    names = ("correction", "missing_operand", "atomic")
     totals = Counter()
     for name in names:
         cmd = [sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
@@ -422,7 +459,8 @@ def challenge_isolated(path):
         print("ISOLATED_CASE", json.dumps(dict(row, name=name, process_returncode=code),
                                           sort_keys=True), flush=True)
     print("ISOLATED_TOTAL", json.dumps(dict(totals, cases=len(names), formal_gate=False,
-                                         historical_run=53176108500), sort_keys=True), flush=True)
+                                         historical_run=53184317800,
+                                         planner_wire="exact_question_spans"), sort_keys=True), flush=True)
     require(not totals["execution_error"] and not totals["usage_incomplete"])
 
 

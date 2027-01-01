@@ -32,6 +32,29 @@ def verify(packet):
     ]}
 
 
+class PlannerWireSchema(unittest.TestCase):
+    def test_exact_spans_preserve_host_contract_and_empty_plan(self):
+        from experiments.public_longmemeval.v8_native_smoke import planner_wire_schema
+        from agent_memory.retrieval.evidence_research_reader import BoundedJsonQuestionPlanner
+        for question in ("How much did the fee increase?", "更正后费用是多少？", "A-B trip, actual vs planned?"):
+            schema = planner_wire_schema(question)
+            self.assertEqual((schema["minItems"], schema["maxItems"]), (0, 4))
+            roles = schema["items"]["properties"]["role"]["enum"]
+            spans = schema["items"]["properties"]["quote"]["enum"]
+            self.assertEqual(len(roles), 8)
+            self.assertEqual(len(spans), len(set(spans)))
+            self.assertTrue(all(0 < len(span) <= 128 and span in question for span in spans))
+            self.assertNotIn("invented answer 999", spans)
+            self.assertEqual(BoundedJsonQuestionPlanner.requirements(question, "[]"), ())
+            for span in spans:
+                requirements = BoundedJsonQuestionPlanner.requirements(
+                    question, json.dumps([{"role": "current", "quote": span}]))
+                self.assertEqual(requirements[0].search_text, span)
+        self.assertIn("fee", planner_wire_schema("How much did the fee increase?")["items"]["properties"]["quote"]["enum"])
+        with self.assertRaises(ValueError):
+            planner_wire_schema("word " * 33)
+
+
 class Decomposition(unittest.TestCase):
     def test_explicit_questions_only(self):
         for text in (
