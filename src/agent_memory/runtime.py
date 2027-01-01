@@ -367,9 +367,14 @@ class AgentMemory:
             valid_at=valid_at,
             known_at=known_at,
         )
-        return await self._recall_query(query)
+        bundle = await self._recall_query(query, require_delivery_guard=reader is not None)
+        if reader is not None:
+            options = getattr(self._provider, "retrieval_options", None)
+            return reader.finalize(text, bundle, base, bounded_tokens,
+                                   lossless=getattr(options, "lossless_packing_budget", None))
+        return bundle
 
-    async def _recall_query(self, query: MemoryQuery) -> MemoryBundle:
+    async def _recall_query(self, query: MemoryQuery, *, require_delivery_guard=False) -> MemoryBundle:
         handles_fact = getattr(self._provider, "handles_fact_question", None)
         if (self._recall_pipeline is None or query.valid_at is not None or query.known_at is not None
                 or (callable(handles_fact) and handles_fact(query.text))):
@@ -380,19 +385,15 @@ class AgentMemory:
                 bundle = await self._recall_pipeline.retrieve(query, current_state)
                 if supports_pipeline_guard(self._provider):
                     bundle = await self._provider.guard_pipeline_delivery(query, bundle)
-                elif self._require_delivery_guard or reader is not None:
+                elif self._require_delivery_guard or require_delivery_guard:
                     raise RuntimeError("required final delivery guard is unavailable")
                 else:
                     guard = getattr(self._provider, "guard_admission_bundle", None)
                     if callable(guard):
                         bundle = await guard(self.scope, bundle)
-        if self._require_delivery_guard or reader is not None:
+        if self._require_delivery_guard or require_delivery_guard:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
-        if reader is not None:
-            options = getattr(self._provider, "retrieval_options", None)
-            return reader.finalize(text, bundle, base, bounded_tokens,
-                                   lossless=getattr(options, "lossless_packing_budget", None))
         return bundle
 
     async def _evidence_candidates(self, text):

@@ -350,7 +350,7 @@
     "src/agent_memory/retrieval/sqlite_semantic.py": "af543a64ba453f2e06ef497b2b8895166ff99c47",
     "src/agent_memory/retrieval/temporal_history.py": "67af52b1e0f225510ccf3f31e25d41d5860ff877",
     "src/agent_memory/retrieval/temporal_join.py": "11f2603298183b585ab060e29de3939a970f4044",
-    "src/agent_memory/runtime.py": "89df3538401fe6bc3c2041d049926d0b0fb62b63",
+    "src/agent_memory/runtime.py": "0fc12479435d9bf23a805438c8d3afa180d05a3a",
     "src/agent_memory/sqlite.py": "cfe844e3391ea1cfa5babf8dd96999c1493d3e62",
     "src/agent_memory/unified_memory.py": "d27eeefa4d869a6b9277fba7b7f235230fe6605b",
     "tests/test_bitemporal_claims.py": "34d16dd6d1873a88adf73c873f6be7e4d875183e",
