@@ -148,7 +148,66 @@ def classify(c, u, d, size):
     return "available_window_bound_not_exact_candidate_full"
 
 
-async def retrieve_case(question, windows, db, *, packing_version="v2"):
+
+def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT):
+    """Compare a ranked prefix with the full *observed whole* candidate pool.
+
+    This is a label-free shadow on immutable public case DBs, not an authorized
+    answer packet. Never reconstruct a whole source from partial candidates or
+    use the optimistic context-expansion bound as actual evidence.
+    """
+    from agent_memory.retrieval.analyzer import lexical_terms, query_content_anchors
+    from agent_memory.retrieval.joint_selection import JointCandidate, select_joint
+    from agent_memory.retrieval.packing import token_estimate
+
+    if not ranked.keys() <= windows.keys() or not ranked.keys() <= packing_input.keys():
+        raise ValueError("unverified shadow candidate identity")
+    if type(budget) is not int or not 1 <= budget <= dev.TOKEN_BUDGET or type(limit) is not int or not 1 <= limit <= dev.ITEM_LIMIT:
+        raise ValueError("invalid shadow budget")
+    pool = [wid for wid, spans in ranked.items()
+            if (0, len(windows[wid]["text"])) in map(tuple, spans)]
+    if len(pool) > 256:
+        raise ValueError("joint shadow candidate limit exceeded")
+    anchors = tuple(t for t in query_content_anchors(question) if len(t) <= 128)[:12]
+    costs = {wid: token_estimate(windows[wid]["text"]) for wid in pool}
+    hits = {wid: set(anchors).intersection(lexical_terms(windows[wid]["text"])) for wid in pool}
+
+    def choose(eligible):
+        # Pin the first feasible ranked full candidate in both arms. Reserve
+        # its cost before searching; then fill spare room in the same ranking.
+        chosen = []
+        remaining = budget
+        first = next((wid for wid in eligible if costs[wid] <= remaining), None)
+        if first is not None:
+            chosen.append(first)
+            remaining -= costs[first]
+        required = tuple(a for a in anchors if first is None or a not in hits[first])
+        candidates = tuple(
+            JointCandidate(wid, i, costs[wid], tuple(a for a in required if a in hits[wid]), rank=i)
+            for i, wid in enumerate(eligible)
+            if wid != first and any(a in hits[wid] for a in required)
+        )
+        result = select_joint(candidates, required, budget=remaining, item_limit=limit-len(chosen))
+        chosen.extend(result.keys)
+        remaining -= result.cost
+        for wid in eligible:
+            if len(chosen) == limit:
+                break
+            if wid not in chosen and costs[wid] <= remaining:
+                chosen.append(wid)
+                remaining -= costs[wid]
+        chosen = [wid for wid in eligible if wid in chosen]
+        delivered = dev.evidence_result([{"source_ids": [wid], "text": windows[wid]["text"]}
+                                         for wid in chosen], windows, token_estimate)
+        if delivered["estimated_content_tokens"] > budget or len(chosen) > limit:
+            raise ValueError("shadow selection exceeds budget")
+        return {"delivery": delivered, "pool_size": len(eligible), "solver_exact": result.exact,
+                "lexical_anchors_covered": sum(any(a in hits[wid] for wid in chosen) for a in anchors)}
+
+    return {"prefix": choose(pool[:limit]), "full": choose(pool)}
+
+
+async def retrieve_case(question, windows, db, *, packing_version="v2", joint_shadow=False):
     from agent_memory.composition import build_local_kernel
     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
     from agent_memory.retrieval.packing import token_estimate
@@ -178,15 +237,19 @@ async def retrieve_case(question, windows, db, *, packing_version="v2"):
         elapsed = perf_counter() - started
         stages = bundle.retrieval_metadata["retrieval_stages"]
         candidate, ranked = recorder.selected(stages)
-        return {"delivery": delivery, "stages": {"candidate_exact": candidate,
-            "reranked_exact": ranked, "packing_input_upper_bound": upper_bound(stages["packing_input"], windows),
+        bound = upper_bound(stages["packing_input"], windows)
+        result = {"delivery": delivery, "stages": {"candidate_exact": candidate,
+            "reranked_exact": ranked, "packing_input_upper_bound": bound,
             "delivered_exact": delivery["window_spans"]}, "ingest_seconds": ingest,
             "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds)}
+        if joint_shadow:
+            result["joint_shadow"] = blind_joint_shadow(question, windows, ranked, bound)
+        return result
     finally:
         await kernel.close()
 
 
-async def retrieve(prepared, output, *, window_mode="turn-aligned"):
+async def retrieve(prepared, output, *, window_mode="turn-aligned", joint_shadow=False):
     protocol = protocol_for_mode(window_mode)
     from .core import core_identity
     from .public_retrieval import sha, DATASET_SHA256, DATASET_REVISION
@@ -204,11 +267,11 @@ async def retrieve(prepared, output, *, window_mode="turn-aligned"):
             if set(q) != {"case_id", "question", "question_date"}:
                 raise ValueError("unexpected query fields")
             windows = dev.make_windows(corpus.pop(cid), window_mode=window_mode)
-            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3")
+            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3", joint_shadow=joint_shadow)
             rows.append({"case_id": cid, **row})
             print(json.dumps({"completed_cases": i+1}), flush=True)
     dev.write_new(output, {"protocol": protocol, "split": "development", "cases": 50,
-        "window_mode": window_mode, "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
+        "window_mode": window_mode, "joint_shadow": joint_shadow, "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
         "prepared_manifest_sha256": manifest, "core_identity": identity, "runner_sha256": sha(Path(__file__)),
         "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
         "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0,
@@ -257,6 +320,9 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
         "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0}
     if any(run[k] != v for k,v in expected.items()) or sha(data) != DATASET_SHA256:
         raise ValueError("run identity mismatch")
+    shadow_enabled = run.get("joint_shadow", False)
+    if type(shadow_enabled) is not bool:
+        raise ValueError("invalid joint shadow mode")
     rows = {row["case_id"]: row for row in run["rows"]}
     if len(rows) != len(run["rows"]) or set(rows) != selected:
         raise ValueError("incomplete cohort")
@@ -305,6 +371,35 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
                    "stages": stages, "labelled_turns": len(hits["delivered_exact"]), "attribution": dict(counts)}
         if whole_window_oracle:
             summary["whole_window_feasibility"] = whole_window_feasibility(windows, row["stages"], labels)
+        if shadow_enabled:
+            from agent_memory.retrieval.packing import token_estimate
+            shadow = row["joint_shadow"]
+            if set(shadow) != {"prefix", "full"}:
+                raise ValueError("invalid shadow arms")
+            summary["joint_shadow"] = {}
+            for arm, entry in shadow.items():
+                delivered = entry["delivery"]
+                spans = delivered["window_spans"]
+                for wid, parts in spans.items():
+                    if (wid not in row["stages"]["packing_input_upper_bound"]
+                            or parts != [[0, len(windows[wid]["text"])]]
+                            or parts[0] not in row["stages"]["reranked_exact"].get(wid, [])):
+                        raise ValueError("shadow used non-whole or unobserved evidence")
+                cost = sum(token_estimate(windows[wid]["text"]) for wid in spans)
+                if (cost != delivered["estimated_content_tokens"] or cost > dev.TOKEN_BUDGET
+                        or len(spans) != delivered["delivered_items"] or len(spans) > dev.ITEM_LIMIT):
+                    raise ValueError("shadow cost or count mismatch")
+                turns = original_turn_hits(spans, windows, labels)
+                summary["joint_shadow"][arm] = {
+                    "full_turns": sum(h == n for h, n in turns),
+                    "all_turns": all(h == n for h, n in turns),
+                    "estimated_content_tokens": cost,
+                    "pool_size": entry["pool_size"],
+                    "solver_exact": entry["solver_exact"],
+                    "lexical_anchors_covered": entry["lexical_anchors_covered"],
+                }
+        elif "joint_shadow" in row:
+            raise ValueError("unexpected shadow results")
         summaries.append(summary)
     def aggregate(values):
         counts = Counter()
@@ -321,12 +416,26 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
                     cases_above_native_delivery=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] > r["attribution"].get("delivered_full", 0) for r in values),
                     cases_below_native_delivery=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] < r["attribution"].get("delivered_full", 0) for r in values))
                 for name in ("exact_whole", "optimistic_whole")}
+        if shadow_enabled:
+            report["joint_shadow"] = {
+                arm: {
+                    "full_turns": sum(r["joint_shadow"][arm]["full_turns"] for r in values),
+                    "all_turns_cases": sum(r["joint_shadow"][arm]["all_turns"] for r in values),
+                    "improved_vs_native": sum(r["joint_shadow"][arm]["full_turns"] > r["attribution"].get("delivered_full", 0) for r in values),
+                    "regressed_vs_native": sum(r["joint_shadow"][arm]["full_turns"] < r["attribution"].get("delivered_full", 0) for r in values),
+                    "estimated_content_tokens": sum(r["joint_shadow"][arm]["estimated_content_tokens"] for r in values),
+                    "exact_solver_cases": sum(r["joint_shadow"][arm]["solver_exact"] for r in values),
+                } for arm in ("prefix", "full")}
+            report["joint_shadow"]["full_vs_prefix"] = {
+                "improved": sum(r["joint_shadow"]["full"]["full_turns"] > r["joint_shadow"]["prefix"]["full_turns"] for r in values),
+                "regressed": sum(r["joint_shadow"]["full"]["full_turns"] < r["joint_shadow"]["prefix"]["full_turns"] for r in values)}
         return report
     dev.write_new(output, {**expected, "rankings_sha256": sha(results), "excluded": dict(excluded),
         "aggregate": aggregate(summaries), "by_type": {t: aggregate([x for x in summaries if x["question_type"]==t])
             for t in sorted({x["question_type"] for x in summaries})}, "per_case": summaries,
         "limitations": ["Packing input is an optimistic whole-window upper bound, not exact candidate text.",
                         "Candidate-full but final-incomplete does not prove avoidable packing loss under budget.",
+                        "Joint shadow is restricted to observed whole ranked windows; no live delivery authorization or semantic sufficiency is claimed.",
                         "No QA, no holdout, no dense or paid calls, instrumented latency is not a performance baseline."]})
 
 
@@ -343,9 +452,10 @@ def main():
             a.add_argument("--whole-window-oracle", action="store_true")
         else:
             a.add_argument("--window-mode", choices=dev.WINDOW_MODES, default="turn-aligned")
+            a.add_argument("--joint-shadow", action="store_true")
     args = p.parse_args()
     if args.command == "retrieve":
-        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode))
+        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode, joint_shadow=args.joint_shadow))
     else:
         score(args.prepared, args.results, args.data, args.output, whole_window_oracle=args.whole_window_oracle)
 
