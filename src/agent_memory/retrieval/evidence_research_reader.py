@@ -608,10 +608,15 @@ class BoundedJsonQuestionPlanner:
             if type(row) is not dict or set(row) != {"role", "quote"}:
                 raise ValueError("invalid_question_plan_fields")
             role, quote = row["role"], row["quote"]
-            if (role not in roles or type(quote) is not str or not 1 <= len(quote) <= 128
-                    or quote.strip() != quote or not any(c.isalnum() for c in quote)
-                    or quote not in question or (role, quote.casefold()) in seen):
+            if role not in roles:
+                raise ValueError("invalid_question_plan_role")
+            if (type(quote) is not str or not 1 <= len(quote) <= 128
+                    or quote.strip() != quote or not any(c.isalnum() for c in quote)):
                 raise ValueError("invalid_question_plan_anchor")
+            if quote not in question:
+                raise ValueError("nonextractive_question_plan_anchor")
+            if (role, quote.casefold()) in seen:
+                raise ValueError("duplicate_question_plan_anchor")
             seen.add((role, quote.casefold()))
             requirements.append(EvidenceRequirement(f"need-{index}-{role}", quote))
         return tuple(requirements)

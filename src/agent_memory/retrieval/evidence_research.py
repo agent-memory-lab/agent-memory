@@ -146,6 +146,26 @@ def _review_failure(error):
         return "receipt_or_output"
     return "adapter"
 
+ 
+def _question_plan_failure(error):
+    """Fixed diagnostic codes only; never expose planner output or error text."""
+    from json import JSONDecodeError
+
+    if isinstance(error, (JSONDecodeError, RecursionError)):
+        return "json"
+    if type(error) is not ValueError or len(error.args) != 1 or type(error.args[0]) is not str:
+        return "adapter"
+    return {
+        "duplicate_reader_json_key": "json",
+        "nonfinite_reader_json": "json",
+        "invalid_question_plan": "schema",
+        "invalid_question_plan_fields": "schema",
+        "invalid_question_plan_role": "role",
+        "invalid_question_plan_anchor": "anchor",
+        "nonextractive_question_plan_anchor": "nonextractive",
+        "duplicate_question_plan_anchor": "duplicate",
+    }.get(error.args[0], "adapter")
+
 
 class _Stop(Exception):
     pass
@@ -586,6 +606,9 @@ class EvidenceResearchLoop:
                 try:
                     extra = question_planner.requirements(question, plan.answer)
                 except (ValueError, RecursionError) as error:
+                    session.events.append(ResearchEvent(
+                        "question_plan_rejection", _question_plan_failure(error),
+                    ))
                     raise _Stop("invalid_question_plan") from error
                 handles = getattr(getattr(self.backend, "kernel", None), "handles_fact_question", None)
                 if callable(handles) and any(handles(r.search_text) for r in extra):
@@ -1143,6 +1166,11 @@ class EvidenceResearchLoop:
                       and set(support[rid]) == set(row.evidence_keys))
             if agreed:
                 accepted[rid] = support[rid]
+            elif row.state == "supported":
+                session.events.append(ResearchEvent(
+                    "premise_review_disagreement",
+                    "citation_set_mismatch" if rid in support else "reader_missing",
+                ))
             outcome = row.state if row.state != "supported" or agreed else "unconfirmed"
             session.events.append(ResearchEvent("premise_review_state", rid + ":" + outcome,
                                                 evidence_keys=row.evidence_keys))

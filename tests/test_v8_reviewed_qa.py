@@ -106,19 +106,27 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_plan_cannot_change_scope_invent_values_or_skip_metering(self):
         query = MemoryQuery(self.memory.scope, "What did the Atlas booking cost?")
-        for rows in (
-            [{"role": "current", "quote": "Oslo"}],
-            [{"role": "entity", "quote": "Atlas", "scope": "other"}],
-            [{"role": "current", "quote": "booking"}] * 2,
-            [{"role": "authorized", "quote": "Atlas"}],
-            [{"role": "current", "quote": " "}], "invalid",
+        for category, rows in (
+            ("nonextractive", [{"role": "current", "quote": "PRIVATE_CONTENT"}]),
+            ("schema", [{"role": "entity", "quote": "Atlas", "scope": "other"}]),
+            ("duplicate", [{"role": "current", "quote": "booking"}] * 2),
+            ("role", [{"role": "authorized", "quote": "Atlas"}]),
+            ("anchor", [{"role": "current", "quote": " "}]),
+            ("json", "invalid PRIVATE_CONTENT"),
+            ("schema", {"quote": "PRIVATE_CONTENT"}),
         ):
-            with self.subTest(rows=rows):
+            with self.subTest(category=category):
+                self.receipts.clear()
                 result = await self.ask(query, None, plan=lambda packet: rows)
                 self.assertEqual(result.reason, "invalid_question_plan")
                 self.assertEqual(result.model_calls, 1)
+                self.assertEqual(result.known_input_tokens, 120)
+                self.assertEqual(len(self.receipts), 1)
                 self.assertIsNone(result.answer)
                 self.assertFalse(any(e.stage.startswith("retrieve") for e in result.events))
+                self.assertEqual([e.outcome for e in result.events
+                                  if e.stage == "question_plan_rejection"], [category])
+                self.assertNotIn("PRIVATE_CONTENT", repr(result))
         self.receipts.clear()
         result = await self.ask(query, None, plan=lambda packet: [],
                                 limits=ResearchLimits(max_model_calls=2))
@@ -196,6 +204,9 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.missing_requirements, ("fact",))
             outcome = "refuted" if state == "refuted" else "unconfirmed"
             self.assertIn("fact:" + outcome, [e.outcome for e in result.events])
+            self.assertEqual([e.outcome for e in result.events
+                              if e.stage == "premise_review_disagreement"],
+                             [] if state == "refuted" else ["citation_set_mismatch"])
 
     async def test_unlisted_missing_premises_and_budget(self):
         await self.memory.remember("Atlas shipment notice.")

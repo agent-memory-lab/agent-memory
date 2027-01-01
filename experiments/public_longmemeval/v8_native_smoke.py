@@ -265,12 +265,32 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
         for event in result.events:
             if event.stage == "review_rejection":
                 meter[name + "_rejected_" + event.outcome] += 1
+            if diagnostic and event.stage in ("question_plan_rejection",
+                                               "premise_review_disagreement"):
+                meter[name + "_" + event.stage + "_" + event.outcome] += 1
+            if diagnostic and event.stage == "premise_review_state":
+                rid, state = event.outcome.split(":", 1)
+                role = rid.rsplit("-", 1)[-1]
+                if (role in ("fact", "original", "current", "effective", "operand",
+                             "condition", "exception", "entity", "event")
+                        and state in ("supported", "missing", "conflict", "refuted",
+                                      "unknown", "unconfirmed")):
+                    meter[name + "_premise_" + role + "_" + state] += 1
+                else:
+                    meter[name + "_premise_other"] += 1
             if event.outcome in ("failed", "timed_out"):
                 meter[name + "_" + event.stage + "_failure"] += 1
         meter[name + "_logical_input"] = result.known_input_tokens
         meter[name + "_logical_output"] = result.known_output_tokens
         meter[name + "_unknown_usage"] = result.unknown_model_usage_calls
         meter[name + "_answered"] = int(result.status == "answered")
+        if diagnostic:
+            reason = result.reason if result.reason in (
+                "invalid_question_plan", "round_budget_exhausted", "callback_failed",
+                "deadline_exceeded", "empty_answer", "model_call_budget_exhausted",
+                "evidence_budget_exhausted", "no_new_evidence", "call_budget_exhausted",
+            ) else "other"
+            meter[name + "_stop_" + reason] += 1
         meter[name + "_callback_failed"] = int(result.reason == "callback_failed")
         meter[name + "_deadline_exceeded"] = int(result.reason == "deadline_exceeded")
         if expected is None:
@@ -367,10 +387,11 @@ async def challenge_child(path, name):
 
 
 def challenge_isolated(path):
-    # The first two cases already produced results in the failed historical
-    # run. Diagnose only the crashed case and the two unexecuted cases.
-    # This subset must not be presented as a fresh five-case paired result.
-    names = ("counterevidence", "missing_operand", "atomic")
+    # Only the two previously observed quality failures. Fixed diagnostic
+    # counters distinguish invalid anchors, missing Reader support and
+    # disagreement on cited witnesses. No change to generation or acceptance.
+    # This subset is not a fresh five-case paired result.
+    names = ("correction", "missing_operand")
     totals = Counter()
     for name in names:
         cmd = [sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
@@ -401,7 +422,7 @@ def challenge_isolated(path):
         print("ISOLATED_CASE", json.dumps(dict(row, name=name, process_returncode=code),
                                           sort_keys=True), flush=True)
     print("ISOLATED_TOTAL", json.dumps(dict(totals, cases=len(names), formal_gate=False,
-                                         historical_run=53169968895), sort_keys=True), flush=True)
+                                         historical_run=53176108500), sort_keys=True), flush=True)
     require(not totals["execution_error"] and not totals["usage_incomplete"])
 
 
