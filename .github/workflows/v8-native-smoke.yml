@@ -1,4 +1,4 @@
-name: V8 native extractive planner constrained decoding
+name: V8 native role-conditioned premise review
 on:
   push:
     branches: [codex/v8-r12-premise-challenge-0102]
@@ -15,9 +15,9 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
       github.run_attempt == 1 && github.event.forced == false &&
-      github.event.before == 'fb5af0cd95fc136eb1c9764960c33010200df451'
+      github.event.before == '347398cda4b9210ba376cc05e5a5915696583cd2'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 70
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -51,7 +51,7 @@ jobs:
           curl -fsSL --retry 1 --max-time 900 --max-filesize 5700000000 "$url" -o "$RUNNER_TEMP/native.gguf"
           echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $RUNNER_TEMP/native.gguf" | sha256sum -c -
       - name: Run isolated synthetic QA once and print counters only
-        timeout-minutes: 40
+        timeout-minutes: 50
         run: |
           set -euo pipefail
           umask 077

@@ -425,10 +425,9 @@ async def challenge_child(path, name):
 
 
 def challenge_isolated(path):
-    # The two observed extractiveness failures and an atomic negative control.
-    # Only planner decoding is changed; original prompts, limits and host gates
-    # are kept. This targeted subset is not a full five-case acceptance run.
-    names = ("correction", "missing_operand", "atomic")
+    # Full fixed synthetic control set: changed verifier semantics only.
+    # Keep planner grammar, Reader, host gates, model and limits unchanged.
+    names = tuple(row[0] for row in CHALLENGE)
     totals = Counter()
     for name in names:
         cmd = [sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
@@ -459,7 +458,8 @@ def challenge_isolated(path):
         print("ISOLATED_CASE", json.dumps(dict(row, name=name, process_returncode=code),
                                           sort_keys=True), flush=True)
     print("ISOLATED_TOTAL", json.dumps(dict(totals, cases=len(names), formal_gate=False,
-                                         historical_run=53184317800,
+                                         historical_run=53191237299,
+                                         verifier_prompt="role_conditioned_historical",
                                          planner_wire="exact_question_spans"), sort_keys=True), flush=True)
     require(not totals["execution_error"] and not totals["usage_incomplete"])
 
