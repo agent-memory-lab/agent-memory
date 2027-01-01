@@ -47,6 +47,21 @@ class AttributionContracts(unittest.TestCase):
             self.assertEqual(diag.original_turn_hits(spans,windows,{"s": [(lo,hi)]}),
                              [(len(actual.intersection(range(lo,hi))),hi-lo)])
 
+    def test_whole_window_feasibility_distinguishes_joint_budget_and_candidate_bound(self):
+        windows = {"a": {"text": "T:abcd", "session_id": "s", "prefix_chars": 2, "body_start": 0},
+                   "b": {"text": "T:efgh", "session_id": "t", "prefix_chars": 2, "body_start": 0}}
+        labels = {"s": [(0, 4)], "t": [(0, 4)]}
+        whole = {"a": [(0, 6)], "b": [(0, 6)]}
+        stages = {"candidate_exact": {"a": [(0, 6)], "b": [(2, 5)]},
+                  "packing_input_upper_bound": whole}
+        report = diag.whole_window_feasibility(windows, stages, labels, budget=4, limit=2)
+        self.assertEqual(report["exact_whole"]["max_joint_full_turns"], 1)
+        self.assertEqual(report["optimistic_whole"]["max_joint_full_turns"], 2)
+        report = diag.whole_window_feasibility(windows, stages, labels, budget=2, limit=2)
+        self.assertEqual(report["optimistic_whole"]["max_joint_full_turns"], 1)
+        report = diag.whole_window_feasibility(windows, stages, labels, budget=4, limit=1)
+        self.assertEqual(report["optimistic_whole"]["max_joint_full_turns"], 1)
+
     def test_conservative_attribution(self):
         self.assertEqual(diag.classify(0,0,0,10), "absent_from_packing_input_windows")
         self.assertEqual(diag.classify(3,5,3,10), "packing_input_windows_insufficient_for_full_turn")

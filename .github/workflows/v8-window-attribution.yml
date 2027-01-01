@@ -46,7 +46,7 @@ jobs:
               --prepared "$RUNNER_TEMP/prepared" \
               --results "$RUNNER_TEMP/window-attribution/$mode-rankings.json" \
               --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
-              --output "$RUNNER_TEMP/window-attribution/$mode-summary.json"
+              --whole-window-oracle --output "$RUNNER_TEMP/window-attribution/$mode-summary.json"
           done
           python - "$RUNNER_TEMP/window-attribution" <<'PY'
           import json, sys
@@ -60,6 +60,8 @@ jobs:
               assert result["aggregate"]["labelled_turns"] == 79
               assert result["excluded"] == {"abstention": 6}
               assert sum(result["aggregate"]["attribution"].values()) == 79
+              bounds = result["aggregate"]["whole_window_feasibility"]
+              assert 0 <= bounds["exact_whole"]["max_joint_full_turns"] <= bounds["optimistic_whole"]["max_joint_full_turns"] <= 79
               print(mode, json.dumps(result["aggregate"]))
           assert runs[0]["core_identity"] == runs[1]["core_identity"]
           assert runs[0]["dataset_sha256"] == runs[1]["dataset_sha256"]

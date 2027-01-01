@@ -215,7 +215,34 @@ async def retrieve(prepared, output, *, window_mode="turn-aligned"):
         "rows": rows})
 
 
-def score(prepared, results, data, output):
+def whole_window_feasibility(windows, stages, labels, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT):
+    """Evaluator only: exact whole-window joint coverage versus optimistic pool.
+
+    Never dispatch oracle choices. This excludes arbitrary shorter excerpts and
+    semantic sufficiency; infeasibility is specific to complete windows.
+    """
+    from .v8_window_oracle import feasibility
+
+    def complete_pool(spans):
+        if not spans.keys() <= windows.keys():
+            raise ValueError("unknown candidate coordinate")
+        return {wid: [(0, len(windows[wid]["text"]))]
+                for wid, parts in spans.items()
+                if dev.merged_length(parts, len(windows[wid]["text"])) == len(windows[wid]["text"])}
+
+    exact = complete_pool(stages["candidate_exact"])
+    optimistic = complete_pool(stages["packing_input_upper_bound"])
+    if not exact.keys() <= optimistic.keys():
+        raise ValueError("candidate outside packing input")
+    result = {}
+    for name, pool in (("exact_whole", exact), ("optimistic_whole", optimistic)):
+        available, maximum, items, cost = feasibility(windows, pool, labels, budget=budget, limit=limit)
+        result[name] = dict(available_full_turns=available, max_joint_full_turns=maximum,
+                            all_required_items=items, all_required_estimated_tokens=cost)
+    return result
+
+
+def score(prepared, results, data, output, *, whole_window_oracle=False):
     from .answer_turn_coverage import labelled_turn_ranges, turn_coverage
     from .core import core_identity
     from .public_retrieval import DATASET_SHA256, DATASET_REVISION, sha, stable, timestamp
@@ -274,15 +301,27 @@ def score(prepared, results, data, output):
                       "characters": sum(h for h,n in v)/sum(n for h,n in v)} for s,v in hits.items()}
         if abs(stages["delivered_exact"]["full"] - final["labelled_turn_full_fraction"]) > 1e-12:
             raise ValueError("independent final scorer disagreement")
-        summaries.append({"case_id": cid, "question_type": gold[cid]["question_type"],
-                          "stages": stages, "labelled_turns": len(hits["delivered_exact"]), "attribution": dict(counts)})
+        summary = {"case_id": cid, "question_type": gold[cid]["question_type"],
+                   "stages": stages, "labelled_turns": len(hits["delivered_exact"]), "attribution": dict(counts)}
+        if whole_window_oracle:
+            summary["whole_window_feasibility"] = whole_window_feasibility(windows, row["stages"], labels)
+        summaries.append(summary)
     def aggregate(values):
         counts = Counter()
         for row in values:
             counts.update(row["attribution"])
-        return {"cases": len(values), "labelled_turns": sum(row["labelled_turns"] for row in values),
-                "stages": {s:{m:sum(row["stages"][s][m] for row in values)/len(values)
-                               for m in ("any", "full", "characters")} for s in STAGES}, "attribution": dict(counts)}
+        report = {"cases": len(values), "labelled_turns": sum(row["labelled_turns"] for row in values),
+                  "stages": {s:{m:sum(row["stages"][s][m] for row in values)/len(values)
+                                 for m in ("any", "full", "characters")} for s in STAGES}, "attribution": dict(counts)}
+        if whole_window_oracle:
+            report["whole_window_feasibility"] = {
+                name: dict(
+                    max_joint_full_turns=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] for r in values),
+                    all_turns_feasible_cases=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] == r["labelled_turns"] for r in values),
+                    cases_above_native_delivery=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] > r["attribution"].get("delivered_full", 0) for r in values),
+                    cases_below_native_delivery=sum(r["whole_window_feasibility"][name]["max_joint_full_turns"] < r["attribution"].get("delivered_full", 0) for r in values))
+                for name in ("exact_whole", "optimistic_whole")}
+        return report
     dev.write_new(output, {**expected, "rankings_sha256": sha(results), "excluded": dict(excluded),
         "aggregate": aggregate(summaries), "by_type": {t: aggregate([x for x in summaries if x["question_type"]==t])
             for t in sorted({x["question_type"] for x in summaries})}, "per_case": summaries,
@@ -301,13 +340,14 @@ def main():
         if name == "score":
             a.add_argument("--results", type=Path, required=True)
             a.add_argument("--data", type=Path, required=True)
+            a.add_argument("--whole-window-oracle", action="store_true")
         else:
             a.add_argument("--window-mode", choices=dev.WINDOW_MODES, default="turn-aligned")
     args = p.parse_args()
     if args.command == "retrieve":
         asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode))
     else:
-        score(args.prepared, args.results, args.data, args.output)
+        score(args.prepared, args.results, args.data, args.output, whole_window_oracle=args.whole_window_oracle)
 
 
 if __name__ == "__main__":
