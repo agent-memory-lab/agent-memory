@@ -145,3 +145,35 @@ def source_metadata(connection, scope, source_id):
         else None
     )
     return source_proof(source_id, row["content_hash"], retained, head)
+
+
+def source_metadata_many(connection, scope, source_ids):
+    """One read under the caller's write lock. No event bodies are projected."""
+    from ..derived.project_index import source_batch_ids, source_batch_proofs
+
+    ids = source_batch_ids(source_ids)
+    if not ids:
+        return {}
+    rows = connection.execute(
+        "SELECT e.id,e.content_hash,"
+        "json_extract(e.metadata_json,'$._retention.document_id') AS document_id,"
+        "CASE WHEN json_type(e.metadata_json,'$._retention.revision')='integer' "
+        "THEN json_extract(e.metadata_json,'$._retention.revision') END AS revision,"
+        "json_type(e.metadata_json,'$._retention') AS retained_type,"
+        "h.generation,h.payload_json FROM events e "
+        "LEFT JOIN retention_heads h ON h.partition_key=e.partition_key "
+        "AND h.kind='document' "
+        "AND h.identity=json_extract(e.metadata_json,'$._retention.document_id') "
+        "WHERE e.partition_key=? AND e.archived_at IS NULL "
+        "AND e.id IN (SELECT value FROM json_each(?))",
+        (scope.partition_key(), json.dumps(ids)),
+    )
+
+    def project():
+        for row in rows:
+            item = dict(row)
+            if item["generation"] is not None:
+                item["payload_json"] = json.loads(item["payload_json"])
+            yield item
+
+    return source_batch_proofs(ids, project())

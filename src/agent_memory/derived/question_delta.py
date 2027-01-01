@@ -180,10 +180,10 @@ def _groups(contract, census, question):
     return {key: tuple(values) for key, values in groups.items()}
 
 
-def _signature(items, context, rule, overdue):
+def _signature(items, context, rule, overdue, projected=None):
     return digest(
         [
-            to_jsonable(items),
+            to_jsonable(items) if projected is None else [projected[id(item)] for item in items],
             [
                 [
                     i.possibly_active(context.valid_at, context.known_at),
@@ -267,7 +267,7 @@ def _group(contract, census, question, key, items, overdue):
     return ProjectRowResult(key, state, matches, fields)
 
 
-def _metadata(contract, census, question, rows, overdue):
+def _metadata(contract, census, question, rows, overdue, census_wire):
     """Cheap global proof/time fold; no full semantic field evaluation."""
     context = census.context
     active = [i for i in census.facts if i.possibly_active(context.valid_at, context.known_at)]
@@ -324,7 +324,7 @@ def _metadata(contract, census, question, rows, overdue):
         question,
         contract.fingerprint,
         census.id,
-        digest(to_jsonable(census)),
+        digest(census_wire),
         tuple(refs),
         context.valid_at,
         context.known_at,
@@ -341,7 +341,7 @@ def _metadata(contract, census, question, rows, overdue):
     return result
 
 
-def evaluate(contract, snapshot):
+def evaluate(contract, snapshot, *, _owned=False):
     census, question, overdue = (
         snapshot["census"].snapshot,
         snapshot["question"],
@@ -378,11 +378,20 @@ def evaluate(contract, snapshot):
     from .relation_questions import incomplete_frontier
 
     relation_keys = {"rule:" + p.id for p in contract.relation_plans}
+    # One owned census projection drives both the complete input fingerprint
+    # and the group signatures. Only reuse the exact object in this evaluation.
+    census_wire = projected = None
+    if not reason:
+        census_wire = to_jsonable(census)
+        projected = {
+            id(fact): item
+            for fact, item in zip(census.facts, census_wire["facts"], strict=True)
+        }
     signatures = {
-        key: digest([_signature(items, census.context, rules.get(key), overdue),
+        key: digest([_signature(items, census.context, rules.get(key), overdue, projected),
                      incomplete_frontier(census)])
         if key in relation_keys
-        else _signature(items, census.context, rules.get(key), overdue)
+        else _signature(items, census.context, rules.get(key), overdue, projected)
         for key, items in groups.items()
     }
     if reason:
@@ -396,7 +405,9 @@ def evaluate(contract, snapshot):
         mode = "full"
     else:
         _validate_values(contract, census)
-        rows = deepcopy(old["rows"])
+        # Materialization owns a deep copy. Replace complete rows there, but
+        # preserve input/output isolation for standalone evaluator callers.
+        rows = dict(old["rows"]) if _owned else deepcopy(old["rows"])
         changed = {
             key
             for key in set(old["signatures"]) | set(signatures)
@@ -416,6 +427,7 @@ def evaluate(contract, snapshot):
             question,
             sorted(rows.values(), key=lambda r: (r["id"], r["origin"])),
             overdue,
+            census_wire,
         )
         mode = "delta"
     contributions = {

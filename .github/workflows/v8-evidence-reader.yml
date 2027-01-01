@@ -1,0 +1,196 @@
+name: V8 evidence reader
+on:
+  pull_request:
+    branches: [dev/v8]
+    paths:
+      - .github/workflows/v8-evidence-reader.yml
+      - examples/v8_evidence_answer.py
+      - experiments/public_longmemeval/v8_reader_delivery.py
+      - experiments/public_longmemeval/v8_reader_capacity.py
+      - tests/test_v8_reader_capacity.py
+      - experiments/public_longmemeval/v8_semantic_local.py
+      - tests/test_v8_semantic_local.py
+      - examples/v8_e5_recall.py
+      - examples/v8_reader_probe.py
+      - examples/v8_span_selector.py
+      - packages/local-models/src/agent_memory_local_models/e5.py
+      - src/agent_memory/runtime.py
+      - src/agent_memory/retrieval/premise_discovery.py
+      - src/agent_memory/retrieval/minimum_evidence.py
+      - src/agent_memory/model_execution.py
+      - src/agent_memory/retrieval/evidence_research_reader.py
+      - src/agent_memory/retrieval/joint_packing.py
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      HF_HUB_OFFLINE: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install CPU dependencies and fetch pinned public reader
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install transformers==4.53.2 sentencepiece==0.2.1
+          reader="$RUNNER_TEMP/reader"
+          mkdir -p "$reader"
+          rev=0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+          echo "$rev" > "$reader/revision"
+          for f in config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model
+          do
+            curl -fsSL --retry 3 --max-time 300 --max-filesize 400000000 \
+              "https://huggingface.co/google/flan-t5-small/resolve/$rev/$f" -o "$reader/$f"
+          done
+      - name: Prepare the same pinned E5 model as the retrieval probe
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          dir="$RUNNER_TEMP/e5"
+          mkdir -p "$dir"
+          base=https://huggingface.co/intfloat/e5-small-v2/resolve/dca8b1a9dae0d4575df2bf423a5edb485a431236
+          curl --fail --location --retry 2 --max-time 300 --max-filesize 300000000 "$base/model.onnx" -o "$dir/model.onnx"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 10000000 "$base/tokenizer.json" -o "$dir/tokenizer.json"
+      - name: Prepare the pinned extractive selector for the separate assisted arm
+        run: |
+          dir="$RUNNER_TEMP/selector"
+          mkdir -p "$dir"
+          rev=8a0111575f579698cae155af069d4b4db6fbe6a7
+          echo "$rev" > "$dir/revision"
+          for f in config.json model.safetensors tokenizer_config.json special_tokens_map.json vocab.txt
+          do
+            curl -fsSL --retry 3 --max-time 240 --max-filesize 160000000 \
+              "https://huggingface.co/deepset/minilm-uncased-squad2/resolve/$rev/$f" -o "$dir/$f"
+          done
+      - name: Compare whole, declared and discovered evidence without truncation
+        run: |
+          python examples/v8_evidence_answer.py "$RUNNER_TEMP/reader" "$RUNNER_TEMP/e5" "$RUNNER_TEMP/selector" > "$RUNNER_TEMP/reader.json"
+          cat "$RUNNER_TEMP/reader.json"
+          python - "$RUNNER_TEMP/reader.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          cases, mixed = report['cases'], report['mixed']
+          assert mixed['questions'] == len(mixed['per_question']) == 16
+          assert mixed['pool_complete'] >= mixed['selected_complete'] >= mixed['delivered_complete']
+          assert sum(mixed['outcomes'].values()) == 16 and mixed['answer_accuracy'] is None
+          assert 0 < mixed['calls'] <= 16 and mixed['incomplete_proposal'] == 0
+          assert mixed["selected_complete"] >= 12 and mixed["outcomes"].get("supported_anchor_hit", 0) >= 11
+          assert set(report['arms']) == {'lexical', 'dense', 'hybrid', 'joint', 'hybrid_selector'}
+          for mode, arm in report['arms'].items():
+              usage = report['embedding'][mode]
+              assert usage['calls'] == (0 if mode == 'lexical' else 16) and not usage['failures']
+              assert arm['questions'] == len(arm['per_question']) == sum(arm['outcomes'].values()) == 16
+              assert arm['pool_complete'] >= arm['selected_complete'] >= arm['delivered_complete']
+              assert 0 < arm['calls'] <= 16 and arm['answer_accuracy'] is None
+              assert arm['peak_input'] <= 512
+              if mode == 'hybrid_selector':
+                  assert 0 < arm['selector_calls'] <= 16 and arm['incomplete_proposal'] == 0
+                  assert arm['outcomes'].get('supported_anchor_hit', 0) >= 15
+              else:
+                  assert arm['selector_calls'] == 0
+          assert len(cases) == 4
+          rows = [case[template] for case in cases for template in ('json', 'text')]
+          for case in cases:
+              assert case['text']['minimum']['input'] < case['json']['minimum']['input']
+              assert case['text']['discovered']['status'] == 'proposed'
+              assert case['text']['discovered']['answer'] == case['text']['minimum']['answer']
+          for row in rows:
+              small, whole = row['minimum'], row['whole']
+              auto = row['discovered']
+              assert auto['calls'] == 1 and auto['input'] == auto['counted'] == small['input']
+              assert 0 <= auto['output'] <= 48
+              assert small['calls'] == 1 and 0 < small['input'] == small['counted'] <= 512
+              assert 0 <= small['output'] <= 48
+              if whole['calls']:
+                  assert small['input'] < whole['input'] == whole['counted'] <= 512
+              else:
+                  assert whole['status'] == 'over_budget'
+          # This fixture tests preservation of a known exception, not benchmark accuracy.
+          qualified = cases[-1]['text']['minimum']
+          assert qualified['status'] == 'answered'
+          assert 'except holidays' in qualified['answer'].lower()
+          assert any(row['whole']['calls'] for row in rows)
+          assert any(not row['whole']['calls'] for row in rows)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-evidence-reader
+          path: ${{ runner.temp }}/reader.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify pinned LongMemEval-S inputs for the development replay
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Freeze development-only Reader inputs and delivery spans
+        id: freeze_development
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_delivery run \
+            --prepared "$RUNNER_TEMP/prepared" --model "$RUNNER_TEMP/reader" \
+            --selector "$RUNNER_TEMP/selector" \
+            --output "$RUNNER_TEMP/trace.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Freeze plain Reader hypotheses on identical native evidence
+        id: freeze_capacity
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+        run: |
+          python -m pip install pytest
+          python -m pytest -o addopts='' -q tests/test_v8_reader_capacity.py tests/test_v8_semantic_local.py
+          python -m experiments.public_longmemeval.v8_reader_capacity run \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --model "$RUNNER_TEMP/reader" \
+            --output "$RUNNER_TEMP/capacity-trace.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/capacity-trace.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Score frozen capacity hypotheses, not authorized answers
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+          CAPACITY_SHA256: ${{ steps.freeze_capacity.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_capacity score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --observations "$RUNNER_TEMP/capacity-trace.json" \
+            --observation-sha256 "$CAPACITY_SHA256" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/capacity-score.json"
+      - name: Diagnose Reader capacity using labelled development turns only
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+          CAPACITY_SHA256: ${{ steps.freeze_capacity.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_capacity labelled-turn-diagnostic \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" --observations "$RUNNER_TEMP/capacity-trace.json" \
+            --observation-sha256 "$CAPACITY_SHA256" --model "$RUNNER_TEMP/reader" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/labelled-turn-diagnostic.json"
+      - name: Score the frozen spans by labelled turn occurrence
+        env:
+          TRACE_SHA256: ${{ steps.freeze_development.outputs.digest }}
+        run: |
+          python -m experiments.public_longmemeval.v8_reader_delivery score \
+            --prepared "$RUNNER_TEMP/prepared" --frozen "$RUNNER_TEMP/trace.json" \
+            --frozen-sha256 "$TRACE_SHA256" \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/coverage.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-development-delivery
+          path: |
+            ${{ runner.temp }}/trace.json
+            ${{ runner.temp }}/coverage.json
+            ${{ runner.temp }}/capacity-trace.json
+            ${{ runner.temp }}/capacity-score.json
+            ${{ runner.temp }}/labelled-turn-diagnostic.json
+          if-no-files-found: error
+          retention-days: 14

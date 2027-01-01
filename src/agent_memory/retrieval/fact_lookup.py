@@ -1,6 +1,5 @@
 """Host-registered point reads of a single native fact group."""
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -8,6 +7,7 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Protocol
 
+from ..claim_binding import matches_field, parse_object
 from ..consolidation.admission import fact_slot_key
 from ..domain import Citation, Claim, MemoryBundle, MemoryScope, ScopeLevel, canonical_json
 
@@ -70,6 +70,36 @@ def registered_questions(questions: Mapping[str, FactGroup] | None):
             raise ValueError("duplicate registered fact question")
         routes[key] = group
     return MappingProxyType(routes)
+
+
+def registered_event_fields(
+    fields: Mapping[tuple[str, str], str] | None,
+    questions: Mapping[str, FactGroup],
+):
+    """Freeze host-adjudicated canonical event identities to registered plain fields."""
+    if fields is None:
+        return MappingProxyType({})
+    if not isinstance(fields, Mapping):
+        raise ValueError("invalid registered event field")
+    plain_keys = {
+        group.claim_key for group in questions.values()
+        if group.claim_key and group.value_template is None
+    }
+    bindings = {}
+    used = set()
+    for identity, key in fields.items():
+        if (
+            type(identity) is not tuple or len(identity) != 2
+            or any(type(part) is not str or not part or part != part.strip()
+                   or len(part) > 128 for part in identity)
+            or type(key) is not str or key not in plain_keys
+        ):
+            raise ValueError("invalid registered event field")
+        if key in used:
+            raise ValueError("ambiguous registered event field")
+        bindings[identity] = key
+        used.add(key)
+    return MappingProxyType(bindings)
 
 
 def validate_fact_pair(scope, groups):
@@ -204,17 +234,6 @@ class FactAnswer:
         return cls(status, claim.value, proofs, reason)
 
 
-def _unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("ambiguous JSON field")
-    return fields
-
-
-def _reject_constant(value):
-    raise ValueError("non-finite JSON number")
-
-
 def _value_binding(group, claim):
     if group.value_template is not None:
         if isinstance(claim.value, str) and (
@@ -224,17 +243,8 @@ def _value_binding(group, claim):
         return None
     if isinstance(claim.value, str) and claim.value == claim.text:
         return "literal_value"
-    if claim.text.lstrip().startswith("{"):
-        try:
-            fields = json.loads(
-                claim.text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
-            )
-        except (ValueError, RecursionError):
-            return None
-        if group.claim_key in fields and (
-            canonical_json(fields[group.claim_key]) == canonical_json(claim.value)
-        ):
-            return "json_field"
+    if claim.text.lstrip().startswith("{") and matches_field(claim.text, group.claim_key, claim.value):
+        return "json_field"
     return None
 
 
@@ -263,9 +273,7 @@ def _registered_source(group, claim, row):
     metadata = row["metadata_json"]
     try:
         if isinstance(metadata, str):
-            metadata = json.loads(
-                metadata, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
-            )
+            metadata = parse_object(metadata)
         if not isinstance(metadata, Mapping) or set(metadata) != {
             "claim_key", "valid_from", "corrects_id"
         }:
