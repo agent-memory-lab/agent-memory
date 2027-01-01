@@ -659,3 +659,7 @@ P0-B 先复用现有 TemporalJoinPlan、DateWitness、DayJoinResolver 与独立 
 ### 2027-01-01 · 主分支工程集成完成后的研发接续
 
 [#85](https://github.com/agent-memory-lab/agent-memory/pull/85) 已合入 main e3568f25；[合并后 CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/53134581483) 24/24 通过。当前候选从 dev/v8 d86bdf6b 独立分支迁移紧凑引用计量和复核失败分型，不再向 main 自动合并。先核对完整模板与引用绑定的同池对照，再以独立语义裁判和累计账本约束真实 50 题实验。阶段 01/03/04 仍须分别完成可信边界、双库端到端经济性和独立迁移净收益。效果、预算和留出门槛不变。
+
+### 2027-01-01 · 原始窗口交付损失定位
+
+main [真实开发集检索产物](https://github.com/agent-memory-lab/agent-memory/actions/runs/53134581556/artifacts/18399512421) 的5道整题退化中，2道仍命中全部标注轮但正文仅保留73.52%与98.23%；另外3道至少一轮未命中。另一个不同分块、候选深度及预算的[逐轮审计](https://github.com/agent-memory-lab/agent-memory/actions/runs/53112874196/artifacts/18390806716) 中，前4道在逐轮BM25 Top8已齐，最后1道在Top16才齐。不能据此认定当前原生候选池齐全。扩展既有 candidate_attribution，在同一代码、50开发题、相同估算2048内容Token/10项、512窗口预算下分别用 raw 和 turn-aligned 真实原生链路记录完整候选、重排、组包输入上界及最终交付坐标；冻结后评分、不得将标注用于检索。再按候选缺失与组包/截断损失分类，验证是否应优先采用保留轮边界的组包。此诊断非实际Reader分词或QA验收，不改默认。

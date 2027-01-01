@@ -1,0 +1,73 @@
+name: V8 raw and turn-aligned candidate attribution
+on:
+  pull_request:
+    branches: [dev/v8]
+    paths:
+      - .github/workflows/v8-window-attribution.yml
+      - experiments/public_longmemeval/candidate_attribution.py
+      - experiments/public_longmemeval/tests/test_candidate_attribution.py
+permissions:
+  contents: read
+jobs:
+  attribution:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Check both modes preserve actual native delivery
+        run: python -m unittest experiments.public_longmemeval.tests.test_candidate_attribution -v
+      - name: Prepare frozen public dataset
+        run: |
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare \
+            --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Collect exact spans blind in both window modes
+        run: |
+          mkdir "$RUNNER_TEMP/window-attribution"
+          for mode in raw turn-aligned; do
+            python -m experiments.public_longmemeval.candidate_attribution retrieve \
+              --window-mode "$mode" --prepared "$RUNNER_TEMP/prepared" \
+              --output "$RUNNER_TEMP/window-attribution/$mode-rankings.json"
+          done
+      - name: Score only frozen development cohort
+        run: |
+          for mode in raw turn-aligned; do
+            python -m experiments.public_longmemeval.candidate_attribution score \
+              --prepared "$RUNNER_TEMP/prepared" \
+              --results "$RUNNER_TEMP/window-attribution/$mode-rankings.json" \
+              --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json \
+              --output "$RUNNER_TEMP/window-attribution/$mode-summary.json"
+          done
+          python - "$RUNNER_TEMP/window-attribution" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          runs = [json.loads((root / (mode + "-summary.json")).read_text()) for mode in ("raw", "turn-aligned")]
+          for mode, result in zip(("raw", "turn-aligned"), runs, strict=True):
+              assert result["window_mode"] == mode
+              assert result["model_calls"] == result["model_tokens"] == result["model_api_cost_usd"] == 0
+              assert result["aggregate"]["cases"] == 44
+              assert result["aggregate"]["labelled_turns"] == 79
+              assert result["excluded"] == {"abstention": 6}
+              assert sum(result["aggregate"]["attribution"].values()) == 79
+              print(mode, json.dumps(result["aggregate"]))
+          assert runs[0]["core_identity"] == runs[1]["core_identity"]
+          assert runs[0]["dataset_sha256"] == runs[1]["dataset_sha256"]
+          assert {r["case_id"] for r in runs[0]["per_case"]} == {r["case_id"] for r in runs[1]["per_case"]}
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8-window-attribution-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/window-attribution/*.json
+          if-no-files-found: error
+          retention-days: 7

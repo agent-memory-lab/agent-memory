@@ -21,7 +21,23 @@ from time import perf_counter
 from . import development_retrieval as dev
 
 PROTOCOL = "longmemeval-s-cleaned/development-candidate-attribution/1"
+RAW_PROTOCOL = "longmemeval-s-cleaned/development-candidate-attribution/2-raw"
 STAGES = ("candidate_exact", "reranked_exact", "packing_input_upper_bound", "delivered_exact")
+
+
+def protocol_for_mode(mode):
+    if mode == "turn-aligned":
+        return PROTOCOL
+    if mode == "raw":
+        return RAW_PROTOCOL
+    raise ValueError("unknown attribution window mode")
+
+
+def window_mode_for_run(run):
+    mode = run.get("window_mode")
+    if run.get("protocol") != protocol_for_mode(mode):
+        raise ValueError("attribution window mode/protocol mismatch")
+    return mode
 
 
 def exact_spans(items, windows):
@@ -170,7 +186,8 @@ async def retrieve_case(question, windows, db, *, packing_version="v2"):
         await kernel.close()
 
 
-async def retrieve(prepared, output):
+async def retrieve(prepared, output, *, window_mode="turn-aligned"):
+    protocol = protocol_for_mode(window_mode)
     from .core import core_identity
     from .public_retrieval import sha, DATASET_SHA256, DATASET_REVISION
     selected, manifest = dev.pinned_inputs(prepared)
@@ -186,12 +203,12 @@ async def retrieve(prepared, output):
             q = queries[cid]
             if set(q) != {"case_id", "question", "question_date"}:
                 raise ValueError("unexpected query fields")
-            windows = dev.make_windows(corpus.pop(cid), window_mode="turn-aligned")
+            windows = dev.make_windows(corpus.pop(cid), window_mode=window_mode)
             row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3")
             rows.append({"case_id": cid, **row})
             print(json.dumps({"completed_cases": i+1}), flush=True)
-    dev.write_new(output, {"protocol": PROTOCOL, "split": "development", "cases": 50,
-        "window_mode": "turn-aligned", "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
+    dev.write_new(output, {"protocol": protocol, "split": "development", "cases": 50,
+        "window_mode": window_mode, "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
         "prepared_manifest_sha256": manifest, "core_identity": identity, "runner_sha256": sha(Path(__file__)),
         "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
         "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0,
@@ -204,7 +221,9 @@ def score(prepared, results, data, output):
     from .public_retrieval import DATASET_SHA256, DATASET_REVISION, sha, stable, timestamp
     selected, manifest = dev.pinned_inputs(prepared, score=True)
     run = json.loads(results.read_text(encoding="utf-8"))
-    expected = {"protocol": PROTOCOL, "split": "development", "cases": 50, "window_mode": "turn-aligned",
+    window_mode = window_mode_for_run(run)
+    expected = {"protocol": protocol_for_mode(window_mode), "split": "development", "cases": 50,
+        "window_mode": window_mode,
         "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
         "prepared_manifest_sha256": manifest, "core_identity": core_identity(), "runner_sha256": sha(Path(__file__)),
         "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
@@ -237,7 +256,7 @@ def score(prepared, results, data, output):
                      "turns": [{"role": t["role"], "content": t["content"]} for t in turns
                                if t["role"] in {"user", "assistant"}]}
                     for i,(date,turns) in enumerate(zip(record["haystack_dates"], record["haystack_sessions"], strict=True))]
-        windows = dev.make_windows({"case_id": cid, "sessions": sessions}, window_mode="turn-aligned")
+        windows = dev.make_windows({"case_id": cid, "sessions": sessions}, window_mode=window_mode)
         final = turn_coverage(row["delivery"], windows, labels)
         if set(row["stages"]) != set(STAGES) or row["stages"]["delivered_exact"] != row["delivery"]["window_spans"]:
             raise ValueError("stage mismatch")
@@ -282,9 +301,11 @@ def main():
         if name == "score":
             a.add_argument("--results", type=Path, required=True)
             a.add_argument("--data", type=Path, required=True)
+        else:
+            a.add_argument("--window-mode", choices=dev.WINDOW_MODES, default="turn-aligned")
     args = p.parse_args()
     if args.command == "retrieve":
-        asyncio.run(retrieve(args.prepared, args.output))
+        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode))
     else:
         score(args.prepared, args.results, args.data, args.output)
 

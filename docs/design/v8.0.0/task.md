@@ -1216,3 +1216,9 @@ SQLite 与独立 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/te
 - [x] #84 和 #85 完成 merge commit；main e3568f25 合并后 CI 24/24 成功，dev/v8 与 main 无文件差异。参见 [CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/53134581483)。
 - [x] [合并后公开开发检索诊断](https://github.com/agent-memory-lab/agent-memory/actions/runs/53134581556) 50 题、44 可答、79 标注轮次，零模型调用。相同估算 2048 内容 Token / 10 项上限：BM25 原文 vs native-default-no-model 的整题完整标注轮覆盖 28/44 vs 26/44；正文完整率 case macro 75.00% vs 68.26%。查询 P95 31.37ms vs 753.27ms（含验证、覆盖记录；native 构建另计）。非实际 Reader tokenizer 或最终 QA 对照，无 SOTA 结论。
 - [ ] 在 dev/v8 d86bdf6b 迁移 0b66fb34 和 9feb443b 的短引用完整模板计量、同池 repack、复核固定失败类别和回归；保留最新集成代码，当前 SHA 需完整 CI 与实际模型独立验证。复现：PYTHONPATH=src python -m pytest -q experiments/public_longmemeval/tests/test_v8_ranked_pair.py tests/test_v8_reviewed_qa.py。未启用新默认、未调用付费模型、未使用 450 留出预测或评分。回退本批五个源码/测试及三个文档、manifest。
+
+### 2027-01-01 · R12 原始窗口与轮边界归因
+
+- [x] #86 已合入 dev/v8 5e156f12，head 61afddd8 的 [CI](https://github.com/agent-memory-lab/agent-memory/actions/runs/53141935802) 24/24、[Container](https://github.com/agent-memory-lab/agent-memory/actions/runs/53141935875) 双架构成功；合并后相对已测head无文件差异。仅验收计量和诊断，不代表复核失败或真实QA已修复。
+- [x] 下载并核验 main 检索产物及历史逐轮审计归档的SHA256；5道整题退化中两道为命中但正文不齐，三道为轮次未全命中；不同逐轮审计在Top8覆盖其中4道、Top16覆盖全部5道。两协议不能直接比较，未证明损失可避免。
+- [ ] 复用 candidate_attribution 的实际原生候选与交付守卫，增加原始窗口独立协议和同SHA双模式盲冻结/评分工作流。原默认 turn-aligned 保持兼容；拒绝协议与窗口模式不匹配。新运行须通过全50题冻结、44可答/79标注轮、6拒答不计覆盖、原文坐标一致性、零模型调用和双模式完整结果；未取得数据前不调整默认策略。回退仅本批实验代码、测试、工作流及文档指纹。未使用留出题作预测或评分，未新增付费模型调用。
