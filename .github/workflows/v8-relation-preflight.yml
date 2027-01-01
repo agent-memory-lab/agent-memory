@@ -1,0 +1,119 @@
+name: V8 R12 same-pool relation development preflight
+on:
+  push:
+    branches: [codex/v8-r12-active-qa]
+    paths: [.github/workflows/v8-relation-preflight.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-relation-preflight-dev50-once-20270101
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == '8ec87ab24f86d18dfc7ffe546879d0edf1d8a122'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - name: Verify the single execution identity and free standard runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-relation-preflight.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("RELATION_PREFLIGHT_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'RESOURCE_PREFLIGHT disk=%s ram=%s\n' "$disk" "$ram"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify same-pool packing contracts
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/v8relation-private"
+          python -m unittest -v experiments.public_longmemeval.tests.test_v8_relation_preflight
+      - name: Prepare frozen development projection, remove evaluator labels
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.download_full
+          python -m experiments.public_longmemeval.public_retrieval prepare --data experiments/public_longmemeval/data/longmemeval_s_cleaned.json --output "$RUNNER_TEMP/prepared"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+      - name: Acquire pinned public Qwen Reader
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Seal three full-template budget preflights without generation
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e "$RUNNER_TEMP/prepared/gold.evaluator-only.jsonl"
+          test ! -e experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+          python - <<'PY'
+          import json, os
+          from hashlib import sha256
+          from pathlib import Path
+          from experiments.public_longmemeval import v8_relation_preflight as p
+          temp = Path(os.environ["RUNNER_TEMP"])
+          count, _, physical = p.qa.load_model(temp / "qwen35" / p.qa.MODEL, max_calls=100)
+          for limit in (256, 512, 1024):
+              report = p.preflight(temp / "prepared", count, limit=limit, core_limit=limit*3//4)
+              data = json.dumps(report, sort_keys=True).encode()
+              out = temp / "v8relation-private" / f"plan-{limit}.json"
+              with out.open("xb") as f:
+                  f.write(data)
+              checked = out.read_bytes()
+              if checked != data or any(physical.values()):
+                  raise ValueError("seal mismatch or unexpected generation")
+              rows = json.loads(checked)["rows"]
+              summary = dict(report["summary"])
+              summary["full_vs_lexical_membership_changed"] = sum(
+                  set(r["arms"]["full"]["packet"]) != set(r["arms"]["lexical"]["packet"]) for r in rows)
+              summary["full_vs_lexical_prompt_changed"] = sum(
+                  r["arms"]["full"]["prompt_sha256"] != r["arms"]["lexical"]["prompt_sha256"] for r in rows)
+              summary["added_occurrences"] = sum(len(r["added"]) for r in rows)
+              summary["displaced_occurrences"] = sum(len(r["displaced"]) for r in rows)
+              summary["ready_input_tokens"] = {
+                  a: sum(r["arms"][a]["prompt_tokens"] for r in rows if r["arms"][a]["status"] == "ready")
+                  for a in p.ARMS}
+              print("RELATION_PREFLIGHT", json.dumps(dict(
+                  summary, input_limit=limit, core_limit=limit*3//4,
+                  seal_sha256=sha256(checked).hexdigest(),
+                  weight_sha=p.qa.WEIGHTS, template_sha=p.qa.TEMPLATE), sort_keys=True), flush=True)
+          PY
+      - name: Remove temporary plans, source and model
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/qwen35" "$RUNNER_TEMP/v8relation-private"
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.json
