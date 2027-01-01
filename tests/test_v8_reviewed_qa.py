@@ -65,11 +65,65 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
                 body = output if isinstance(output, str) else json.dumps(output)
                 return ResearchModelReply(body, 120, 30, "stop")
             return call
+        if "plan" in kwargs:
+            kwargs["planner_transport"] = transport(kwargs.pop("plan"))
         return await answer_reviewed_question(
             self.memory, query, reader_transport=transport(read),
             verifier_transport=transport(check), count_prompt_tokens=lambda prompt: 120,
             receipt_observer=lambda *args: self.receipts.append(args), **kwargs,
         )
+
+    async def test_implicit_needs_are_extractive_and_share_the_delivery_budget(self):
+        await self.memory.remember("Atlas original booking sent to Oslo.")
+        await self.memory.remember("Atlas corrected booking sent to Lima.")
+        query = MemoryQuery(self.memory.scope, "How did the original booking change under "
+                            "the Atlas corrected booking?", limit=1)
+        plans, widths = [], []
+
+        def plan(packet):
+            plans.append(packet)
+            return [{"role": "original", "quote": "original booking"},
+                    {"role": "current", "quote": "corrected booking"}]
+
+        def read(packet):
+            ids = [r["id"] for r in packet["contract"]["requirements"]]
+            widths.append((ids, len(packet["evidence"])))
+            uses = {}
+            for row in packet["evidence"]:
+                rid = ids[1] if "Oslo" in row["text"] else ids[2]
+                uses[rid] = [row["key"]]
+            if len(uses) == 2:
+                uses["fact"] = [r["key"] for r in packet["evidence"]]
+            return proposal("Oslo to Lima" if "fact" in uses else "", uses)
+
+        result = await self.ask(query, read, plan=plan, limits=ResearchLimits(max_model_calls=5))
+        self.assertEqual(plans, [{"question": query.text}])
+        self.assertEqual([count for _, count in widths], [1, 2], result)
+        self.assertEqual(widths[0][0], ["fact", "need-1-original", "need-2-current"])
+        self.assertEqual(result.answer, "Oslo to Lima")
+        self.assertEqual((result.model_calls, result.known_input_tokens), (5, 600))
+        self.assertEqual(len(self.receipts), 5)
+
+    async def test_bad_plan_cannot_change_scope_invent_values_or_skip_metering(self):
+        query = MemoryQuery(self.memory.scope, "What did the Atlas booking cost?")
+        for rows in (
+            [{"role": "current", "quote": "Oslo"}],
+            [{"role": "entity", "quote": "Atlas", "scope": "other"}],
+            [{"role": "current", "quote": "booking"}] * 2,
+            [{"role": "authorized", "quote": "Atlas"}],
+            [{"role": "current", "quote": " "}], "invalid",
+        ):
+            with self.subTest(rows=rows):
+                result = await self.ask(query, None, plan=lambda packet: rows)
+                self.assertEqual(result.reason, "invalid_question_plan")
+                self.assertEqual(result.model_calls, 1)
+                self.assertIsNone(result.answer)
+                self.assertFalse(any(e.stage.startswith("retrieve") for e in result.events))
+        self.receipts.clear()
+        result = await self.ask(query, None, plan=lambda packet: [],
+                                limits=ResearchLimits(max_model_calls=2))
+        self.assertEqual(result.reason, "model_call_budget_exhausted")
+        self.assertEqual(self.receipts, [])
 
     async def test_punctuation_prefix_and_shared_question_preserve_missing_parts(self):
         await self.memory.observe("原始订单发往成都。")

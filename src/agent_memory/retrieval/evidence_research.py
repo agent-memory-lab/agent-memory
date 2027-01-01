@@ -382,7 +382,7 @@ class EvidenceResearchLoop:
             decision_sink,
         )
 
-    async def answer(self, contract: QueryContract) -> ResearchResult:
+    async def answer(self, contract: QueryContract, *, question_planner=None) -> ResearchResult:
         if type(contract) is not QueryContract:
             raise TypeError("host_query_contract_required")
         contract = deepcopy(contract)
@@ -463,6 +463,42 @@ class EvidenceResearchLoop:
                 )
             if historical and getattr(self.backend, "supports_history", False) is not True:
                 return session.result("partial", "historical_research_unsupported", missing=missing)
+
+            if question_planner is not None:
+                from .evidence_research_reader import BoundedJsonQuestionPlanner
+
+                if (type(question_planner) is not BoundedJsonQuestionPlanner
+                        or self.premise_verifier is None or self.planner is not None
+                        or restricted or graph is not None or verifier is not None
+                        or contract.requirements != (EvidenceRequirement("fact", contract.query.text),)):
+                    raise _Stop("question_planner_requires_reviewed_single_fact")
+                limits = contract.limits
+                if limits.max_model_calls < 2 + reader_model_calls:
+                    raise _Stop("model_call_budget_exhausted")
+                if limits.max_calls < 7:  # plan, search, two guarded calls and final check
+                    raise _Stop("call_budget_exhausted")
+                question = contract.query.text
+                plan = await session.call(
+                    "question_plan",
+                    lambda a: question_planner(question, contract.query.token_budget, a),
+                    inputs=({"question": question},), models=1,
+                    output=limits.reader_output_tokens, overhead=question_planner.input_overhead_bytes,
+                )
+                try:
+                    extra = question_planner.requirements(question, plan.answer)
+                except (ValueError, RecursionError) as error:
+                    raise _Stop("invalid_question_plan") from error
+                handles = getattr(getattr(self.backend, "kernel", None), "handles_fact_question", None)
+                if callable(handles) and any(handles(r.search_text) for r in extra):
+                    raise _Stop("use_configured_question_route")
+                # Only append bounded, extractive search obligations. The full
+                # question remains mandatory and the same accounting session
+                # pays for planning, every follow-up, review and delivery.
+                contract = replace(contract, requirements=contract.requirements + extra)
+                session.contract = contract
+                requirements = {r.id: r for r in contract.requirements}
+                missing = tuple(requirements)
+                session.events.append(ResearchEvent("question_plan_size", str(len(extra))))
 
             budgeted = self.reserve_research_budget and _reserve_waves(
                 contract, self.backend, planner=self.planner is not None,

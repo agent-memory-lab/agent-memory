@@ -7,7 +7,9 @@ from .coverage_plan import _mask_nested
 from .evidence_research import EvidenceResearchLoop
 from .evidence_research_adapters import SQLiteResearchBackend
 from .evidence_research_contracts import EvidenceRequirement, QueryContract, ResearchLimits
-from .evidence_research_reader import BoundedJsonPremiseVerifier, BoundedJsonResearchReader
+from .evidence_research_reader import (
+    BoundedJsonPremiseVerifier, BoundedJsonQuestionPlanner, BoundedJsonResearchReader,
+)
 from .temporal_join import DayJoinResolver
 
 _WH = re.compile(
@@ -83,7 +85,7 @@ def decompose_question(query, *, limits=ResearchLimits()):
 
 async def answer_reviewed_question(
     memory, query, *, reader_transport, verifier_transport, count_prompt_tokens,
-    receipt_observer, limits=ResearchLimits(), day_join=None,
+    receipt_observer, limits=ResearchLimits(), day_join=None, planner_transport=None,
 ):
     """Run two independently dispatched model calls per wave on the native backend.
 
@@ -111,6 +113,13 @@ async def answer_reviewed_question(
             raise ValueError("day_join_query_or_limits_mismatch")
     if callable(handles) and any(handles(r.search_text) for r in contract.requirements):
         raise ValueError("use_configured_question_route")
+    planner = None
+    if (planner_transport is not None and len(contract.requirements) == 1
+            and contract.requirements[0].id == "fact"):
+        planner = BoundedJsonQuestionPlanner(
+            planner_transport, count_prompt_tokens=count_prompt_tokens,
+            receipt_observer=receipt_observer,
+        )
     reader = BoundedJsonResearchReader(
         reader_transport, count_prompt_tokens=count_prompt_tokens,
         strict_receipts=True, receipt_observer=receipt_observer,
@@ -122,4 +131,4 @@ async def answer_reviewed_question(
     return await EvidenceResearchLoop(
         SQLiteResearchBackend.from_memory(memory), reader, premise_verifier=verifier,
         temporal_resolver=day_join, day_join_verifier=day_join,
-    ).answer(contract)
+    ).answer(contract, question_planner=planner)
