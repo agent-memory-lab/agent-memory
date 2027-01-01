@@ -60,3 +60,17 @@ PYTHONPATH=src:tests:packages/postgres/src python -m pytest -q -rs tests/test_ar
 因此给 answer_reviewed_question 增加显式 planner_transport。只对单一开放事实合同调用一次，仅接收原问题。可提出最多四个限定角色和问题原文子串，包括原值、现值、生效条件、操作数与例外等。原问题仍是必须获支持的独立需求。模型不能更改检索路径、身份、时间坐标或授权。格式、回执、重复值、非原文与注册路由不符均停止，终验和计量沿用同一个会话。未启用时保持兼容。回退可移除该参数。
 
 新增真实 SQLite 受控测试覆盖首轮仅有一项、按缺口取回第二条、三次初始模型调用加两次复核轮调用、非法提议与零派发预算。下一次固定模型检查改用两道全量原文数值题，分别涉及更正与计划/实际。每臂每题最多三次派发、每次完整输入 2048 和输出 384，禁止重复生成相同输入。必须核对两路同序、完整原文。输出仅汇总，另列正确且引用两源。该计数不能替代独立语义评分。无公开基准分数、无付费 API，不动留出集。正式效果要求不变。
+
+### 同池原文 RAG 实验入口
+
+在没有生产访问权限的公开基准投影上，两路共享冻结的原文及排序。入口是 `experiments/public_longmemeval/v8_ranked_pair.py`。只处理固定开发 ID 或合成回归，先验证无标签字段和会话截止时间，保留说话人和来源轮次。宿主提供 #82 的 E5Ranker 和 CrossEncoderRanker 或兼容回调。BM25、E5 各最多 64 个候选，按 1/(60+名次) 融合后取前 64，BGE 必须返回同一集合的完整排列。禁止用旧 Reader 的序号或旧包替代新模板的输入。公开投影不能替代生产存储和授权。
+
+1. 同步调用 `freeze(query, record, dense=e5, rerank=bge, count=counter, limits=limits, budget=2048, first_cap=2048)`。在事件循环外执行排序。采用完整原生 Reader 输入计数试装原文。冻结原文、时刻、顺序、合同和首包摘要，同时保存外部排序器累计用量的前后差。共享的召回和重排开销须向两路分别计入。
+2. 调用 `await run_pair(frozen, read=reader, plan=planner, review=verifier, count=counter, observe=meter)`。默认同包对比，使用相同原生 Reader 和限额。若开启 active，补查只在同一候选池内追加未读原文，单列首包较小的消融，并始终提供完整预算强基线。双臂独立计逻辑用量。空包和不能绑定的日期交还显式未交付，保留在分母。模型回执、费用和全程时延由宿主另存。
+3. Arm.citations 仅含最后一轮实际引用的需求、原文 ID 和版本绑定键。候选还要与最后一轮独立复核同意的键完全匹配。整包、引文和答案送不同的独立判定视图。判分前只能在受控环境保留私有结果。工具不签发语义结论，非正式验收。
+
+本地 24 项通过，含 4 项排序实验控制、7 项配对计量、3 项路由及 10 项原生 QA。另用 #82 dbb55c86 两个真实排序器类接入受控编码器完成组合测试，编码器和交叉打分器分开计量。未运行真实 E5/BGE 权重的新 50 题问答。复现时执行下列命令。
+
+```bash
+PYTHONPATH=src python -m pytest -q experiments/public_longmemeval/tests/test_v8_{ranked_pair,paired_acceptance,decomposition_probe}.py tests/test_v8_reviewed_qa.py
+```
