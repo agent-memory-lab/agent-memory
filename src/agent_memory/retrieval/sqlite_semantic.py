@@ -81,7 +81,7 @@ class SQLiteSemanticIndex:
                 raise ValueError("expected vector_batch_size in 1..32")
             semantic_scan.numpy_backend()
 
-    def register_retrievers(self, loader, encoder):
+    def register_retrievers(self, loader, encoder, *, max_candidates: int = 8):
         """Register matching SQLite lexical and semantic modes before loading plugins."""
         from ..extensions.registry import PluginKind
         from .retriever_plugin import register_sqlite_lexical_retriever
@@ -89,9 +89,11 @@ class SQLiteSemanticIndex:
 
         if encoder.vector_spec() != self.spec:
             raise ValueError("semantic index requires a compatible encoder")
-        register_sqlite_lexical_retriever(loader, self.repository, whole_events=self.whole_events)
+        register_sqlite_lexical_retriever(
+            loader, self.repository, whole_events=self.whole_events, max_candidates=max_candidates,
+        )
         loader.register(name="semantic-vector", kind=PluginKind.RETRIEVER,
-                        factory=lambda: SemanticRetrieverPlugin(encoder, self))
+                        factory=lambda: SemanticRetrieverPlugin(encoder, self, max_candidates=max_candidates))
 
     @property
     def _key(self):

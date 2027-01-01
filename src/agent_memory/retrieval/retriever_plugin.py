@@ -28,7 +28,9 @@ if TYPE_CHECKING:
 class ScopedLexicalRetrieverPlugin:
     """Optional retriever that consumes authoritative, scope-labelled evidence."""
 
-    def __init__(self, source: ScopedEvidenceSource) -> None:
+    def __init__(self, source: ScopedEvidenceSource, *, max_candidates: int = 8) -> None:
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
+            raise ValueError("max_candidates must be an integer in 1..100")
         self._source = source
         self._whole_repository = None
         self._context: PluginContext | None = None
@@ -41,7 +43,7 @@ class ScopedLexicalRetrieverPlugin:
             config_schema={"type": "object", "additionalProperties": False},
             resource_limits=PluginResourceLimits(
                 timeout_ms=1_000,
-                max_candidates=8,
+                max_candidates=max_candidates,
                 max_batch_size=128,
                 max_concurrency=4,
             ),
@@ -50,13 +52,14 @@ class ScopedLexicalRetrieverPlugin:
 
     @classmethod
     def from_sqlite(
-        cls, repository: "SQLiteMemoryRepository", *, whole_events: bool = False
+        cls, repository: "SQLiteMemoryRepository", *, whole_events: bool = False,
+        max_candidates: int = 8,
     ) -> "ScopedLexicalRetrieverPlugin":
         from .sqlite_source import SQLiteRecentEventEvidenceSource
 
         if type(whole_events) is not bool:
             raise TypeError("whole_events must be a boolean")
-        plugin = cls(SQLiteRecentEventEvidenceSource(repository))
+        plugin = cls(SQLiteRecentEventEvidenceSource(repository), max_candidates=max_candidates)
         if whole_events:
             plugin._whole_repository = repository
         return plugin
@@ -128,11 +131,14 @@ class ScopedLexicalRetrieverPlugin:
 
 
 def register_sqlite_lexical_retriever(
-    loader: "PluginLoader", repository: "SQLiteMemoryRepository", *, whole_events: bool = False
+    loader: "PluginLoader", repository: "SQLiteMemoryRepository", *, whole_events: bool = False,
+    max_candidates: int = 8,
 ) -> None:
     """Register an opt-in local retriever without changing the default recall path."""
     loader.register(
         name="scoped-lexical",
         kind=PluginKind.RETRIEVER,
-        factory=lambda: ScopedLexicalRetrieverPlugin.from_sqlite(repository, whole_events=whole_events),
+        factory=lambda: ScopedLexicalRetrieverPlugin.from_sqlite(
+            repository, whole_events=whole_events, max_candidates=max_candidates,
+        ),
     )

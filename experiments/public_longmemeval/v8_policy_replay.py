@@ -9,6 +9,7 @@ This module neither executes actions nor authorizes policy promotion.
 
 from dataclasses import dataclass
 from datetime import datetime
+from math import fsum
 
 from agent_memory.evaluation.acceptance import _hash
 from agent_memory.evaluation.evidence import _digest, _strings, _text, _time
@@ -191,6 +192,22 @@ def _score(plan: ReplayPlan, cases: dict[str, History], run: PolicyRun):
     }, actions, valid.keys()
 
 
+def _family_gains(pairs, repaired, regressed):
+    """Give each held-out task family equal weight, without exposing identifiers."""
+    families = {}
+    for pair in pairs:
+        ids = families.setdefault(pair.cohort.task_family, set())
+        ids.update((pair.left.case_id, pair.right.case_id))
+    gains = [(len(ids & repaired) - len(ids & regressed)) / len(ids)
+             for ids in families.values()]
+    return {
+        "count": len(gains),
+        "improved": sum(g > 0 for g in gains),
+        "regressed": sum(g < 0 for g in gains),
+        "macro_net_action_gain": fsum(gains) / len(gains),
+    }
+
+
 def compare_policy_replay(plan, baseline, candidate, *, expected_plan_sha256):
     """Action repairs require an observed, permitted baseline mistake.
 
@@ -211,15 +228,18 @@ def compare_policy_replay(plan, baseline, candidate, *, expected_plan_sha256):
     if baseline.costs.currency != candidate.costs.currency:
         raise ValueError("incomparable currencies")
     cases = {h.case_id: h for p in plan.pairs for h in (p.left, p.right)}
+    if len({h.prefix_sha256 for h in cases.values()}) != len(cases):
+        raise ValueError("duplicate holdout prefix")
     before, old, eligible = _score(plan, cases, baseline)
     after, new, _ = _score(plan, cases, candidate)
-    repaired, regressed = len((new - old) & eligible), len(old - new)
+    repaired, regressed = (new - old) & eligible, old - new
     controls = sum(p.control for p in plan.pairs)
     return {
         "schema": "v8-policy-replay/1", "plan_sha256": expected_plan_sha256,
         "planned": len(cases), "relevant_pairs": len(plan.pairs) - controls,
         "control_pairs": controls, "currency": baseline.costs.currency,
         "baseline": before, "candidate": after,
-        "repaired": repaired, "regressed": regressed,
-        "net_action_gain": (repaired - regressed) / len(cases),
+        "repaired": len(repaired), "regressed": len(regressed),
+        "net_action_gain": (len(repaired) - len(regressed)) / len(cases),
+        "task_families": _family_gains(plan.pairs, repaired, regressed),
     }

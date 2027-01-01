@@ -48,6 +48,37 @@ def _fail(code):
     raise DerivedError(code)
 
 
+def _own_snapshot(value, memo):
+    """Deep-copy the wire tree, retaining aliases and exact Python types.
+
+    Only exact immutable primitives are shared. Use the regular deep-copy
+    protocol (and the same per-call memo) for the typed census and extensions.
+    A JSON round trip here could silently coerce invalid keys, enums or tuples.
+    """
+    kind = type(value)
+    if value is None or kind in (str, int, float, bool):
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if kind is dict:
+        result = memo[key] = {}
+        for name, child in value.items():
+            if type(name) is not str:
+                name = deepcopy(name, memo)
+            if type(child) is str or child is None or type(child) in (int, bool):
+                result[name] = child
+            else:
+                result[name] = _own_snapshot(child, memo)
+        return result
+    if kind is list:
+        result = memo[key] = []
+        for child in value:
+            result.append(child if type(child) is str else _own_snapshot(child, memo))
+        return result
+    return deepcopy(value, memo)
+
+
 def _seal(value):
     value["sha256"] = digest(value)
     return value
@@ -71,7 +102,10 @@ class QuestionService:
 
         return await call(self, operation, payload, context)
 
-    def __init__(self, admission, context, *, limits=None, history_points=False, history_rebuild=False):
+    def __init__(
+        self, admission, context, *, limits=None, history_points=False, history_rebuild=False,
+        batch_source_proofs=False,
+    ):
         if type(admission) is not ProjectAdmission or type(context) is not QuestionContext:
             _fail("question_trusted_registration_required")
         # Context attributes must match the supported deterministic evaluator;
@@ -86,6 +120,9 @@ class QuestionService:
         )
         if type(history_points) is not bool or type(history_rebuild) is not bool:
             _fail("question_history_option_invalid")
+        if type(batch_source_proofs) is not bool:
+            _fail("question_source_batch_option_invalid")
+        self.batch_source_proofs = batch_source_proofs
         self.history_points = history_points
         self.history_rebuild = history_rebuild
         from .question_history import QuestionHistory
@@ -379,6 +416,29 @@ class QuestionService:
         authority = await self.registry.authority(uow, self.admission.authority_id)
         self.registry.permission(authority, (actor,), (self.admission.purpose,))
 
+    def _source_batch_reader(self, uow, ids):
+        if self.batch_source_proofs and 1 < len(ids) <= MAX_INPUTS:
+            reader = getattr(uow, "derived_project_source_proofs", None)
+            if callable(reader):
+                return reader
+        return None
+
+    async def _source_batch(self, reader, ids):
+        """Never share proofs across guards, even inside a locked transaction."""
+        rows = await reader(self.scope, tuple(ids))
+        if type(rows) is not dict or rows.keys() != set(ids):
+            _fail("invalid_project_source_batch")
+        for source_id, row in rows.items():
+            if row is not None and (
+                type(row) is not dict or row.get("source_event_id") != source_id
+                or set(row) != {
+                    "source_event_id", "source_sha256", "document_id", "revision",
+                    "document_head_generation", "document_head_event_id", "document_head_sha256",
+                }
+            ):
+                _fail("invalid_project_source_batch")
+        return rows
+
     async def _proof(self, uow, definition, *, at, shared=None):
         """Complete indexed metadata and original processing ACL, before any bodies."""
         from ..operations.refresh_demand import observed_clock
@@ -419,9 +479,14 @@ class QuestionService:
             if not set(spec["readers"]) <= set(grant["readers"]):
                 _fail("project_processing_denied")
         sources = []
+        reader = self._source_batch_reader(uow, ids)
+        batch = await self._source_batch(reader, ids) if reader else None
         for source_id in ids:
             self.input_work.source_proof_reads += 1
-            source = await uow.derived_project_source_proof(self.scope, source_id)
+            source = (
+                batch[source_id] if batch is not None
+                else await uow.derived_project_source_proof(self.scope, source_id)
+            )
             if source is None:
                 _fail("project_source_unavailable")
             grant = grants[source_id]
@@ -483,6 +548,7 @@ class QuestionService:
         validated = {s["source_event_id"]: s for s in last_proof["sources"]} if last_proof else {}
         self.input_work.authorization_checks += 1
         grants = await self.admission._grants(uow, originals, instant(self.clock()))
+        reader = self._source_batch_reader(uow, originals)
         for source_id, original in originals.items():
             if not set(definition["spec"]["readers"]) <= set(grants[source_id]["readers"]):
                 _fail("project_processing_denied")
@@ -503,10 +569,19 @@ class QuestionService:
                         prior.pop("authority_version", None)
                     if digest(prior) != previous["grant_sha256"]:
                         _fail("question_grant_changed")
-            self.input_work.source_proof_reads += 1
-            current = await uow.derived_project_source_proof(self.scope, source_id)
-            if current is None or any(current[k] != original.get(k) for k in current):
-                _fail("question_original_generation_changed")
+            if reader is None:
+                self.input_work.source_proof_reads += 1
+                current = await uow.derived_project_source_proof(self.scope, source_id)
+                if current is None or any(current[k] != original.get(k) for k in current):
+                    _fail("question_original_generation_changed")
+        if reader is not None:
+            # All grants and their continuity must pass before the batch read.
+            batch = await self._source_batch(reader, originals)
+            self.input_work.source_proof_reads += len(originals)
+            for source_id, original in originals.items():
+                current = batch[source_id]
+                if current is None or any(current[k] != original.get(k) for k in current):
+                    _fail("question_original_generation_changed")
         authority = await self.registry.authority(uow, self.admission.authority_id)
         boundaries = [
             datetime.fromisoformat(g["expires_at"]) for g in grants.values() if g.get("expires_at")
@@ -526,17 +601,6 @@ class QuestionService:
             _fail("question_registration_changed")
         return min(boundaries).isoformat() if boundaries else None
 
-    async def _cached_body(self, uow, kind, key, *, guard):
-        """Every cached body crosses its own current-control boundary.
-
-        A prior successful guard cannot authorize another body after an awaited
-        read advances the clock or changes host context/registration.
-        """
-        await guard()
-        body = await uow.derived_get(self.scope, kind, key)
-        await guard()
-        return body
-
     async def _baseline(self, uow, definition, proof, *, expected_head=None):
         header = (
             await uow.derived_get(self.scope, "question_head", definition["facet_id"])
@@ -554,6 +618,12 @@ class QuestionService:
         if not header:
             return empty
         _checked(header, "question-head-proof/1")
+
+        async def guard():
+            return await self._generation_guard(
+                uow, definition, header.get("generation_proof"), last_proof=header["proof"]
+            )
+
         try:
             now = instant(self.clock())
             expired = now >= datetime.fromisoformat(header["next_transition_at"])
@@ -565,25 +635,21 @@ class QuestionService:
                 check_time(header, now)
             if header["proof"]["authority_sha256"] != proof["authority_sha256"]:
                 return empty
-            generation_until = await self._generation_guard(
-                uow, definition, header.get("generation_proof"), last_proof=header["proof"]
-            )
+            generation_until = await guard()
         except DerivedError:
             # Independent full generation may still use the current authorized
             # census. Do not load old body/state to discover that it is unsafe.
             return empty
 
-        async def guard():
-            return await self._generation_guard(
-                uow, definition, header["generation_proof"], last_proof=header["proof"]
-            )
-
-        content = await self._cached_body(
-            uow, "question_content", header["head"]["content_revision_id"], guard=guard
+        # The successful continuity guard above also authorizes the first
+        # read. Between consecutive awaits a single fresh guard protects both
+        # boundaries. Never carry that decision across another body read.
+        content = await uow.derived_get(
+            self.scope, "question_content", header["head"]["content_revision_id"]
         )
-        state = await self._cached_body(
-            uow, "question_delta_state", definition["facet_id"], guard=guard
-        )
+        await guard()
+        state = await uow.derived_get(self.scope, "question_delta_state", definition["facet_id"])
+        await guard()
         if digest(content) != header["content_sha256"]:
             _fail("question_content_changed")
         if state is not None and digest(state) != header.get("delta_state_sha256"):
@@ -937,8 +1003,21 @@ class QuestionService:
         return frozen
 
     def prepare(self, snapshot):
-        snapshot = deepcopy(snapshot)
-        return materialize(self.admission.contract, snapshot)
+        # The strict wire decoder itself takes ownership of every nested
+        # content field. Decode it once instead of cloning it and then decoding.
+        prior = snapshot.get("previous_content")
+        if type(prior) is dict and snapshot.get("generation_safe") and snapshot.get("delta_state"):
+            try:
+                previous = QuestionContent.from_payload(prior)
+            except (ValueError, OverflowError):
+                # Full fallback can legitimately ignore an undecodable baseline.
+                # If needed, materialize will decode it again and propagate errors.
+                pass
+            else:
+                owned = _own_snapshot({**snapshot, "previous_content": None}, {})
+                owned["previous_content"] = previous.payload()
+                return materialize(self.admission.contract, owned, _previous=previous)
+        return materialize(self.admission.contract, _own_snapshot(snapshot, {}))
 
     async def publish(self, task, snapshot, prepared):
         task, snapshot, prepared = deepcopy((task, snapshot, prepared))
@@ -1022,11 +1101,19 @@ class QuestionService:
             _fail("question_content_capacity")
         if len(await uow.derived_records(self.scope, "question_certificate")) >= 4096:
             _fail("question_certificate_capacity")
+        # Use only the strictly decoded, independently validated projections
+        # in this publication. Seal them before passing either to the backend.
+        body = content.payload()
+        proof_body = certificate.payload()
+        content_id = content.id
+        certificate_id = certificate._wire_id(proof_body)
+        content_sha256 = digest(body)
+        certificate_sha256 = digest(proof_body)
         head = QuestionHead(
             content.instance.id,
             self.scope,
-            content.id,
-            certificate.id,
+            content_id,
+            certificate_id,
             content.instance.definition.semantic_fingerprint,
             content.instance.definition.generation,
             epoch,
@@ -1056,8 +1143,8 @@ class QuestionService:
             )
         edges.update(("support", ref.kind + ":" + ref.id) for ref in certificate.support)
         for kind, key, value in (
-            ("question_content", content.id, content.payload()),
-            ("question_certificate", certificate.id, certificate.payload()),
+            ("question_content", content_id, body),
+            ("question_certificate", certificate_id, proof_body),
         ):
             if kind != "question_content" or not prepared["reused"]:
                 await uow.derived_put(self.scope, kind, key, value)
@@ -1069,8 +1156,8 @@ class QuestionService:
                 head=head.payload(),
                 proof=proof,
                 unit=job["unit"],
-                content_sha256=digest(content.payload()),
-                certificate_sha256=digest(certificate.payload()),
+                content_sha256=content_sha256,
+                certificate_sha256=certificate_sha256,
                 generation_manifest_sha256=content.generation_manifest_digest,
                 generation_manifest=content.generation_manifest.payload(),
                 generation_proof=prepared["generation_proof"],
@@ -1094,18 +1181,18 @@ class QuestionService:
         await uow.derived_put(self.scope, "definition", definition["facet_id"], definition)
         outcome = "noop" if prepared["reused"] else "applied"
         token = "derived-commit:" + digest(
-            [self.scope.partition_key(), job["unit"], content.id, outcome]
+            [self.scope.partition_key(), job["unit"], content_id, outcome]
         )
         job.update(
             status="completed",
             outcome=outcome,
             no_outputs=False,
-            revision_id=content.id,
+            revision_id=content_id,
             commit_token=token,
             completed_at=now.isoformat(),
-            certificate_revision_id=certificate.id,
-            certificate_sha256=digest(certificate.payload()),
-            content_sha256=digest(content.payload()),
+            certificate_revision_id=certificate_id,
+            certificate_sha256=certificate_sha256,
+            content_sha256=content_sha256,
         )
         await uow.derived_put(self.scope, "job", job["id"], job)
         from ..operations.refresh_demand import publish_coverage
@@ -1157,8 +1244,8 @@ class QuestionService:
         return dict(
             outcome=outcome,
             no_outputs=False,
-            revision_id=content.id,
-            certificate_revision_id=certificate.id,
+            revision_id=content_id,
+            certificate_revision_id=certificate_id,
             commit_token=token,
         )
 
@@ -1236,19 +1323,19 @@ class QuestionService:
         header = await uow.derived_get(self.scope, "question_head", definition["facet_id"])
         if header is None:
             _fail("question_view_unavailable")
-        head = await self._guard(uow, definition, header, actor=actor, shared=shared)
-
-        # No answer body is loaded until complete original-generation and
-        # current-census metadata, source ACL, context and time checks pass.
+        # Keep a fresh guard before and after each protected read. With no
+        # intervening work, the post-content guard is also the pre-certificate
+        # guard. A changed grant, head or clock still stops the second read.
         async def guard():
             return await self._guard(uow, definition, header, actor=actor, shared=shared)
 
-        body = await self._cached_body(
-            uow, "question_content", head.content_revision_id, guard=guard
+        head = await guard()
+        body = await uow.derived_get(self.scope, "question_content", head.content_revision_id)
+        await guard()
+        cert = await uow.derived_get(
+            self.scope, "question_certificate", head.certificate_revision_id
         )
-        cert = await self._cached_body(
-            uow, "question_certificate", head.certificate_revision_id, guard=guard
-        )
+        await guard()
         if digest(body) != header["content_sha256"] or digest(cert) != header["certificate_sha256"]:
             _fail("question_content_changed")
         content, certificate = (
@@ -1278,7 +1365,7 @@ class QuestionService:
         demand = await uow.derived_get(self.scope, "refresh_demand", demand_id)
         result["refresh_status"] = refresh_state((demand or {}).get("status"))
         budget(result, content.instance.definition.max_output_bytes)
-        await self._guard(uow, definition, header, actor=actor, shared=shared)
+        await guard()
         from ..operations.refresh_demand import observed_clock, record_guarded_read
 
         if record_usage:

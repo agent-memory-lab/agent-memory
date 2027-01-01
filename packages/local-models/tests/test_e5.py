@@ -102,3 +102,10 @@ def test_cancellation_holds_cpu_slot_until_worker_finishes(adapter):
 
     asyncio.run(run())
     assert not adapter._active.locked()
+
+
+def test_rendered_counter_does_not_apply_embedding_truncation(adapter):
+    assert adapter.count_rendered_tokens("word " * 600) == 602
+    for invalid in ("", None, "x" * 65537):
+        with pytest.raises(ValueError):
+            adapter.count_rendered_tokens(invalid)

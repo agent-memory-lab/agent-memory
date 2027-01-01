@@ -8,6 +8,7 @@ The strict v1 wire format is deliberately separate from legacy facet/page receip
 
 import json
 import math
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -73,12 +74,11 @@ def _name(value):
     return value
 
 
+_SHA256 = re.compile("[0-9a-f]{64}")
+
+
 def _sha(value):
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(c not in "0123456789abcdef" for c in value)
-    ):
+    if type(value) is not str or not _SHA256.fullmatch(value):
         _fail("invalid_question_digest")
     return value
 
@@ -686,9 +686,25 @@ class InputReference(_Contract):
         _name(self.revision)
         _sha(self.sha256)
 
+    def payload(self):
+        # These five fields are strictly validated strings. No object graph
+        # or JSON round trip is required to export a fresh mutable mapping.
+        return {
+            "kind": self.kind,
+            "id": self.id,
+            "revision": self.revision,
+            "sha256": self.sha256,
+            "schema": self.schema,
+        }
+
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(payload)
+        # Manifest rows contain no nested values. The constructor enforces
+        # exact str on each field, including schema and the complete digest.
+        _keys(payload, {"kind", "id", "revision", "sha256", "schema"})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        return cls(**payload)
 
 
 @dataclass(frozen=True)
@@ -715,13 +731,27 @@ class InputManifest(_Contract):
             _fail("duplicate_question_input")
         # Ordering is retained: model input order can affect the generated content.
 
+    def payload(self):
+        return {
+            "inputs": [item.payload() for item in self.inputs],
+            "snapshot_token": self.snapshot_token,
+            "algorithm_version": self.algorithm_version,
+            "schema": self.schema,
+        }
+
     @property
     def fingerprint(self):
         return digest(self.payload())
 
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(payload, inputs=_sequence(InputReference.from_payload))
+        _keys(payload, {"schema", "snapshot_token", "algorithm_version", "inputs"})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        return cls(**{
+            **payload,
+            "inputs": _sequence(InputReference.from_payload)(payload["inputs"]),
+        })
 
 
 @dataclass(frozen=True)
@@ -836,6 +866,53 @@ class TimeCoverage(_Contract):
 
 
 @dataclass(frozen=True)
+class _WireStructure:
+    """Trigger stricter validation for a JSON structure entering from the wire."""
+
+    raw: dict
+
+
+def _freeze_wire(value, depth=0, names=None):
+    """Validate, own and project once. The mutable projection never escapes."""
+    if names is None:
+        # Repeated row/qualification keys need NFC checks only once per decode.
+        names = set()
+    if depth > 16:
+        _fail("question_value_capacity")
+    kind = type(value)
+    if kind is dict:
+        if len(value) > 512:
+            _fail("question_value_capacity")
+        frozen, wire = {}, {}
+        if any(type(key) is not str for key in value):
+            _fail("invalid_question_json_type")
+        for key in sorted(value):
+            if key not in names:
+                names.add(_name(key))
+            frozen[key], wire[key] = _freeze_wire(value[key], depth + 1, names)
+        return MappingProxyType(frozen), wire
+    if kind is list:
+        if len(value) > 4096:
+            _fail("question_value_capacity")
+        items, wire = [], []
+        for child in value:
+            item, projected = _freeze_wire(child, depth + 1, names)
+            items.append(item)
+            wire.append(projected)
+        return tuple(items), wire
+    if value is None or kind is bool:
+        return value, value
+    if kind is str and value.isascii() and len(value) <= 65536:
+        return value, value
+    if kind not in (str, int, float):
+        _fail("invalid_question_json_type")
+    if kind is float and not math.isfinite(value):
+        _fail("invalid_question_json_type")
+    scalar = _freeze(value, depth)
+    return scalar, scalar
+
+
+@dataclass(frozen=True)
 class QuestionContent(_Contract):
     instance: QuestionInstance
     answer_status: AnswerStatus
@@ -860,7 +937,15 @@ class QuestionContent(_Contract):
         if self.model_version is not None:
             _name(self.model_version)
         _set(self, "value", _validate(self.value, self.instance.definition.output_schema))
-        _set(self, "structure", _object(self.structure))
+        from_wire = type(self.structure) is _WireStructure
+        if from_wire:
+            if type(self.structure.raw) is not dict:
+                _fail("invalid_question_object")
+            frozen, projection = _freeze_wire(self.structure.raw)
+            _set(self, "structure", frozen)
+        else:
+            _set(self, "structure", _object(self.structure))
+            projection = to_jsonable(self.structure)
         if self.answer_status == AnswerStatus.RESOLVED and not set(
             self.instance.definition.required_fields
         ) <= set(self.value):
@@ -868,17 +953,31 @@ class QuestionContent(_Contract):
         if len(self.generation_manifest.inputs) > self.instance.definition.max_dependencies:
             _fail("question_dependency_capacity")
         # Count the actual materialized value and structure, not only visible text.
-        if (
-            len(
-                json.dumps(
-                    to_jsonable({"value": self.value, "structure": self.structure}),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode()
-            )
-            > self.instance.definition.max_output_bytes
-        ):
+        projection = {"value": to_jsonable(self.value), "structure": projection}
+        encoded = json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode()
+        if len(encoded) > self.instance.definition.max_output_bytes:
             _fail("question_output_capacity")
+        # _object recursively owns and freezes this tree. Bind its digest to this
+        # instance only. The wire format contains neither the binding nor a cache.
+        _set(self, "_structure_binding", (self.structure, digest(projection["structure"])))
+        if from_wire:
+            _set(self, "_wire_binding", (self.value, self.structure, encoded))
+
+    def payload(self):
+        bound = getattr(self, "_wire_binding", None)
+        if not bound or self.value is not bound[0] or self.structure is not bound[1]:
+            return super().payload()
+        projection = json.loads(bound[2])
+        return {
+            "instance": self.instance.payload(),
+            "answer_status": self.answer_status.value,
+            "value": projection["value"],
+            "structure": projection["structure"],
+            "renderer_version": self.renderer_version,
+            "model_version": self.model_version,
+            "generation_manifest": self.generation_manifest.payload(),
+            "schema": self.schema,
+        }
 
     @property
     def value_digest(self):
@@ -886,7 +985,10 @@ class QuestionContent(_Contract):
 
     @property
     def structure_digest(self):
-        return digest(to_jsonable(self.structure))
+        frozen, fingerprint = self._structure_binding
+        if self.structure is not frozen:
+            return digest(to_jsonable(self.structure))
+        return fingerprint
 
     @property
     def generation_manifest_digest(self):
@@ -908,12 +1010,21 @@ class QuestionContent(_Contract):
 
     @classmethod
     def from_payload(cls, payload):
-        return cls._parse(
-            payload,
-            instance=QuestionInstance.from_payload,
-            answer_status=_parse_enum(AnswerStatus),
-            generation_manifest=InputManifest.from_payload,
-        )
+        _keys(payload, {field.name for field in fields(cls)})
+        if any(type(key) is not str for key in payload):
+            _fail("invalid_question_json_type")
+        # The instance, manifest and structure have strict decoders below.
+        # Avoid rescanning every reference as generic JSON here as well.
+        for key, value in payload.items():
+            if key not in {"instance", "generation_manifest", "structure"}:
+                _wire_shape(value, 1)
+        return cls(**{
+            **payload,
+            "instance": QuestionInstance.from_payload(payload["instance"]),
+            "answer_status": _parse_enum(AnswerStatus)(payload["answer_status"]),
+            "generation_manifest": InputManifest.from_payload(payload["generation_manifest"]),
+            "structure": _WireStructure(payload["structure"]),
+        })
 
 
 @dataclass(frozen=True)
@@ -967,10 +1078,12 @@ class QuestionCertificate(_Contract):
             or any(type(item) is not InputReference for item in self.support)
         ):
             _fail("invalid_question_support")
-        keys = [digest(item.payload()) for item in self.support]
-        if len(set(keys)) != len(keys) or not set(keys) <= {
-            digest(item.payload()) for item in self.validation_manifest.inputs
-        }:
+        # Both sides contain only exact, immutable InputReference instances.
+        # Compare all five fields, not just the three-part input identity.
+        checked = set(self.support)
+        if len(checked) != len(self.support) or not checked.issubset(
+            self.validation_manifest.inputs
+        ):
             _fail("question_support_not_validated")
         _integer(self.safety_epoch)
         _name(self.validation_algorithm_version)
@@ -1015,9 +1128,13 @@ class QuestionCertificate(_Contract):
             )
         )
 
+    @staticmethod
+    def _wire_id(payload):
+        return "question-certificate:" + digest(payload)
+
     @property
     def id(self):
-        return "question-certificate:" + digest(self.payload())
+        return self._wire_id(self.payload())
 
     @classmethod
     def from_payload(cls, payload):

@@ -54,6 +54,11 @@ class GovernedRecallTrace:
     pair_rerank: PairRerankTrace | None = None
 
 
+def validate_candidate_token_budget(value: int | None) -> None:
+    if value is not None and (type(value) is not int or not 64 <= value <= 2**31 - 1):
+        raise ValueError("candidate_token_budget must be an integer between 64 and 2**31-1")
+
+
 class GovernedRecallPipeline:
     """One bounded retrieval wave followed by mandatory final policy checks."""
 
@@ -69,7 +74,9 @@ class GovernedRecallPipeline:
         policy_version: str = "governed-recall-v1",
         pair_reranker: CompactPairReranker | None = None,
         joint_focus: JointFocus | None = None,
+        candidate_token_budget: int | None = None,
     ) -> None:
+        validate_candidate_token_budget(candidate_token_budget)
         if not isinstance(plugins, Sequence) or isinstance(plugins, (str, bytes)) or not plugins:
             raise ValueError("plugins must contain at least one loaded retriever")
         if not isinstance(policy_version, str) or not policy_version.strip():
@@ -86,6 +93,7 @@ class GovernedRecallPipeline:
             raise TypeError("pair_reranker must be a CompactPairReranker")
         self._pair_reranker = pair_reranker
         self._joint_focus = joint_focus
+        self._candidate_token_budget = candidate_token_budget
         self._last_trace: GovernedRecallTrace | None = None
 
     @property
@@ -107,11 +115,16 @@ class GovernedRecallPipeline:
         capacity = self._orchestrator.candidate_capacity
         if capacity < len(self._plugins):
             raise ValueError("candidate capacity must cover each loaded retriever")
-        candidate_limit = min(100, capacity // len(self._plugins), max(16, query.limit * 4))
-        parallel = await self._orchestrator.retrieve(
-            replace(query, limit=candidate_limit),
-            self._plugins,
-        )
+        if self._candidate_token_budget is None:
+            candidate_limit = min(100, capacity // len(self._plugins), max(16, query.limit * 4))
+            candidate_query = replace(query, limit=candidate_limit)
+        else:
+            # The host fixes the candidate-read hint; the original query still
+            # controls final packing. Per-plugin quotas/deadlines remain intact.
+            candidate_limit = min(100, capacity // len(self._plugins))
+            candidate_query = replace(query, limit=candidate_limit,
+                                      token_budget=self._candidate_token_budget)
+        parallel = await self._orchestrator.retrieve(candidate_query, self._plugins)
         fused = parallel.fusion.candidates
         guarded = await self._resolve_guard(query.scope, fused)
         packing_candidates = guarded.accepted
@@ -203,6 +216,12 @@ class GovernedRecallPipeline:
                 "diversity_selected": trace.diversity.selected_count,
             }
         )
+        if self._candidate_token_budget is not None:
+            metadata["candidate_token_budget"] = self._candidate_token_budget
+            metadata["effective_candidate_limits"] = {
+                plugin.manifest.name: min(candidate_limit, plugin.context.resource_limits.max_candidates)
+                for plugin in self._plugins
+            }
         if rank_trace is not None:
             metadata["pair_rerank"] = asdict(rank_trace)
         return replace(packed.bundle, retrieval_metadata=metadata)

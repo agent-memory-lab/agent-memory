@@ -221,6 +221,47 @@ class ReaderAssessment:
 
 
 @dataclass(frozen=True, slots=True)
+class PremiseDisposition:
+    """One review hypothesis over a host-owned requirement, not a proof."""
+
+    requirement_id: str
+    state: str
+    evidence_keys: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        EvidenceUse(self.requirement_id, self.evidence_keys)
+        if (type(self.state) is not str
+                or self.state not in ("supported", "missing", "conflict", "refuted", "unknown")):
+            raise ValueError("invalid_premise_state")
+        if bool(self.evidence_keys) != (self.state in ("supported", "conflict", "refuted")):
+            raise ValueError("invalid_premise_witnesses")
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseReview:
+    """Independent adapter review; digest binds the exact review request."""
+
+    input_sha256: str
+    dispositions: tuple[PremiseDisposition, ...]
+    model_calls: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def __post_init__(self):
+        if (type(self.input_sha256) is not str or len(self.input_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in self.input_sha256)):
+            raise ValueError("invalid_premise_review_digest")
+        bounded_tuple(self.dispositions, PremiseDisposition, 16, "premise_dispositions")
+        if len({d.requirement_id for d in self.dispositions}) != len(self.dispositions):
+            raise ValueError("duplicate_premise_disposition")
+        if type(self.model_calls) is not int or not 0 <= self.model_calls <= 1:
+            raise ValueError("invalid_premise_review_usage")
+        validate_usage(self.input_tokens, self.output_tokens)
+        if self.model_calls == 0 and (self.input_tokens or self.output_tokens):
+            raise ValueError("inconsistent_premise_review_usage")
+
+
+@dataclass(frozen=True, slots=True)
 class ResearchPlan:
     gaps: tuple[EvidenceGap, ...]
     model_calls: int = 0

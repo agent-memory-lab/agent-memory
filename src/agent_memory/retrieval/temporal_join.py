@@ -7,7 +7,8 @@ complete retrieval, or prove semantic entailment. Reuse the existing research
 loop and its input/final guards. No storage or model transport is added.
 """
 
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from hashlib import sha256
 
@@ -120,8 +121,60 @@ def compile_day_join(query, first, second, *, operation="elapsed_days", actor="h
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedLocalDay:
+    """Host-reviewed local calendar day for one record and its source reference.
+
+    The host must independently establish the speaker's reference date. Neither
+    the model nor the storage timestamp is an authority for this annotation.
+    """
+
+    evidence_key: str
+    local_day: str
+    source: str
+
+    def __post_init__(self):
+        _sha(self.evidence_key, "evidence_key")
+        _day(self.local_day)
+        bounded_text(self.source, "local_day_source", 256)
+
+
+def _relative_day(phrase, anchor, key):
+    if type(anchor) is not ReviewedLocalDay or anchor.evidence_key != key:
+        raise ValueError("reviewed_local_day_required")
+    bounded_text(phrase, "relative_day_phrase", 64)
+    days = {"today": 0, "今天": 0, "yesterday": 1, "昨天": 1}.get(phrase.lower())
+    if days is None:
+        match = re.fullmatch(r"([1-9][0-9]{0,6})(?: (days?) ago| ?天前)", phrase, re.I | re.A)
+        if not match:
+            raise ValueError("unsupported_relative_day")
+        days = int(match[1])
+        if match[2] and (match[2].lower() == "day") != (days == 1):
+            raise ValueError("invalid_relative_day_count")
+    # Ordinal arithmetic checks the lower calendar bound without datetime rollover.
+    return date.fromordinal(_day(anchor.local_day).toordinal() - days).isoformat()
+
+
+def _relative_span(text, offset, phrase):
+    end = offset + len(phrase)
+    if text[offset:end] != phrase:
+        return False
+    before = text[max(0, offset - 48):offset]
+    # Never bind the tail of a larger number, decimal or range.
+    if phrase[0].isdigit() and re.search(r"(?:\d|\d,|[./]|[+−–-]\s*)\Z", before):
+        return False
+    if phrase.isascii():
+        if re.search(r"\w\Z", before, re.A) or re.match(r"\w", text[end:end + 1], re.A):
+            return False
+        if phrase.lower() == "yesterday" and re.search(
+            r"\bday\s+before\s+\Z", before, re.I
+        ):
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
 class DateWitness:
-    """Trusted host annotation bound to an exact ISO date span in one record.
+    """Trusted host annotation bound to an exact date span in one record.
 
     This binding does not itself show that the date describes the selected
     event. A trusted host must establish entity, event and valid-time semantics,
@@ -138,6 +191,8 @@ class DateWitness:
     text_sha256: str
     offset: int
     day: str
+    phrase: str | None = None
+    anchor: ReviewedLocalDay | None = None
 
     def __post_init__(self):
         for name in ("contract_fingerprint", "evidence_key", "text_sha256"):
@@ -149,6 +204,8 @@ class DateWitness:
         if type(self.offset) is not int or self.offset < 0:
             raise ValueError("invalid_date_offset")
         _day(self.day)
+        if (self.phrase is None) != (self.anchor is None):
+            raise ValueError("incomplete_relative_day_witness")
 
     @classmethod
     def bind(cls, plan, requirement_id, record, *, offset, day):
@@ -161,6 +218,17 @@ class DateWitness:
         return cls(plan.contract.fingerprint, requirement_id, operand.entity_id,
                    operand.event_id, record.key, record.source_id,
                    record.source_revision, record.text_sha256, offset, day)
+
+    @classmethod
+    def bind_relative(cls, plan, requirement_id, record, *, offset, phrase, anchor):
+        """Resolve a host-selected exact phrase, never a model-proposed date."""
+        if type(record) is not EvidenceRecord or type(record.text) is not str:
+            raise ValueError("typed_plan_and_record_required")
+        day = _relative_day(phrase, anchor, record.key)
+        bound = cls.bind(plan, requirement_id, record, offset=offset, day=day)
+        if not _relative_span(record.text, offset, phrase):
+            raise ValueError("relative_date_span_mismatch")
+        return replace(bound, phrase=phrase, anchor=anchor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +262,7 @@ def assess_day_join(plan, contract, records, witnesses):
     operands = dict(plan.operands)
     by_key = {r.key: r for r in records}
     dates = {rid: set() for rid in operands}
+    local_days = {}
     keys = set()
     for w in witnesses:
         operand = operands.get(w.requirement_id)
@@ -206,11 +275,21 @@ def assess_day_join(plan, contract, records, witnesses):
             return _stop("invalid", "witness_binding_mismatch")
         if sha256(record.text.encode()).hexdigest() != record.text_sha256:
             return _stop("invalid", "record_content_digest_mismatch")
-        start, end = w.offset, w.offset + len(w.day)
-        if (end > len(record.text) or record.text[start:end] != w.day
-                or (start and record.text[start - 1].isdigit())
-                or (end < len(record.text) and record.text[end].isdigit())):
-            return _stop("invalid", "date_span_mismatch")
+        if w.phrase is not None:
+            try:
+                day = _relative_day(w.phrase, w.anchor, record.key)
+            except ValueError:
+                return _stop("invalid", "invalid_relative_day")
+            if day != w.day or not _relative_span(record.text, w.offset, w.phrase):
+                return _stop("invalid", "relative_date_span_mismatch")
+            if local_days.setdefault(record.key, w.anchor.local_day) != w.anchor.local_day:
+                return _stop("conflict", "conflicting_local_days")
+        else:
+            start, end = w.offset, w.offset + len(w.day)
+            if (end > len(record.text) or record.text[start:end] != w.day
+                    or (start and record.text[start - 1].isdigit())
+                    or (end < len(record.text) and record.text[end].isdigit())):
+                return _stop("invalid", "date_span_mismatch")
         dates[w.requirement_id].add(_day(w.day))
         keys.add(w.evidence_key)
     if any(len(values) > 1 for values in dates.values()):

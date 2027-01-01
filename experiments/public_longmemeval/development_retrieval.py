@@ -178,13 +178,14 @@ def bm25_arm(question, windows):
             "retrieval_seconds": perf_counter() - started}
 
 
-async def native_arm(question, windows, database):
+async def native_arm(question, windows, database, *, packing_version="v2"):
     from agent_memory.composition import build_local_kernel
     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
     from agent_memory.retrieval.packing import token_estimate
     from .reader_context import core_reader_context
     scope = MemoryScope("public-development-retrieval", session_id="one-case")
-    kernel = build_local_kernel(database, require_delivery_guard=True)
+    kernel = build_local_kernel(database, require_delivery_guard=True,
+                                packing_version=packing_version)
     source_map = {}
     started = perf_counter()
     try:

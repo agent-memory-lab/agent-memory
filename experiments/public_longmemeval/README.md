@@ -9,9 +9,13 @@ answers, saved live results or private account history are included.
 
 ## Offline checks (Python 3.13+)
 
-The HTTPS CLI defaults to source-bound extraction. It asks for a verbatim quotation
-and an assertion modality for each candidate. Use `--no-source-bound-claims` to
-reproduce a legacy extraction run. With the default packer, the v3/v4 structured
+The HTTPS CLI defaults to source-bound extraction (`quoted-claim-literal/3`).
+The extractor requires an asserted quotation and a value copied from that quotation.
+Literal presence alone cannot establish who asserted a fact, its polarity, or its validity period.
+The protocol records `extraction_version`. Results separate proposed, above-threshold,
+accepted and persisted counts, with rejection totals by reason under `extraction_rejections`.
+Use `--no-source-bound-claims` for unquoted `trajectory-claims-v1`. To replay the earlier
+quoted protocol, use its original commit. With the default packer, the v3/v4 structured
 reader includes dated current claims and their source IDs in the same eight-record
 budget. Reader v2 retains its original text-only format.
 
