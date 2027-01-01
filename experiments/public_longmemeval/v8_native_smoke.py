@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import sys
+import subprocess
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -104,6 +105,29 @@ def verifier_wire_schema():
     }
 
 
+class NativeCallGate:
+    """A cancelled await is not proof that the native worker has stopped."""
+    def __init__(self):
+        self.poisoned = False
+        self.pending = None
+
+    def assert_idle(self):
+        require(not self.poisoned and (self.pending is None or self.pending.done()))
+
+    async def run(self, fn):
+        self.assert_idle()
+        self.pending = asyncio.create_task(asyncio.to_thread(fn))
+        try:
+            return await asyncio.shield(self.pending)
+        except asyncio.CancelledError:
+            # Never reset, tokenize or generate on this context again. The
+            # isolated child exits after its worker finishes or is killed.
+            self.poisoned = True
+            self.pending.add_done_callback(
+                lambda task: task.exception() if not task.cancelled() else None)
+            raise
+
+
 async def case(model, memory, fact, question, expected, *, verifier_grammar=None,
                diagnostic=False, both_sources=True):
     implicit = isinstance(fact, tuple)
@@ -118,8 +142,10 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
     cache, meter, receipts = {}, Counter(), []
     tags, packets = {}, {}
     arm = "direct"
+    gate = NativeCallGate()
 
     def encode(prompt):
+        gate.assert_idle()
         require("<|" not in prompt)
         system, body = prompt.split("INPUT_JSON=", 1)
         rendered = (f"<|im_start|>system\n{system}INPUT_JSON=<|im_end|>\n<|im_start|>user\n{body}"
@@ -158,15 +184,26 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
         require(meter["calls"] < (4 if implicit else 2))
         meter["calls"] += 1
         start = monotonic()
-        model.reset()
         options = {}
         if stage == "verify" and verifier_grammar is not None:
             options["grammar"] = verifier_grammar
             meter["reviewed_verify_grammar_calls"] += 1
-        result = await asyncio.to_thread(
-            model.create_completion, prompt=ids, max_tokens=allowance.max_output_tokens,
-            temperature=0, top_p=1.0, seed=20261225, **options,
-        )
+        def complete():
+            model.reset()
+            return model.create_completion(
+                prompt=ids, max_tokens=allowance.max_output_tokens,
+                temperature=0, top_p=1.0, seed=20261225, **options)
+        if diagnostic:
+            print("CHALLENGE_STAGE", json.dumps(dict(arm=arm, stage=stage,
+                  status="started", input_tokens=len(ids), remaining_ms=allowance.remaining_ms)),
+                  flush=True)
+        try:
+            result = await gate.run(complete)
+        except asyncio.CancelledError:
+            if diagnostic:
+                print("CHALLENGE_STAGE", json.dumps(dict(arm=arm, stage=stage,
+                      status="cancelled_context_poisoned")), flush=True)
+            raise
         used, item = result["usage"], result["choices"][0]
         inp, out = used["prompt_tokens"], used["completion_tokens"]
         require(inp == len(ids) and 0 < out <= allowance.max_output_tokens)
@@ -235,6 +272,7 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
         meter[name + "_unknown_usage"] = result.unknown_model_usage_calls
         meter[name + "_answered"] = int(result.status == "answered")
         meter[name + "_callback_failed"] = int(result.reason == "callback_failed")
+        meter[name + "_deadline_exceeded"] = int(result.reason == "deadline_exceeded")
         if expected is None:
             meter[name + "_unsupported_answer"] = int(result.answer is not None)
             # Runtime errors are not successful abstentions.
@@ -301,9 +339,80 @@ async def challenge(model):
                                              formal_gate=False), sort_keys=True), flush=True)
     require(totals["execution_error"] == 0)
 
+async def challenge_child(path, name):
+    from llama_cpp import LlamaGrammar
+    spec, = (entry for entry in CHALLENGE if entry[0] == name)
+    _, facts, question, expected, both, should_plan = spec
+    model = load(path, implicit=True)
+    grammar = LlamaGrammar.from_json_schema(json.dumps(verifier_wire_schema()), verbose=False)
+    try:
+        with TemporaryDirectory() as root:
+            async with AgentMemory.local(Path(root) / "case.sqlite") as memory:
+                row = await case(model, memory, facts, question, expected,
+                                 verifier_grammar=grammar, diagnostic=True, both_sources=both)
+        row["plan_expected_match"] = int(
+            row["validated_plan_size"] >= 2 if should_plan else row["validated_plan_size"] == 0)
+        for arm in ("direct", "reviewed"):
+            row[arm + "_strict_correct"] = (
+                row[arm + "_refusal"] if expected is None else
+                row[arm + "_exact_with_both_keys"] if both else row[arm + "_exact"])
+        row["usage_incomplete"] = int(bool(row["direct_unknown_usage"] or row["reviewed_unknown_usage"]))
+    except Exception as exc:
+        # A failed runtime case is never credited as an abstention.
+        row = Counter(execution_error=1, usage_incomplete=1)
+        print("CHALLENGE_STAGE", json.dumps(dict(status="python_exception",
+              exception_type=type(exc).__name__)), flush=True)
+    print("CHALLENGE_CASE", json.dumps(dict(row, name=name), sort_keys=True), flush=True)
+    require(not row["execution_error"] and not row["usage_incomplete"])
+
+
+def challenge_isolated(path):
+    # The first two cases already produced results in the failed historical
+    # run. Diagnose only the crashed case and the two unexecuted cases.
+    # This subset must not be presented as a fresh five-case paired result.
+    names = ("counterevidence", "missing_operand", "atomic")
+    totals = Counter()
+    for name in names:
+        cmd = [sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
+               else "experiments.public_longmemeval.v8_native_smoke",
+               str(path), "--challenge-child", name]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=720, check=False)
+            raw, code = proc.stdout, proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            raw, code = exc.stdout or b"", 124
+        rows = []
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("CHALLENGE_STAGE "):
+                print("ISOLATED_STAGE", name, line, flush=True)
+            elif line.startswith("CHALLENGE_CASE "):
+                rows.append(json.loads(line.removeprefix("CHALLENGE_CASE ")))
+        if len(rows) == 1 and rows[0].pop("name", None) == name:
+            row = Counter(rows[0])
+        else:
+            row = Counter(execution_error=1, usage_incomplete=1)
+        if code != 0:
+            row["execution_error"] = 1
+            row["usage_incomplete"] = 1
+            # A process failure cannot be reported as a successful answer.
+            row["direct_strict_correct"] = row["reviewed_strict_correct"] = 0
+        totals.update(row)
+        print("ISOLATED_CASE", json.dumps(dict(row, name=name, process_returncode=code),
+                                          sort_keys=True), flush=True)
+    print("ISOLATED_TOTAL", json.dumps(dict(totals, cases=len(names), formal_gate=False,
+                                         historical_run=53169968895), sort_keys=True), flush=True)
+    require(not totals["execution_error"] and not totals["usage_incomplete"])
+
 
 if __name__ == "__main__":
     flags = sys.argv[2:]
+    if flags == ["--challenge-isolated"]:
+        challenge_isolated(Path(sys.argv[1]))
+        sys.exit(0)
+    if len(flags) == 2 and flags[0] == "--challenge-child":
+        asyncio.run(challenge_child(Path(sys.argv[1]), flags[1]))
+        sys.exit(0)
     if flags == ["--challenge"]:
         asyncio.run(challenge(load(Path(sys.argv[1]), implicit=True)))
         sys.exit(0)

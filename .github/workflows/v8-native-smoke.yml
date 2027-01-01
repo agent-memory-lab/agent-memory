@@ -1,4 +1,4 @@
-name: V8 native premise challenge with contrasted question planner
+name: V8 native premise challenge crash isolation
 on:
   push:
     branches: [codex/v8-r12-premise-challenge-0102]
@@ -15,7 +15,7 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
       github.run_attempt == 1 && github.event.forced == false &&
-      github.event.before == 'b49e2af7b724cd086ce28a273128bf16890fc2e0'
+      github.event.before == '54cdd63861031f72960d424d086af7552d7fec84'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -47,7 +47,7 @@ jobs:
           curl -fsSL --retry 1 --max-time 900 --max-filesize 5700000000 "$url" -o "$RUNNER_TEMP/native.gguf"
           echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $RUNNER_TEMP/native.gguf" | sha256sum -c -
       - name: Run isolated synthetic QA once and print counters only
-        timeout-minutes: 24
+        timeout-minutes: 40
         run: |
           set -euo pipefail
           umask 077
@@ -57,7 +57,7 @@ jobs:
             /usr/bin/env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" OPENBLAS_NUM_THREADS=1 \
             LD_LIBRARY_PATH="$pythonLocation/lib" PYTHONPATH="$GITHUB_WORKSPACE/src" \
             "$(command -v python)" -B -m experiments.public_longmemeval.v8_native_smoke \
-            "$RUNNER_TEMP/native.gguf" --challenge 2>/dev/null
+            "$RUNNER_TEMP/native.gguf" --challenge-isolated 2>/dev/null
       - name: Remove the local Reader
         if: always()
         run: rm -f "$RUNNER_TEMP/native.gguf"
