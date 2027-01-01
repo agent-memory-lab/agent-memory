@@ -42,3 +42,11 @@ PYTHONPATH=src:tests:packages/postgres/src python -m pytest -q -rs tests/test_ar
 一次性标准公开 Linux 检查仅使用固定 Qwen3.5-9B Q4、三道自造题和临时 SQLite。直答和复核共享逐 token 核对过的 Reader 输出，分别记录实际派发与复用。复核最多多一次派发。仅汇总链路及格式表现。结果待 Actions，不能比较强 RAG 或宣称效果领先。
 
 配对工具 `python -m experiments.public_longmemeval.v8_paired_acceptance contract.json rag.json candidate.json --contract-sha256 DIGEST` 读取受信环境导出的脱敏回执。参见同名单测的协议样例。封存数据、模型、模板、裁判、环境、候选策略、对话分组和预算。规划、检索模型、Reader、后置核验均计费。拒绝同输入漂移、漏题、超支和未决裁判。严格正确率含拒答，有据正确率限可答题且同时满足正确、整包及引文支持。按对话配对重采样一万次。工具只给诊断，不能证明裁判校准或调用无遗漏。待私有盲预测留存、独立复核及真实成本核对后，按 50 题开发集同条件比较强原文混合检索重排、固定补查、复答和主动补查，450 题继续隔离。
+
+### 2027-01-01 补齐问题边界和开发集盲诊断
+
+前置代码 ecf72050 在真实 SQLite 上的受控回归复现了两类错误。中文多问加上礼貌前缀、改用顿号或句号时可能退化成单一事实。部分中英文时长问法绕过宿主复算，混合问题也可能仅返回天数。本次保留前缀，补充显式并列和共享问词，拒绝将识别到的时长请求交给自由文本回答。遇到同时要求人物等其他答案的日期问题，要求更完整的显式合同。运行时仍需独立判断每项答案。两个模型同时误信同一引文时，结构检查无法取代语义校准。
+
+同步 903f3a8a 后，本地执行上列完整命令并加入 tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py，363 项通过，20 项需配置 PostgreSQL DSN，另有开发集问题投影与路由三项通过。前置[真实模型链路](https://github.com/agent-memory-lab/agent-memory/actions/runs/53106606713)单列，不沿用为新版本 CI。
+
+开发集一次性预检使用现有官方单文件 SHA、字节数和固定划分。通过 ID 白名单仅解码 50 个开发问题，跳过答案和历史字段。按 1024 和 2048 分组统计前后路由、需求数与空证据输入 UTF-8 字节。结果仅说明规则触发情况，不计作语义分解正确率、实际 Token 数或 QA。默认检索及正式验收保持不变。

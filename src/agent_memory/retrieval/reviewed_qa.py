@@ -12,15 +12,51 @@ from .temporal_join import DayJoinResolver
 
 _WH = re.compile(
     r"\b(?:who|whose|when|where|what|which|why|how)\b|谁|何时|何地|哪里|哪[里个天日种些]|"
-    r"什么|多少|几[点时天次]|为何|如何|是否|有没有", re.I,
+    r"哪$|什么|多少|几[点时天次]|为何|如何|是否|有没有|多久", re.I,
 )
 _BREAK = re.compile(
-    r"(?:[,，;；?？]\s*(?:and\s+|以及|并且)?|\band\s+(?=(?:who|whose|when|where|what|"
+    r"(?:[、。,.，;；?？]\s*(?:and\s+|以及|并且)?|\band\s+(?=(?:who|whose|when|where|what|"
     r"which|why|how)\b)|以及|并且)", re.I,
 )
 _DAY_INTERVAL = re.compile(
-    r"\b(?:how many days|days? (?:apart|between|elapsed))\b|(?:几|多少)天|相隔几日", re.I,
+    r"\b(?:how many (?:calendar )?days|days? (?:apart|between|elapsed|from)|"
+    r"how (?:long|much time)\b.{0,180}\b(?:between|from|after|before|since|until|take))\b|"
+    r"(?:几|多少)(?:个自然)?天|(?:相隔|间隔|历时|经过)(?:几日|多久|多长时间)|"
+    r"从.{1,120}(?:到|至).{1,120}(?:多久|多长时间)", re.I,
 )
+_LIST_JOIN = re.compile(r"[、，,]|以及|和|与")
+_LIST_END = re.compile(r"分别(?:是|为)(?:什么|多少|哪里|哪天|何时)[？?。]?$")
+
+
+def _parts(text, masked):
+    # An explicit parallel list with a shared question word has a different
+    # shape from "who ordered tea and coffee?". Never split quoted list items.
+    tail = _LIST_END.search(masked)
+    if tail:
+        start, parts = 0, []
+        for sep in _LIST_JOIN.finditer(masked, 0, tail.start()):
+            parts.append(text[start:sep.start()].strip())
+            start = sep.end()
+        parts.append(text[start:tail.start()].strip())
+        if len(parts) > 1 and all(parts):
+            return parts
+    # A qualifier or a courtesy prefix does not invalidate later questions.
+    # Preserve these spans in the first request. Keep non-questions with
+    # their preceding clause instead of silently throwing them away.
+    parts, left, start, end = [], 0, 0, 0
+    seen = False
+    for sep in [*_BREAK.finditer(masked), None]:
+        right = sep.start() if sep else len(text)
+        if _WH.search(masked[start:right].strip()):
+            if seen:
+                parts.append(text[left:end].strip())
+                left = start
+            seen = True
+        if sep:
+            start, end = sep.end(), sep.start()
+    if seen:
+        parts.append(text[left:].strip(" ，,、。.;；？?"))
+    return parts
 
 
 def decompose_question(query, *, limits=ResearchLimits()):
@@ -32,20 +68,15 @@ def decompose_question(query, *, limits=ResearchLimits()):
     if type(query) is not MemoryQuery or len(query.text) > 4096:
         raise ValueError("bounded_memory_query_required")
     masked = _mask_nested(query.text)
+    parts = _parts(query.text, masked)
     if _DAY_INTERVAL.search(masked):
+        if len(parts) > 1:
+            raise ValueError("mixed_day_join_requires_explicit_contract")
         raise ValueError("host_day_join_required")
-    spans = []
-    start = 0
-    for match in _BREAK.finditer(masked):
-        if masked[start:match.start()].strip():
-            spans.append((start, match.start()))
-        start = match.end()
-    if masked[start:].strip():
-        spans.append((start, len(masked)))
-    if len(spans) > 1 and all(_WH.search(masked, a, b) for a, b in spans):
+    if len(parts) > 1:
         return QueryContract(query, tuple(
-            EvidenceRequirement(f"part-{i}", query.text[a:b].strip())
-            for i, (a, b) in enumerate(spans, 1)
+            EvidenceRequirement(f"part-{i}", part)
+            for i, part in enumerate(parts, 1)
         ), limits=limits)
     return replace(QueryContract.for_question(query), limits=limits)
 
@@ -73,9 +104,13 @@ async def answer_reviewed_question(
     else:
         if type(day_join) is not DayJoinResolver:
             raise ValueError("typed_day_join_required")
+        if len(_parts(query.text, _mask_nested(query.text))) > 1:
+            raise ValueError("mixed_day_join_requires_explicit_contract")
         contract = day_join.plan.contract
         if contract.query != query or contract.limits != limits:
             raise ValueError("day_join_query_or_limits_mismatch")
+    if callable(handles) and any(handles(r.search_text) for r in contract.requirements):
+        raise ValueError("use_configured_question_route")
     reader = BoundedJsonResearchReader(
         reader_transport, count_prompt_tokens=count_prompt_tokens,
         strict_receipts=True, receipt_observer=receipt_observer,

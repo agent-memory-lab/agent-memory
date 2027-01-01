@@ -1,0 +1,47 @@
+name: V8 blinded development question decomposition
+on:
+  push:
+    branches: [codex/v8-r12-native-premise-veto-1230]
+    paths: [.github/workflows/v8-decomposition-probe.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-decomposition-ecf72050
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: >-
+      github.repository == 'agent-memory-lab/agent-memory' &&
+      github.event.repository.private == false &&
+      github.event.repository.visibility == 'public' &&
+      github.run_attempt == 1 && github.event.forced == false &&
+      github.event.before == 'ecf7205049ff77f409148f3c3dd22c0e50a2cc74'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify cohort and download pinned public data only
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python -c 'from experiments.public_longmemeval.v8_preflight import PROTOCOL_DIR, verify_protocol; verify_protocol(PROTOCOL_DIR)'
+          python -m experiments.public_longmemeval.download_full >/dev/null
+      - name: Inspect just the approved questions with no generation or labels
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_decomposition_probe \
+            experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+      - name: Clear temporary inputs
+        if: always()
+        run: |
+          rm -f experiments/public_longmemeval/data/longmemeval_s_cleaned.{json,download}

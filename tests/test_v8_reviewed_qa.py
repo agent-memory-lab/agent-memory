@@ -71,6 +71,35 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
             receipt_observer=lambda *args: self.receipts.append(args), **kwargs,
         )
 
+    async def test_punctuation_prefix_and_shared_question_preserve_missing_parts(self):
+        await self.memory.observe("原始订单发往成都。")
+        q = "我原来将订单发往哪里，更正后最终发往哪里，何时生效？"
+        for text in ("请帮我查一下，" + q, q.replace("，", "、"), q.replace("，", "。"),
+                     "订单原来发到哪，后来改到哪，哪天生效？",
+                     "订单原地址、新地址和生效时间分别是什么？"):
+            with self.subTest(text=text):
+                query = MemoryQuery(self.memory.scope, text)
+                self.assertEqual(len(decompose_question(query).requirements), 3)
+                result = await self.ask(query, lambda p: proposal(
+                    "原来发往成都", {"part-1": [p["evidence"][0]["key"]]},
+                ))
+                self.assertIsNone(result.answer)
+                self.assertEqual(result.missing_requirements, ("part-2", "part-3"))
+
+    async def test_duration_and_mixed_requests_do_not_downgrade_to_prose(self):
+        for text in ("How long between Atlas packing and Atlas delivery?",
+                     "从 Atlas packing 到 Atlas delivery 相隔多久？",
+                     "How many calendar days from Atlas packing to Atlas delivery?"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "host_day_join_required"):
+                await self.ask(MemoryQuery(self.memory.scope, text), None)
+        query = MemoryQuery(self.memory.scope,
+                            "Who packed Atlas, and how many days between packing and delivery?")
+        plan = compile_day_join(query, EventDateOperand("atlas", "pack", "Atlas packing"),
+                                EventDateOperand("atlas", "deliver", "Atlas delivery"))
+        with self.assertRaisesRegex(ValueError, "mixed_day_join_requires_explicit_contract"):
+            await self.ask(query, None, day_join=DayJoinResolver(plan, lambda p, r: ()))
+        self.assertEqual(self.receipts, [])
+
     async def test_missing_clause_drives_a_real_second_native_search(self):
         await self.memory.remember("Atlas owner is Mira.")
         await self.memory.remember("Beacon location is Chengdu.")

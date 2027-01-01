@@ -186,14 +186,20 @@
     "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
     "src/agent_memory/retrieval/evidence_research_reader.py": "03f27236140260ef09e1c059eb020fea1ca89e52",
     "tests/test_evidence_research_reader.py": "14ec86dc377a0f1840fa6c2b6b4f322bd9703697",
-    "src/agent_memory/retrieval/reviewed_qa.py": "6efd80077d2200adaeb550cf8e02ab7e6e0f6776",
-    "tests/test_v8_reviewed_qa.py": "26f2591c69e662beaaa4a0c9b2998c8ff7d9741e",
+    "src/agent_memory/retrieval/reviewed_qa.py": "39751fca8b6377be664fee47124dc4d45a3ddf7a",
+    "tests/test_v8_reviewed_qa.py": "6e90a08e288f7d1065333038ff632c27114f634f",
     "tests/test_v8_review_freshness.py": "fb6f34c3285ee392bf0706728e1e2a20db57e7f6",
     "tests/test_v8_reviewed_relative_day.py": "17faa7ac8cc63e8dc1c549a9b68e19a1cefc70b5",
     "experiments/public_longmemeval/v8_paired_acceptance.py": "429655c6754e1cbe34852b8eb1a330b3ba8bfbdc",
     "experiments/public_longmemeval/tests/test_v8_paired_acceptance.py": "b185292e4eca49fb29d1f57930477edae4a37f34",
     "experiments/public_longmemeval/v8_native_smoke.py": "db7694c701e2581d0d5273c3c26f73527d7ca385",
-    ".github/workflows/v8-native-smoke.yml": "75e0ac2e35221b2c7abc2f8ff8c17515748af558"
+    ".github/workflows/v8-native-smoke.yml": "75e0ac2e35221b2c7abc2f8ff8c17515748af558",
+    "packages/postgres/src/agent_memory_postgres/receipt_authority.py": "d39864b2ad1695619638bb640e7168676d3103ef",
+    "src/agent_memory/retrieval/sqlite_census_receipt_inbox.py": "fcfbc3cdac9f2241691daeed12ca06ee3a8acf4d",
+    "tests/test_v8_independent_census_receipt.py": "2b7cea654fb7c8b47aa64b92732fd02a1ea11f03",
+    "experiments/public_longmemeval/v8_decomposition_probe.py": "254da9b12c8153884aa868e03427c79561d3280e",
+    "experiments/public_longmemeval/tests/test_v8_decomposition_probe.py": "592b7489a0ebe87ba6060fda7b017ff3409ce49b",
+    ".github/workflows/v8-decomposition-probe.yml": "7973a1ba84c41aaa50d3147f238dfa18a7918703"
   },
   "sha256": "347141e21a6c0d544f0227b898a5ff999349b2379c4bb27977152221b20943f6",
   "document_hashes": {
@@ -234,7 +240,7 @@
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "b96db2dab7a78db4a19becd59d3e898ccbf3277966162f54e798e04dd5561504",
-    "docs/design/v8.0.0/task.md": "22e114c4ea18f13cf55336f4915aba4af1287700921af56aac728f32add1c436",
+    "docs/design/v8.0.0/task.md": "624b82a932506a2dadb7f4de4dcaa678306c5645c6ed702bba999e8db992e5ab",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
@@ -242,7 +248,7 @@
     "packages/mcp-server/README.md": "70b7005b56b9f22b3ea8de473cadc209eedb5fb5f3d6d1f4f866c87d17e9df51",
     "packages/postgres/README.md": "1dd4a0a943f84611c091786c4217bd2c0ca921b8c1536d59210370db1e45ce36",
     "packages/python-sdk/README.md": "fc4c79202f52f3971909918bec134b67de2ae29291ab9212026e51c370f05d1c",
-    "docs/design/v8.0.0/r12-native-premise-veto.md": "228129b25c7646349bc519f0ff172a1de30e8d10c13bc6c01019bf4fbe9848e3"
+    "docs/design/v8.0.0/r12-native-premise-veto.md": "4f6536859b5ed8b8bdf5e9aa09892d8f0086afbff92abc4270261a25267b3e94"
   },
   "revision": 11,
   "previous_manifest": "https://github.com/agent-memory-lab/agent-memory/blob/cf8059a19c3b14173ae9b3af15eed6faccb0d230/docs/design/v8.0.0/manifest.json",
