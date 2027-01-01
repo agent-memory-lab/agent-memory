@@ -800,6 +800,18 @@ class EvidenceResearchLoop:
                 pending = tuple(g for g in gaps if (g.requirement_id, g.route) not in attempted)
                 if not pending:
                     raise _Stop("no_untried_search")
+                if self.premise_verifier is not None:
+                    # A new search is useful only if another guarded read and
+                    # independent review can still reach a final check.
+                    limits = contract.limits
+                    if session.models + reader_model_calls + 1 > limits.max_model_calls:
+                        raise _Stop("model_call_budget_exhausted")
+                    slots = limits.max_calls - session.calls - 5
+                    if verifier is not None:
+                        slots -= 2  # temporal resolution and host recomputation
+                    if slots < 1:
+                        raise _Stop("call_budget_exhausted")
+                    pending = pending[:slots]
             raise _Stop("round_budget_exhausted")
         except _Stop as stop:
             session.events.append(ResearchEvent("stop", str(stop)))
@@ -882,16 +894,21 @@ class EvidenceResearchLoop:
         for row in review.dispositions:
             rid = row.requirement_id
             agreed = (row.state == "supported" and rid in support
-                      and set(support[rid]) <= set(row.evidence_keys))
+                      and set(support[rid]) == set(row.evidence_keys))
             if agreed:
                 accepted[rid] = support[rid]
             outcome = row.state if row.state != "supported" or agreed else "unconfirmed"
             session.events.append(ResearchEvent("premise_review_state", rid + ":" + outcome,
                                                 evidence_keys=row.evidence_keys))
-        revoked = tuple(rid for rid in requirements if rid in support and rid not in accepted)
-        gaps = assessment.gaps + tuple(
-            EvidenceGap(rid, requirements[rid].allowed_routes[0]) for rid in revoked
-        )
+        # The Reader may omit a gap or specify only a subset. Schedule from
+        # the complete reviewed state, preserving only host-approved routes.
+        priority = {"refuted": 0, "conflict": 0, "missing": 1, "unknown": 2, "supported": 3}
+        states = {row.requirement_id: row.state for row in review.dispositions}
+        gaps = ()
+        for rid in sorted(requirements, key=lambda r: priority[states[r]]):
+            if rid not in accepted:
+                proposed = tuple(g for g in assessment.gaps if g.requirement_id == rid)
+                gaps += proposed or (EvidenceGap(rid, requirements[rid].allowed_routes[0]),)
         if len(gaps) > 16:
             raise _Stop("premise_review_gap_budget_exceeded")
         return replace(assessment,

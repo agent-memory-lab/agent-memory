@@ -1,0 +1,174 @@
+"""Native SQLite, typed model transport fixtures. These are not benchmark scores."""
+import json
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from agent_memory import AgentMemory
+from agent_memory.domain import MemoryQuery, MemoryScope
+from agent_memory.retrieval.evidence_research import QueryContract, ResearchLimits
+from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+from agent_memory.retrieval.reviewed_qa import answer_reviewed_question, decompose_question
+from agent_memory.retrieval.temporal_join import (
+    DateWitness, DayJoinResolver, EventDateOperand, ReviewedLocalDay, compile_day_join,
+)
+
+
+def proposal(answer, uses, gaps=()):
+    return {
+        "answer": answer,
+        "supports": [{"requirement_id": rid, "evidence_keys": keys} for rid, keys in uses.items()],
+        "gaps": [{"requirement_id": rid, "route": "native"} for rid in gaps],
+    }
+
+
+def verify(packet):
+    uses = {row["requirement_id"]: row["evidence_keys"] for row in packet["proposal"]["supports"]}
+    return {"dispositions": [
+        {"requirement_id": rid, "state": "supported" if rid in uses else "missing",
+         "evidence_keys": uses.get(rid, [])}
+        for rid in (req["id"] for req in packet["contract"]["requirements"])
+    ]}
+
+
+class Decomposition(unittest.TestCase):
+    def test_explicit_questions_only(self):
+        for text in (
+            "我原来将订单发往哪里，更正后最终发往哪里，何时生效？",
+            "Where did I first ship the order, where was it redirected, and when did it change?",
+        ):
+            query = MemoryQuery(MemoryScope("test"), text)
+            self.assertEqual(len(QueryContract.for_question(query).requirements), 1)
+            contract = decompose_question(query)
+            self.assertEqual(contract.query, query)
+            self.assertEqual(len(contract.requirements), 3)
+            self.assertTrue(all(r.search_text in text for r in contract.requirements))
+        for text in ('Who wrote “Where and when?” (what, who)?', "Who ordered tea and coffee?"):
+            query = MemoryQuery(MemoryScope("test"), text)
+            self.assertEqual(decompose_question(query), QueryContract.for_question(query))
+        with self.assertRaises(ValueError):
+            decompose_question(MemoryQuery(MemoryScope("test"), "Who? " * 17))
+
+
+class ReviewedQA(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "memory.db"
+        self.memory = await self.enterAsyncContext(AgentMemory.local(path))
+        self.receipts = []
+
+    async def ask(self, query, read, check=verify, **kwargs):
+        def transport(fn):
+            async def call(prompt, allowance):
+                packet = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+                output = fn(packet)
+                body = output if isinstance(output, str) else json.dumps(output)
+                return ResearchModelReply(body, 120, 30, "stop")
+            return call
+        return await answer_reviewed_question(
+            self.memory, query, reader_transport=transport(read),
+            verifier_transport=transport(check), count_prompt_tokens=lambda prompt: 120,
+            receipt_observer=lambda *args: self.receipts.append(args), **kwargs,
+        )
+
+    async def test_missing_clause_drives_a_real_second_native_search(self):
+        await self.memory.remember("Atlas owner is Mira.")
+        await self.memory.remember("Beacon location is Chengdu.")
+        query = MemoryQuery(self.memory.scope, "Who is the Atlas owner and where is Beacon?", limit=1)
+        waves = []
+
+        def read(packet):
+            rows = packet["evidence"]
+            waves.append(len(rows))
+            uses = {}
+            for row in rows:
+                rid = "part-1" if "Mira" in row["text"] else "part-2"
+                uses[rid] = [row["key"]]
+            return proposal("Mira, Chengdu" if len(uses) == 2 else "", uses)
+
+        result = await self.ask(query, read)
+        self.assertEqual(waves, [1, 2], result)
+        self.assertEqual(result.answer, "Mira, Chengdu")
+        self.assertEqual(result.model_calls, 4)
+        self.assertEqual(len(set(r[0] for r in self.receipts)), 4)
+        self.assertEqual(result.known_input_tokens, 480)
+        self.assertFalse(result.entailment_verified)
+
+    async def test_refuted_or_extra_uncited_evidence_cannot_pass(self):
+        await self.memory.remember("Atlas booking was cancelled.")
+        await self.memory.remember("Atlas booking was proposed.")
+        query = MemoryQuery(self.memory.scope, "What is the Atlas booking status?")
+
+        def read(packet):
+            return proposal("Confirmed", {"fact": [packet["evidence"][0]["key"]]})
+
+        for state in ("refuted", "supported"):
+            def check(packet):
+                return {"dispositions": [{
+                    "requirement_id": "fact", "state": state,
+                    "evidence_keys": [r["key"] for r in packet["evidence"]],
+                }]}
+            result = await self.ask(query, read, check, limits=ResearchLimits(max_rounds=1))
+            self.assertIsNone(result.answer)
+            self.assertEqual(result.missing_requirements, ("fact",))
+            outcome = "refuted" if state == "refuted" else "unconfirmed"
+            self.assertIn("fact:" + outcome, [e.outcome for e in result.events])
+
+    async def test_unlisted_missing_premises_and_budget(self):
+        await self.memory.remember("Atlas shipment notice.")
+        query = MemoryQuery(self.memory.scope, "Who shipped Atlas, where did it go, when was it sent?")
+        read = lambda p: proposal("", {}, ["part-3"])
+        for limits, expected in (
+            (ResearchLimits(max_model_calls=3), "model_call_budget_exhausted"),
+            (ResearchLimits(max_calls=10), "call_budget_exhausted"),
+            (ResearchLimits(), "no_new_evidence"),
+        ):
+            result = await self.ask(query, read, limits=limits)
+            self.assertEqual(result.reason, expected, result)
+            self.assertEqual(result.missing_requirements, ("part-1", "part-2", "part-3"))
+            self.assertEqual(sum(e.stage == "retrieve_native" and e.outcome == "completed"
+                                 for e in result.events), 4 if expected == "no_new_evidence" else 1)
+
+    async def test_parse_error_keeps_receipt_and_withholds_answer(self):
+        await self.memory.remember("Atlas owner is Mira.")
+        query = MemoryQuery(self.memory.scope, "Who owns Atlas?")
+        result = await self.ask(query, lambda p: proposal("", {}), lambda p: "malformed")
+        self.assertEqual(len(self.receipts), 2)
+        self.assertEqual(result.unknown_model_usage_calls, 1)
+        self.assertIsNone(result.answer)
+
+    async def test_day_join_recomputed_after_review(self):
+        await self.memory.remember("Atlas packing yesterday.")
+        await self.memory.remember("Atlas delivery 2024-03-02.")
+        query = MemoryQuery(self.memory.scope, "How many days between Atlas packing and delivery?")
+        with self.assertRaisesRegex(ValueError, "host_day_join_required"):
+            await self.ask(query, None)
+        plan = compile_day_join(query, EventDateOperand("atlas", "pack", "Atlas packing"),
+                                EventDateOperand("atlas", "deliver", "Atlas delivery"))
+        left, right = (rid for rid, _ in plan.operands)
+
+        def witnesses(plan, records):
+            a = next(r for r in records if "packing" in r.text)
+            b = next(r for r in records if "delivery" in r.text)
+            return (
+                DateWitness.bind_relative(
+                    plan, left, a, offset=a.text.index("yesterday"), phrase="yesterday",
+                    anchor=ReviewedLocalDay(a.key, "2024-03-01", "reviewed-session:17"),
+                ),
+                DateWitness.bind(plan, right, b, offset=b.text.index("2024"), day="2024-03-02"),
+            )
+
+        def read(packet):
+            rows = packet["evidence"]
+            a = next(r["key"] for r in rows if "packing" in r["text"])
+            b = next(r["key"] for r in rows if "delivery" in r["text"])
+            return proposal("999 days", {left: [a], right: [b], plan.relation_id: [a, b]})
+
+        resolver = DayJoinResolver(plan, witnesses)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            await self.ask(replace(query, limit=1), read, day_join=resolver)
+        self.assertEqual(self.receipts, [])
+        result = await self.ask(query, read, day_join=resolver)
+        self.assertEqual(result.status, "answered", result)
+        self.assertIn("2 calendar days (2024-02-29 to 2024-03-02)", result.answer)
+        self.assertNotIn("999 days", result.answer)

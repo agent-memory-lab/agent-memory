@@ -4,9 +4,9 @@
 
 ## 接入
 
-`EvidenceResearchLoop(..., premise_verifier=adapter)` 与 `sqlite_research(..., premise_verifier=adapter)` 显式选择，默认关闭。不更换检索、存储、来源授权、Reader、输出格式或生产默认。复用现有 CallAllowance、ReaderAssessment、EvidenceUse、EvidenceGap 和最终全读集校验。独立可信宿主适配器获得当前 contract、原 ReaderAssessment、同一有序完整 records 和 allowance，返回 PremiseReview。每个宿主前提恰好一条 supported/missing/conflict/unknown，supported/conflict 必须带当前读集见证。摘要绑定合同、Reader 原始提议与完整有序记录；拒绝未见来源或不完整审查。它不是语义正确性或独立模型身份的证明。
+`EvidenceResearchLoop(..., premise_verifier=adapter)` 与 `sqlite_research(..., premise_verifier=adapter)` 显式选择，默认关闭。不更换检索、存储、来源授权、Reader、输出格式或生产默认。复用现有 CallAllowance、ReaderAssessment、EvidenceUse、EvidenceGap 和最终全读集校验。独立可信宿主适配器获得当前 contract、原 ReaderAssessment、同一有序完整 records 和 allowance，返回 PremiseReview。每个宿主前提恰好一条 supported/missing/conflict/refuted/unknown，supported/conflict/refuted 必须带当前读集见证。摘要绑定合同、Reader 原始提议与完整有序记录；拒绝未见来源或不完整审查。它不是语义正确性或独立模型身份的证明。
 
-模型独立复核只能否决：保留原 Reader 的全部引用且复核确认才保留该前提。不得新增支持、替换引用、修改答案或将错误拒答提升为答案。缺失/冲突/未知和不一致支持交回原有缺口检索；原始读集终验仍必须通过。即使复核认为已有证据，Reader 未提议时只记录 unconfirmed，不在本批自动复答。额外输入守卫及模型调用计入同一预算；超限不降级成未经复核的交付。当前只支持原生受保护的开放事实/时间查询，不启用图证明、身份审查、封闭枚举、注册视图或波次预留组合。不能将 `entailment_verified` 置真。
+模型独立复核只能否决：复核标为 supported 且引用集合与 Reader 完全相同时才保留该前提。不得新增支持、替换引用、修改答案或将错误拒答提升为答案。缺失/冲突/未知和不一致支持交回原有缺口检索；原始读集终验仍必须通过。即使复核认为已有证据，Reader 未提议时只记录 unconfirmed，不在本批自动复答。额外输入守卫及模型调用计入同一预算；超限不降级成未经复核的交付。当前只支持原生受保护的开放事实/时间查询，不启用图证明、身份审查、封闭枚举、注册视图或波次预留组合。不能将 `entailment_verified` 置真。
 
 ## 验收和回退
 
@@ -23,3 +23,22 @@
 ### Reader 严格回执契约（2026-12-30 22:56 CST，待新 SHA CI）
 
 上一头 be31c6bf 的 [CI 52754637791](https://github.com/agent-memory-lab/agent-memory/actions/runs/52754637791) 已恢复 SQLite macOS 初始化，21/24 成功、其余3项 macOS 未启动即取消且日志404；容器2/2。旧结果不继承。R10k 历史100逻辑输出中9无效、6个不同 prompt 的无效输出同摘要且达到64输出上限，原文及 finish_reason 不可用，不能判定截断根因。本批 `BoundedJsonResearchReader(strict_receipts=True, count_prompt_tokens=..., receipt_observer=...)` 显式选择完整模板计数、实际输入一致、正输出计量、stop 完成状态。可信同步 observer 仅接收 call_id、输入输出数、finish_reason，收到 typed reply 后先登记再验格式；不记录文本、不重试、不把回执不一致算作成功。异常调用仍保留原 reservation 和 unknown usage；真实货币账本由宿主核对。默认兼容。新增10项受控 transport/SQLite 回归，待云端CI，不证明真实模型能力或QA收益。下一批优先完整同预算模型校准及真实QA，保持450留出和学习关闭。
+
+### 2027-01-01 原生多前提问答与配对验收
+
+在已初始化的 SQLite AgentMemory 上显式调用 `agent_memory.retrieval.reviewed_qa.answer_reviewed_question`。传入原作用域的 MemoryQuery、两条单调用 transport、完整模型模板分词函数、同步回执观察器及 ResearchLimits。两次派发可复用相同权重，宿主负责授权、超时和实际账本。已注册问题和自定义流水线继续走配置入口。未改变默认 recall。移除显式调用即可回退。
+
+1. 分解器读取原问题。中英文显式并列问句拆成独立检索项，保护引号和括号，完整保留问题及限定条件。隐含指代、多跳依赖和事实真伪仍需检验。超限不截断前提。
+2. 每轮全读集复核区分明确反驳、冲突、缺失、未知和一致支持。额外未引用材料不能补足错误引文。按反驳和冲突优先补查，包括 Reader 未列出的缺口。若剩余调用不足以再读、复核和终验，提前停止。输入长度、超时与最终交付另有运行时约束。解析错误也保留已收到的用量。
+3. 精确天数请求由宿主传入与问题及限额一致的 DayJoinResolver。DateWitness.bind_relative 使用原文位置和经确认的 ReviewedLocalDay，可与原有 ISO 见证混用。支持今天、昨天及正整数天前的受限中英文写法。来源、时区、本地日、实际事件与计划的区别须独立核对。未绑定的已识别天数请求拒绝进入自由回答。禁止对日期词命中率作语义推断。
+4. 两个 SQLite 连接模拟阅读和复核中的更正及擦除。旧内容不能进入下一模型或最终交付。对应测试和受控回调覆盖漏拆、首轮缺证、二轮补查、错误引用、错误日期、预算停止和异常回执。宿主见证支持的闰日跨度由日期算子重算。
+
+Python 3.13 本地回归 281 通过，1 个依赖真实 PostgreSQL DSN 的测试跳过。复现命令如下。
+
+```bash
+PYTHONPATH=src:tests:packages/postgres/src python -m pytest -q -rs tests/test_architecture.py tests/test_v8_reviewed_qa.py tests/test_evidence_research*.py tests/test_v8_review_freshness.py tests/test_v8_temporal_join*.py tests/test_v8_verified_days.py tests/test_v8_identity_join*.py tests/test_v8_reviewed_relative_day.py experiments/public_longmemeval/tests/test_v8_paired_acceptance.py
+```
+
+一次性标准公开 Linux 检查仅使用固定 Qwen3.5-9B Q4、三道自造题和临时 SQLite。直答和复核共享逐 token 核对过的 Reader 输出，分别记录实际派发与复用。复核最多多一次派发。仅汇总链路及格式表现。结果待 Actions，不能比较强 RAG 或宣称效果领先。
+
+配对工具 `python -m experiments.public_longmemeval.v8_paired_acceptance contract.json rag.json candidate.json --contract-sha256 DIGEST` 读取受信环境导出的脱敏回执。参见同名单测的协议样例。封存数据、模型、模板、裁判、环境、候选策略、对话分组和预算。规划、检索模型、Reader、后置核验均计费。拒绝同输入漂移、漏题、超支和未决裁判。严格正确率含拒答，有据正确率限可答题且同时满足正确、整包及引文支持。按对话配对重采样一万次。工具只给诊断，不能证明裁判校准或调用无遗漏。待私有盲预测留存、独立复核及真实成本核对后，按 50 题开发集同条件比较强原文混合检索重排、固定补查、复答和主动补查，450 题继续隔离。
