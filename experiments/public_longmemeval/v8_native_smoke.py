@@ -175,6 +175,8 @@ async def case(model, memory, fact, question, expected):
     require(len(receipts) == meter["calls"] + meter["reused"])
     for name, result in (("direct", direct), ("reviewed", reviewed)):
         for event in result.events:
+            if event.stage == "review_rejection":
+                meter[name + "_rejected_" + event.outcome] += 1
             if event.outcome in ("failed", "timed_out"):
                 meter[name + "_" + event.stage + "_failure"] += 1
         meter[name + "_logical_input"] = result.known_input_tokens

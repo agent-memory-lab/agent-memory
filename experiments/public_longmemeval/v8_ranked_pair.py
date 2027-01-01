@@ -22,6 +22,7 @@ from agent_memory.retrieval.evidence_research_contracts import (
 )
 from agent_memory.retrieval.evidence_research_reader import (
     PROMPT, BoundedJsonPremiseVerifier, BoundedJsonQuestionPlanner, BoundedJsonResearchReader,
+    _reference_view,
 )
 from agent_memory.retrieval.packing import token_estimate
 from agent_memory.retrieval.reviewed_qa import decompose_question
@@ -89,7 +90,13 @@ def _bundle(turns):
                         sum(token_estimate(v.text) for v in values), {}, MemoryCapabilities())
 
 
-def _pack(contract, order, count, cap, prefix=()):
+def reader_prompt(contract, turns, *, compact_references=False):
+    """Render the same reference view as the native Reader transport."""
+    wire, _ = _reference_view(evidence_records((_bundle(turns),)), compact_references)
+    return PROMPT + canonical_json({"contract": contract.reader_view(), "evidence": wire})
+
+
+def _pack(contract, order, count, cap, prefix=(), *, compact_references=False):
     chosen = list(prefix)
     for row in order:
         if len(chosen) >= min(contract.limits.max_evidence_items, contract.query.limit):
@@ -97,10 +104,7 @@ def _pack(contract, order, count, cap, prefix=()):
         batch = _bundle([*chosen, row])
         if batch.token_estimate > contract.query.token_budget:
             continue
-        prompt = PROMPT + canonical_json({
-            "contract": contract.reader_view(),
-            "evidence": tuple(asdict(r) for r in evidence_records((batch,))),
-        })
+        prompt = reader_prompt(contract, [*chosen, row], compact_references=compact_references)
         n = count(prompt)
         if type(n) is not int or n <= 0:
             raise ValueError("invalid full template counter")
@@ -115,9 +119,10 @@ class FrozenPool:
     order: tuple[BlindSession, ...]
     initial: tuple[BlindSession, ...]
     ranking_ms: float
+    compact_references: bool = False
 
     def __post_init__(self):
-        if (type(self.order) is not tuple or not self.order or len(self.order) > DEPTH
+        if (type(self.compact_references) is not bool or type(self.order) is not tuple or not self.order or len(self.order) > DEPTH
                 or any(type(t) is not BlindSession for t in self.order)
                 or len({t.source_id for t in self.order}) != len(self.order)
                 or type(self.initial) is not tuple
@@ -127,10 +132,11 @@ class FrozenPool:
     @property
     def fingerprint(self):
         return digest((self.contract.fingerprint, tuple(map(asdict, self.order)),
-                       tuple(t.source_id for t in self.initial)))
+                       tuple(t.source_id for t in self.initial), self.compact_references))
 
 
-def freeze(query, record, *, dense, rerank, count, limits, budget, first_cap):
+def freeze(query, record, *, dense, rerank, count, limits, budget, first_cap,
+           compact_references=False):
     """Reuse #82's ranker signatures, exact RRF convention and Top-64 permutation."""
     if type(first_cap) is not int or type(budget) is not int or not 0 < first_cap <= budget:
         raise ValueError("invalid first packet budget")
@@ -156,8 +162,20 @@ def freeze(query, record, *, dense, rerank, count, limits, budget, first_cap):
                                token_budget=budget, request_id=query["case_id"],
                                known_at=cutoff, include_current_state=False)
     contract = replace(QueryContract.for_question(memory_query), limits=limits)
-    initial = _pack(contract, order, count, first_cap)
-    return FrozenPool(contract, order, initial, ranking_ms)
+    initial = _pack(contract, order, count, first_cap, compact_references=compact_references)
+    return FrozenPool(contract, order, initial, ranking_ms, compact_references)
+
+
+def repack(frozen, *, count, budget, first_cap, compact_references):
+    """Reuse a single ranked pool for separate full-template budget arms."""
+    if (type(frozen) is not FrozenPool or type(compact_references) is not bool
+            or type(budget) is not int or type(first_cap) is not int
+            or not 0 < first_cap <= budget):
+        raise ValueError("invalid repack configuration")
+    contract = replace(frozen.contract, query=replace(frozen.contract.query, token_budget=budget))
+    initial = _pack(contract, frozen.order, count, first_cap,
+                    compact_references=compact_references)
+    return FrozenPool(contract, frozen.order, initial, frozen.ranking_ms, compact_references)
 
 
 @dataclass(frozen=True)
@@ -220,7 +238,8 @@ class _Snapshot:
             remaining = {t.source_id: t for t in self.frozen.order if t not in self.selected}
             ranked = bm25(requirement.search_text, tuple(remaining.values()), DEPTH)
             expanded = _pack(contract, (remaining[k] for k in ranked), self.count,
-                             contract.query.token_budget, self.selected)
+                             contract.query.token_budget, self.selected,
+                             compact_references=self.frozen.compact_references)
             fresh = expanded[len(self.selected):]
         else:
             fresh = ()
@@ -250,7 +269,8 @@ async def run_pair(frozen, *, read, plan, review, count, observe, active=False):
             observe(tag, *args)
 
         reader = _RecordedReader(read, count_prompt_tokens=count, strict_receipts=True,
-                                 receipt_observer=meter)
+                                 receipt_observer=meter,
+                                 compact_references=frozen.compact_references)
         backend = _Snapshot(frozen, count, active and arm == "candidate")
         contract = frozen.contract
         if not frozen.initial:
@@ -266,7 +286,8 @@ async def run_pair(frozen, *, read, plan, review, count, observe, active=False):
                 results[arm] = Arm(ResearchResult("partial", None, str(exc)), (), backend.seal)
                 continue
             verifier = BoundedJsonPremiseVerifier(review, count_prompt_tokens=count,
-                                                  receipt_observer=meter)
+                                                  receipt_observer=meter,
+                                                  compact_references=frozen.compact_references)
             if len(contract.requirements) == 1 and contract.requirements[0].id == "fact":
                 planner = BoundedJsonQuestionPlanner(plan, count_prompt_tokens=count,
                                                      receipt_observer=meter)

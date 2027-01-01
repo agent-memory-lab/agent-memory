@@ -304,3 +304,44 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
                                 unbound, compact_references=True)
         self.assertEqual(result.reason, "callback_failed")
         self.assertIsNone(result.answer)
+
+    async def test_review_failures_are_classified_without_text_or_retries(self):
+        await self.memory.remember("Atlas parcel was returned.")
+        query = MemoryQuery(self.memory.scope, "What happened to the Atlas parcel?")
+
+        def row(rid="fact", state="supported", keys=("e1",)):
+            return {"requirement_id": rid, "state": state, "evidence_keys": list(keys)}
+
+        def adapter_error(packet):
+            raise ValueError("PRIVATE_CONTENT")
+
+        for category, body in (
+            ("json", "PRIVATE_CONTENT"),
+            ("schema", {"unexpected": "PRIVATE_CONTENT"}),
+            ("requirement", {"dispositions": [row("PRIVATE_CONTENT")]}),
+            ("requirement", {"dispositions": [row(), row()]}),
+            ("citation", {"dispositions": [row(keys=("PRIVATE_CONTENT",))]}),
+            ("state_or_witness", {"dispositions": [row(state="unknown")]}),
+            ("adapter", adapter_error),
+        ):
+            with self.subTest(category=category):
+                self.receipts.clear()
+                result = await self.ask(
+                    query, lambda p: proposal("returned", {"fact": ["e1"]}),
+                    body if callable(body) else lambda p: body, compact_references=True,
+                )
+                self.assertIsNone(result.answer)
+                self.assertEqual(result.reason, "callback_failed")
+                self.assertEqual(result.model_call_reservations, 2)
+                self.assertEqual(result.unknown_model_usage_calls, 1)
+                rejected = [e for e in result.events if e.stage == "review_rejection"]
+                self.assertEqual([e.outcome for e in rejected], [category])
+                failed = [e for e in result.events
+                          if e.stage == "premise_review" and e.outcome == "failed"]
+                self.assertEqual([e.call_id for e in failed], [rejected[0].call_id])
+                if category == "adapter":
+                    self.assertEqual(len(self.receipts), 1)  # no provider reply
+                else:
+                    self.assertEqual(len(self.receipts), 2)
+                    self.assertEqual(rejected[0].call_id, self.receipts[1][0])
+                self.assertNotIn("PRIVATE_CONTENT", repr(result))
