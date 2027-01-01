@@ -47,6 +47,21 @@ IMPLICIT = (
 )
 PLAN_LIMITS = replace(LIMITS, max_model_calls=3, reader_output_tokens=384)
 
+# Fixed, disjoint synthetic controls. The original two retain exact prompts.
+CHALLENGE = (
+    ("correction", *IMPLICIT[0], True, True),
+    ("comparison", *IMPLICIT[1], True, True),
+    ("counterevidence", ("The original Lumen ticket cost 30 dollars.",
+                         "The corrected Lumen ticket cost 42 dollars. The previous estimate of 50 dollars was explicitly rejected."),
+     "How much did the Lumen ticket cost increase after the correction?", "12", True, True),
+    ("missing_operand", ("The corrected Nova ticket cost 42 dollars.",
+                         "The original Nova ticket cost was never recorded."),
+     "How much did the Nova ticket cost increase after the correction?", None, False, True),
+    ("atomic", ("The actual Birch trip lasted 26 hours.",
+                "The planned Birch trip duration was 21 hours."),
+     "How many hours did the Birch trip actually last?", "26", False, False),
+)
+
 
 def require(ok):
     if not ok:
@@ -68,12 +83,35 @@ def load(path, *, implicit=False):
     return model
 
 
-async def case(model, memory, fact, question, expected):
+def verifier_wire_schema():
+    """Constrain wire shape only; the host still checks every citation and premise."""
+    return {
+        "type": "object",
+        "properties": {"dispositions": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "requirement_id": {"type": "string"},
+                    "state": {"enum": ["supported", "missing", "conflict", "refuted", "unknown"]},
+                    "evidence_keys": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["requirement_id", "state", "evidence_keys"],
+                "additionalProperties": False,
+            },
+        }},
+        "required": ["dispositions"], "additionalProperties": False,
+    }
+
+
+async def case(model, memory, fact, question, expected, *, verifier_grammar=None,
+               diagnostic=False, both_sources=True):
     implicit = isinstance(fact, tuple)
     limits, cap = (PLAN_LIMITS, 2048) if implicit else (LIMITS, INPUT)
     for text in fact if implicit else (fact,):
         await memory.remember(text)
-    instruction = (" Cite both sources. Answer with just the integer." if implicit
+    instruction = ((" Cite both sources. Answer with just the integer." if both_sources
+                    else " Answer with just the integer.") if implicit
                    else " Answer with just the city name.")
     query = MemoryQuery(memory.scope, question + instruction, token_budget=cap,
                         include_current_state=False, request_id="native-smoke")
@@ -108,7 +146,10 @@ async def case(model, memory, fact, question, expected):
             evidence = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
             packets[arm] = evidence
             if implicit:
-                require(len(packets[arm]) == 2 and {r["text"] for r in packets[arm]} == set(fact))
+                full = len(packets[arm]) == 2 and {r["text"] for r in packets[arm]} == set(fact)
+                meter[arm + "_full_packet"] = int(full)
+                if not diagnostic:
+                    require(full)
         # Share a Reader output only on exactly identical token sequences.
         if stage in cache and cache[stage][0] == ids:
             require(stage == "read")
@@ -118,9 +159,13 @@ async def case(model, memory, fact, question, expected):
         meter["calls"] += 1
         start = monotonic()
         model.reset()
+        options = {}
+        if stage == "verify" and verifier_grammar is not None:
+            options["grammar"] = verifier_grammar
+            meter["reviewed_verify_grammar_calls"] += 1
         result = await asyncio.to_thread(
             model.create_completion, prompt=ids, max_tokens=allowance.max_output_tokens,
-            temperature=0, top_p=1.0, seed=20261225,
+            temperature=0, top_p=1.0, seed=20261225, **options,
         )
         used, item = result["usage"], result["choices"][0]
         inp, out = used["prompt_tokens"], used["completion_tokens"]
@@ -151,20 +196,26 @@ async def case(model, memory, fact, question, expected):
                                        compact_references=implicit)
     baseline = EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory), reader)
     direct = await baseline.answer(replace(QueryContract.for_question(query), limits=limits))
-    require("read" in cache and direct.reason != "deadline_exceeded")
-    direct_raw = cache["read"][1].text
+    if not diagnostic:
+        require("read" in cache and direct.reason != "deadline_exceeded")
+    direct_raw = cache["read"][1].text if "read" in cache else ""
     arm = "reviewed"
     reviewed = await answer_reviewed_question(
         memory, query, reader_transport=read, verifier_transport=verify,
         count_prompt_tokens=count, receipt_observer=observe, limits=limits, planner_transport=plan if implicit else None,
         compact_references=implicit,
     )
-    require(reviewed.reason != "deadline_exceeded")
+    if not diagnostic:
+        require(reviewed.reason != "deadline_exceeded")
     if implicit:
         meter["plans"] = int("plan" in cache)
         meter["nonempty_plans"] = int(any(e.stage == "question_plan_size" and e.outcome != "0"
                                             for e in reviewed.events))
-        meter["matched_packets"] = int(packets.get("direct") == packets.get("reviewed"))
+        meter["matched_packets"] = int("direct" in packets and "reviewed" in packets
+                                       and packets["direct"] == packets["reviewed"])
+        meter["validated_plan_size"] = max((int(e.outcome) for e in reviewed.events
+                                           if e.stage == "question_plan_size"), default=-1)
+        meter["two_or_more_anchors"] = int(meter["validated_plan_size"] >= 2)
     else:
         require(meter["reused"] == 1)
     meter["verified_calls"] = int("verify" in cache)
@@ -186,28 +237,37 @@ async def case(model, memory, fact, question, expected):
         meter[name + "_callback_failed"] = int(result.reason == "callback_failed")
         if expected is None:
             meter[name + "_unsupported_answer"] = int(result.answer is not None)
+            # Runtime errors are not successful abstentions.
+            meter[name + "_refusal"] = int(result.answer is None and result.reason == "round_budget_exhausted")
         else:
             meter[name + "_exact"] = int(result.status == "answered"
                                          and result.answer.strip().casefold().rstrip(".") == expected)
-        if implicit and result.answer is not None:
+        if implicit and result.answer is not None and expected is not None:
             raw = cache["read"][1].text if name == "reviewed" or meter["reused"] else direct_raw
             uses = json.loads(raw)["supports"]
             cited = {k for row in uses for k in row["evidence_keys"]}
             meter[name + "_exact_with_both_keys"] = int(
-                meter[name + "_exact"] and cited == {r["key"] for r in packets[name]}
+                meter[name + "_exact"] and meter[name + "_full_packet"]
+                and cited == {r["key"] for r in packets[name]}
             )
     return meter
 
 
-async def smoke(model, *, implicit=False):
+async def smoke(model, *, implicit=False, structured_verifier=False):
+    grammar = None
+    if structured_verifier:
+        from llama_cpp import LlamaGrammar
+        grammar = LlamaGrammar.from_json_schema(json.dumps(verifier_wire_schema()), verbose=False)
     cases = IMPLICIT if implicit else CASES
     totals = Counter()
     with TemporaryDirectory() as root:
         for i, args in enumerate(cases):
             async with AgentMemory.local(Path(root) / f"{i}.sqlite") as memory:
-                totals.update(await case(model, memory, *args))
-    print("NATIVE_SMOKE", json.dumps(dict(totals, cases=len(cases), implicit=implicit, formal_gate=False),
+                totals.update(await case(model, memory, *args, verifier_grammar=grammar))
+    print("NATIVE_SMOKE", json.dumps(dict(totals, cases=len(cases), implicit=implicit, structured_verifier=structured_verifier, formal_gate=False),
                                      sort_keys=True), flush=True)
+    if structured_verifier:
+        require(totals["reviewed_verify_grammar_calls"] == totals["verified_calls"] == len(cases))
     require(totals["review_completed"] > 0)
     if implicit:
         require(totals["matched_packets"] == totals["plans"] == len(cases))
@@ -215,6 +275,39 @@ async def smoke(model, *, implicit=False):
         require(totals["reviewed_callback_failed"] == totals["direct_callback_failed"] == 0)
 
 
+async def challenge(model):
+    from llama_cpp import LlamaGrammar
+    grammar = LlamaGrammar.from_json_schema(json.dumps(verifier_wire_schema()), verbose=False)
+    totals = Counter()
+    with TemporaryDirectory() as root:
+        for i, (name, facts, question, expected, both, should_plan) in enumerate(CHALLENGE):
+            try:
+                async with AgentMemory.local(Path(root) / f"{i}.sqlite") as memory:
+                    row = await case(model, memory, facts, question, expected,
+                                     verifier_grammar=grammar, diagnostic=True, both_sources=both)
+                row["plan_expected_match"] = int(
+                    row["validated_plan_size"] >= 2 if should_plan else row["validated_plan_size"] == 0)
+                for arm in ("direct", "reviewed"):
+                    row[arm + "_strict_correct"] = (
+                        row[arm + "_refusal"] if expected is None else
+                        row[arm + "_exact_with_both_keys"] if both else row[arm + "_exact"])
+            except Exception:
+                # The case remains in both denominators. Cost is unknown rather
+                # than reported as zero if an exceptional call lost accounting.
+                row = Counter(execution_error=1, usage_incomplete=1)
+            totals.update(row)
+            print("CHALLENGE_CASE", json.dumps(dict(row, name=name), sort_keys=True), flush=True)
+    print("CHALLENGE_TOTAL", json.dumps(dict(totals, cases=len(CHALLENGE),
+                                             formal_gate=False), sort_keys=True), flush=True)
+    require(totals["execution_error"] == 0)
+
+
 if __name__ == "__main__":
-    use_plan = sys.argv[2:] == ["--implicit"]
-    asyncio.run(smoke(load(Path(sys.argv[1]), implicit=use_plan), implicit=use_plan))
+    flags = sys.argv[2:]
+    if flags == ["--challenge"]:
+        asyncio.run(challenge(load(Path(sys.argv[1]), implicit=True)))
+        sys.exit(0)
+    require(flags in ([], ["--implicit"], ["--implicit", "--structured-verifier"]))
+    use_plan = "--implicit" in flags
+    asyncio.run(smoke(load(Path(sys.argv[1]), implicit=use_plan), implicit=use_plan,
+                      structured_verifier="--structured-verifier" in flags))
