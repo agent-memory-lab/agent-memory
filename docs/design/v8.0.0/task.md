@@ -46,7 +46,7 @@
 
 台账中的“已交付”只覆盖上列范围。旧批次的双库成绩和本批的 SQLite 结果分别记录。
 
-**当前阶段 01 · 可信状态**。[dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8) 已接收 PR #49，后续按该分支核对。01F 和 01G 已覆盖 SQLite 与 PostgreSQL 原生恢复、现行来源修订、范围失效及受限登记。[联合回归](phase-01g-validation.json)按同一次测试运行计数。[01H](phase-01h-validation.json) 已验证同库单角色交接。[MVP 示例](../../../examples/v8_mvp.py)已接通写入、更正、历史引用、受限复核和撤权。V8-22 已将遗忘后写入引起的错误引用固定为回归。每批按[复核步骤](plan.md)复跑旧模块并检查新反例。01I 独立接收库后移。独立接收端、外部授权和真实效果仍待验收。历史结果见[前期验证](validation.md)与[12 月 12 日记录](followup-2026-12-12.md)。
+**当前阶段 01 · 可信状态**。[dev/v8](https://github.com/agent-memory-lab/agent-memory/tree/dev/v8) 已接收 PR #49，后续按该分支核对。01F 和 01G 已覆盖 SQLite 与 PostgreSQL 原生恢复、现行来源修订、范围失效及受限登记。[联合回归](phase-01g-validation.json)按同一次测试运行计数。[01H](phase-01h-validation.json) 已验证同库单角色交接。[MVP 示例](../../../examples/v8_mvp.py)已接通写入、更正、历史引用、受限复核和撤权。V8-22 已将遗忘后写入引起的错误引用固定为回归。每批按[复核步骤](plan.md)复跑旧模块并检查新反例。01I 独立接收库正在验证。独立接收端、外部授权和真实效果仍待验收。历史结果见[前期验证](validation.md)与[12 月 12 日记录](followup-2026-12-12.md)。
 
 ## 01　可信状态
 
@@ -64,7 +64,7 @@
 | V8-16 | 01C、01G | 双后端清单子集 | [共享规则](../../../src/agent_memory/retrieval/census.py)与[PG 清单测试](../../../tests/test_v8_postgres_census.py)覆盖显式来源、半开窗、空父分区、同值重建与预算。受审[身份索引](../../../tests/test_v8_identity_epoch.py)仍限 SQLite。 |
 | V8-17 | 01C、01D、01G | 双后端受限登记 | [SQLite](../../../src/agent_memory/retrieval/sqlite_census_delivery.py) 与 [PG](../../../packages/postgres/src/agent_memory_postgres/census.py) 对单项计数或空结果执行准备与提交。并发、撤权重授、失效票据、丢确认、重试均已覆盖。外部授权和自由文本交付待验收。 |
 | V8-08 | 01C | 已实现子集 | [向量检索](../../../packages/postgres/src/agent_memory_postgres/semantic.py)按模型、权限范围、内容和版本核验。新增[旧表迁移、迟到回写与并发](../../../packages/postgres/tests/test_vector.py)和[跨实例授权撤回重授](../../../tests/test_source_embedding_runtime_isolation.py)。真实 PG 结果按对应提交 CI 记录。跨库孤立向量治理与规模代价待验收。 |
-| V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库、多来源权限交集、反证与分歧传播待验收。 |
+| V8-18 | 01E、01H | 双后端同库子集 | [两库契约](../../../tests/test_v8_census_roles.py)与[SQLite 故障回归](../../../tests/test_v8_census_handoff.py)覆盖单请求单角色、双方授权、进程重启、去重、过期、更正和恢复。仅暴露受限聚合值与证明摘要。独立接收库原型要求宿主单独保管检查点，按序号与随机标识拒绝同代单库旧快照。2026-12-23 云端 Python 3.13 下[独立接收](../../../tests/test_v8_independent_census_receipt.py)及既有交接回归共 32 项通过。两库一起回滚仍无法检测。远程授权、多来源权限交集、反证与分歧传播待验收。 |
 | V8-19 | 01D、01F、01G | 双后端原生子集 | [SQLite 门禁](../../../src/agent_memory/operations/sqlite_restore_readiness.py)及 [PG 门禁](../../../packages/postgres/src/agent_memory_postgres/restore_readiness.py)复用删除日志和持久恢复代次。PG 专项覆盖真实 pg_dump 备份、缺失修订、空登记分区、双连接、进程退出、在途结果、typed/forget 提交终验、重复读默认配置与过时重放回滚，见[本批验证](phase-01.md)。SQLite 同步补重放事务内代次与清单检查。PG 恢复轮换票据并关闭授权，保留请求历史。独立队列和完整跨角色链路仍待验收。 |
 | V8-24 | 01 无词项查询隔离 | R11 独立迁移，真实双库 CI 待验 | 复用旧 [PR #59](https://github.com/agent-memory-lab/agent-memory/pull/59) 的最小检索边界；非空无词项不是浏览，保留显式状态、注册点读、独立语义通道。见[新基线验收](phase-01-lexical-boundary.md)。 |
 | V8-25a | 01 普通事件幂等 | 双库功能回归通过 | [同键冲突与原样重试](../../../tests/test_v8_event_retry.py)核对抽取前、事务内、MCP、工具结果、作用域和遗忘后重放。详见[复现记录](phase-01-event-retry.md)。V8-25b 跨范围块删除已复现，精确块授权及回执见 V8-25b2 |
@@ -99,3 +99,84 @@
 追加：5ab6dde1 专用工作流通过，Top-64 排名覆盖 76/79、41/44，四档长度过滤未损失标注轮次。下一步 [原生候选阶段追踪](phase-02-candidate-depth.md) 比较默认 1200 估算 token 组包与显式独立候选 cap；真实 SQLite 回放待新提交 CI。
 
 2026-12-21 同步 `9c3fcb35`：保留 #73 的 BEAM 分档目标与 #62 的块授权条目。历史专用工作流 50063812891 已完成 50 道开发题原生 SQLite 回放（44 道非拒答、79 个标注轮次）：默认 Top-8 候选 60/79，组包与终验 57/79；显式候选 Top-8 为 60/79，Top-64 为 76/79，完整 41/44。均非严格 256 Token 的问答正确率。新 SHA 的 CI、容器及专用回归待验；不启用默认策略，不访问留出答案或进行付费模型调用。
+
+### 2026-12-23 · 01 · 独立接收库 /3 逐请求核对
+
+只还原业务表时，旧版仍可能再次接收同一请求。宿主独立检查点现按请求键保存摘要，事务提交前、读取与确认时交叉核对，缺行、同数量换键或静默跳写均拒绝。独立接收与交接 36 项通过。旧格式不自动升级，独立存储开销随请求数增长，两侧同步回滚仍无法检测。
+
+### 2026-12-23 · 01 · 进程中断与恢复演练
+
+独立 spawn 子进程在双库写入未提交、提交后未确认两个时点强制退出。另测丢失确认后撤权再授权、单独擦除来源。Python 3.13 实库回归 40 项通过，新增四项重复三轮通过。仍不覆盖两侧同步回滚。
+
+### 2026-12-23 · 01 · 并发接收与撤权
+
+将同进程并发用例升级为父子进程独立竞争。两个接收实例只写入一条回执，检查点与业务库一致，重试确认前撤权再授权后双方均拒绝旧凭证。独立接收与交接 40 项通过，竞争用例另跑 10 轮通过。
+
+### 2026-12-23 · 01 · 双库同步回滚保护 /4
+
+旧版在提交后丢失确认并同时恢复两份旧库时，重试会再次接收。新版要求显式配置 anchor_path，独立保存版本头及逐请求摘要。三份文件须使用同一可持久化本地 SQLite VFS 与 DELETE 日志，锚文件须位于接收库及检查点恢复集之外。全三份同时回滚无法检测，旧格式不得自动升级。43 项通过，竞争与丢确认回滚各重复 5 次通过。
+
+### 2026-12-23 · 01I · 恢复期三表完整性审计
+
+同步局部恢复可使三份回执表都丢失记录而保留一致的提交头；原逐键核对不能阻止在新实例上重新受理。新实例首次受理或读回执在同一 SQLite 事务中核对三表基数与提交序号、逐键摘要及格式。宿主恢复前须停服并丢弃旧实例或显式调用 audit_recovery()；失败不自动修复。平常保持点读，不每次全扫。独立 SQLite 3.46.1 SQL 探针 8 项通过（含已知不可检测的全三表同值替换边界与性能测试），10 万行每表的全审计 12 次 P50 746.936 ms、P95 858.175 ms。新增原生集成测试 3 项待 CI，未计入通过。完整三份同时回滚或同值替换仍需恢复域外的独立权威，不提供分布式 exactly-once 保证。恢复失败重新核对独立权威后恢复一致快照，不得从可疑副本补造。
+
+### 2026-12-23 · 01 · 恢复审计完整性
+
+旧快照中，重复行替代丢失的请求以及摘要带空字符后缀均可能通过计数和文本匹配。审计增加请求主键核验、二进制比较和字节长度检查。两个反例已在旧版复现。SQLite 独立收件和交接 48 项通过，另外 5 组恢复等测试 81 项通过。停服恢复后必须重建实例或执行 audit_recovery。三份状态整体一致回滚的限制不变。
+
+### 2026-12-23 · 01 · 同实例恢复下界
+
+复现丢失提交确认后整体回退、同序号不同提交标识两类反例。收件实例串行化本地事务与提交观察，遇到已观察序号降低或同序号异标识时停止交付。实时授权回调不持锁。重启后仍需外部单调权威，也不保证检测高序号异支及同头同量替换。
+
+
+### 2026-12-23 · 01I · 外部恢复权威接入（待完整验证）
+
+新增显式 ExternallyAnchoredCensusReceiptInbox 及宿主 ReceiptAuthority 端口。外部权威固定独立身份，CAS 追加先于本地三库提交；每次收件及读回执核对当前外部头与业务摘要；恢复期校验本地完整有序前缀的头及全部逐键摘要，合法旧前缀在显式停服审计内补齐，等头替换、高序号异支、权威失联或旧模式绕过均拒绝。沿用收件前后原生实时授权检查，回放只有不透明回执，不授权访问。5 项真实原生 sender + 独立 SQLite 权威替身集成测试待 CI。默认模式不变；端口不自带不可回退远程服务，宿主仍须独立部署、认证、CAS 持久化和超时控制。真实远程、跨进程与断电故障、全链路撤权擦除及端到端延迟尚待验证；外部权威与本地一起回滚仍超出信任前提。不得在未完成验收前生产启用或合并。
+
+### 2026-12-23 · 01I · 独立 PostgreSQL 权威适配器（待真实 CI）
+
+可选 PostgreSQL 包新增显式单绑定 CAS 权威，使用独立连接、主库读写事务、共享/独占行锁、唯一请求键、同步提交和有限 SQL 超时。单次读、快照和追加共享同一提交头锁；只在显式 install 时建表，不在恢复或运行时自动重建。新增真实 PG CAS 并发、绑定隔离、重复键及 SQLite 原生 sender/receiver 的 PG 权威丢 ACK、三文件回退、恢复、撤权测试。当前云端无 psycopg/PG 服务，尚未运行新增用例；由 postgres-live 在测试专用随机 schema 验证。真实独立部署需宿主认证主库、备份域隔离、最小权限、网络期限和故障转移不回退；单个 PG 测试服务不证明生产拓扑。未启用默认、未合并、未完成阶段退出验收。
+
+### 2026-12-23 · 01I · 真实 PostgreSQL 会话中断（待 CI）
+
+复用独立测试 schema 与原生 sender/receiver，新增服务端 pg_terminate_backend 实际断开接收权威事务连接，覆盖 SQL 已执行但未提交时的回滚、拒绝确认、恢复后首次受理和幂等，以及已受理请求在实时权威点读中断时的拒绝和恢复后撤权。仅终止本测试自己的连接，不停止共享服务或修改权限；不模拟 psycopg 异常。待 postgres-live 运行，不计为通过；不等价于真实网络分区、已提交 ACK 丢失或独立生产故障切换。默认不变，未验收不得启用。
+
+### 2026-12-24 · V8-18/01I · 独立认证运行角色与恢复权限边界（待 CI）
+
+复用真实 PostgreSQL authority adapter 和本批原生接收路径；在明确的测试库隔离 schema 内创建唯一临时 LOGIN 角色及运行时随机密码，安装者完成 genesis，接收者仅授予 schema USAGE、head SELECT 与 sequence/nonce 列 UPDATE、append-only log SELECT/INSERT。验证真实运行连接的 current_user、正常接收/幂等、七项未授权 SQL（log DELETE/TRUNCATE/UPDATE、head binding UPDATE/INSERT、DROP、schema CREATE），意外授权的测试事务亦回滚；错误密码的接收/读取均拒绝。只回退三个本地文件，运行角色执行 audit/replay，复核实时撤权。临时角色和 schema 清理，不提交密码、不改生产权限、不启用默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_authenticated_runtime_role_and_restore；尚未执行，须真实 PG CI，非独立生产主机、TLS 身份、网络分区或故障切换验收。回退本批测试和台账指纹即可。
+
+### 2026-12-24 · V8-18 / 01I · 实际 TCP 路径中断与恢复（待 CI）
+
+在 #78 当前独立认证双库回归基础上，新增真实 PostgreSQL 的测试专用透明 TCP relay：正常通过转发路径接受和读取，切断接收方连接路径而不停止共享 PG，直连管理路径核验权威头仍完整；中断期间拒绝 accept/read/audit，三份本地 SQLite 回退后仍拒绝且不补写本地回执；恢复同一转发端点后显式审计、幂等重放并验证实时撤权。隔离测试数据库，保留原始 host 供证书检查，不读取或记录协议内容、不改变任何生产网络或权限。仅验证真实连接断开，不代表无响应网络分区、TLS 独立认证、独立生产故障域或 HA 切换验收。云端独立 echo relay 的连通/切断/恢复冒烟 3/3；本提交真实 PG 专项及完整 CI 待运行。复现 `python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed`。默认策略不变，回退本批测试、台账和 manifest。
+
+### 2026-12-24 · V8-18/01I · TCP 可达但 PostgreSQL 启动静默（待 CI）
+
+沿用 #78 已有真实 PostgreSQL relay 隔离测试，追加初次 accept、既有 read、audit 三个静默启动场景：本地 TCP 正常 accept，但不向服务端转发或返回任何协议字节；实际 libpq connect_timeout 终止连接，测试要求客户端先关闭且八秒应急 watchdog 未触发。初次受理仍无本地回执且独立直连权威头为零；恢复正常转发后受理，再静默时拒绝读取/审计，恢复后同权威头和回执，原三文件回退、断线、幂等与撤权断言保留。仅隔离 fixture 内操作，不改生产网络/权限、不改适配器默认。复现 python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed。新增分支尚未实测；仅验证连接启动 deadline，不代表已认证连接 SQL/COMMIT 阶段的黑洞、端到端网络期限、TLS 独立认证或 HA 故障域。后两种仍依赖宿主明确期限、独立权威部署与验收。回退本批测试和台账指纹即可。
+
+### 2026-12-24 · V8-18/01I · 实际 PostgreSQL COMMIT 回包丢失（待 CI）
+
+复用 #78 透明 TCP relay，在 append 的原生 INSERT/UPDATE 完成并返回后才为该连接标记下一段服务端响应丢弃；真实事务管理器继续发送 COMMIT，relay 不解析、不记录协议或密码，收到服务端字节即关闭两端。要求接收方失败、独立直连权威读证明提交头已推进恰好一次，显式 audit 恢复、相同业务键幂等重试、读回和实时撤权仍符合合同。保留启动静默、断线和三文件回退测试。该反例与模拟 append 后丢 ACK 区分，实际 PG 待 CI，不能提前计为通过。适配器源码明确 connect_timeout/statement_timeout/lock_timeout 不保证已认证连接黑洞下的端到端网络期限；宿主 deadline、TLS 及 HA 独立故障域仍未验，不以 relay 主动断开冒充。复现 `python -m pytest -q tests/test_v8_independent_census_receipt.py -k postgres_authority_tcp_relay_cut_restore_fails_closed`。只改隔离测试、台账和 manifest，不改生产路径或权限。
+
+### 2026-12-24 · V8-18 / 01I · 恢复提交前核对回执内容
+
+独立接收端补入缺失回执后，三份本地副本可能一致却同时偏离外部权威记录。恢复事务现在对已重放的整份业务键与证明映射再核对一次，失败回滚，不发布已恢复状态。复用事务开始时读取的不可变快照，保留提交前的权威代次复核。无后缀时沿用原检查，不新增外部请求。
+
+test_external_replay_verifies_written_proofs_before_commit 在旧代码上失败，修复后覆盖回滚、再恢复及重复确认。Python 3.13.5、隔离 PostgreSQL 16.2 与 SQLite 下 python -m pytest tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py -ra 共 185 通过，含 5 项真实 PG 权威测试。额外映射复核仅在恢复写入时执行，时间与回执总数线性相关。仍需独立部署的备份、故障切换和权限撤回验收。保持默认路径不变，可停用外部恢复实例。
+
+### 2026-12-24 · V8-18 / 01I · 权威库计划切换
+
+在宿主停止写入后调用 cutover_checkpoint()，由宿主在恢复域之外可信保管与具体接收库、初始记录和全部有序回执绑定的检查点。核实新端点并隔离旧写入端后，以 open_after_cutover(path, checkpoint=..., ...) 打开已有接收库。外部记录与预定切换点必须完全一致，再执行原事务中的前缀核对、补写和最终代次复核。旧备份或更新代次不符都拒绝；保留旧入口用于未切换权威的常规恢复。失败时保持停写，核实目标备份与切换点后再试，不用待恢复库自行生成基准。该检查不负责自动选主、停写或分布式复制。
+
+Python 3.13.5、SQLite、隔离 PG16.2 下 python -m pytest tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py 共 186 通过。追加真实 PG 回执丢失后的切换断言，-k 'cutover_checks or lost_ack_rollback_replay_and_revocation' 两项通过。另以两个本机隔离 PG16.2 实例做一次 pg_dump -Fc 和 pg_restore --single-transaction 的专用测试 schema 切换，恢复三份旧 SQLite 副本，旧检查点拒绝、最新检查点重放、重试 already_accepted、撤权后拒读均符合预期。未做跨主机生产故障切换。原策略与普通恢复路径不变。
+
+### 2026-12-24 · V8-18 / 01I · 导出前确认权威没有回滚
+
+修复 5 个失败反例。导出前在只读事务中核验接收库与独立见证、权威历史前缀和最终代次。允许权威已提交、本地尚未确认。实例保留前一次导出的长度与摘要，阻止仅存在于权威端的回执在后续导出中消失。仍需由宿主停写、隔离旧主并在恢复域外可信保管检查点，新进程不能依赖内存中的上次导出状态。若需撤回，停止计划切换并先核实独立历史。
+
+SQLite、隔离 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py，第一批 190 通过。补齐导出后仅权威回滚的反例后，test_v8_independent_census_receipt.py -k 'cutover or external_commit_local_failure or lost_ack_rollback_replay_and_revocation' 共 8 通过，含 PG 独立模式对照。另在临时线程中推进 SQLite 权威并验证拒绝切换、重导、幂等与撤权。跨主机演练待验证。
+
+### 2026-12-25 · V8-18 / 01J · 重启后验证权威历史前缀
+
+新增可选 cutover_floor 和 at_authority_floor。宿主在停写时导出长度与有序摘要，独立持久保存最新值。在新进程中用它约束读、写、审计与再次导出，允许前缀后有新提交，拒绝三份备份一起回滚、分叉、错误长度、重新初始化以及丢失确认后切到落后副本。原精确切换契约不变。未被最新外部检查点覆盖的后续写入、跨主机隔离和宿主存储仍待验。撤回时停写并恢复精确切换流程，不能丢弃已有外部检查点。
+
+SQLite 与独立 PostgreSQL 16.2 执行 python -m pytest -o addopts= -q tests/test_v8_{independent_census_receipt,census_handoff,census_roles,mvp}.py tests/test_architecture.py 共 193 通过，另 84 个子测试通过。先前缺少重启接口的失败已复现。未启用生产默认。
