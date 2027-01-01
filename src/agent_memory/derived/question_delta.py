@@ -56,11 +56,11 @@ async def record_change(uow, scope, key, generation, *, before=None, after=None,
 
 def continuous(old, new, logs):
     """Canonicalize duplicates/order, rejecting conflicts and every missing step."""
-    if set(old) != set(new):
+    if not old or set(old) != set(new):
         return False
     for key, finish in new.items():
         start = old[key]
-        if type(start) is not int or type(finish) is not int or finish < start:
+        if type(start) is not int or type(finish) is not int or not 0 <= start <= finish:
             return False
         if start == finish:
             continue
@@ -68,18 +68,24 @@ def continuous(old, new, logs):
             return False
         row = logs.get(key)
         if (
-            not row
+            not isinstance(row, dict)
             or row.get("schema") != LOG_SCHEMA
             or row.get("sha256") != digest({k: v for k, v in row.items() if k != "sha256"})
+            or type(row.get("through")) is not int
             or row.get("through") != finish
+            or not isinstance(row.get("entries"), list)
         ):
             return False
         entries = {}
-        if len(row.get("entries", [])) > LOG_LIMIT * 2:
+        if len(row["entries"]) > LOG_LIMIT * 2:
             return False
-        for entry in row.get("entries", []):
+        for entry in row["entries"]:
+            if not isinstance(entry, dict) or any(
+                type(entry.get(k)) is not str or not entry[k] for k in ("before", "after", "reason")
+            ):
+                return False
             sequence = entry.get("sequence")
-            if type(sequence) is not int or sequence < 1:
+            if type(sequence) is not int or not 1 <= sequence <= finish:
                 return False
             if sequence in entries and entries[sequence] != entry:
                 return False
@@ -174,10 +180,10 @@ def _groups(contract, census, question):
     return {key: tuple(values) for key, values in groups.items()}
 
 
-def _signature(items, context, rule, overdue):
+def _signature(items, context, rule, overdue, projected=None):
     return digest(
         [
-            to_jsonable(items),
+            to_jsonable(items) if projected is None else [projected[id(item)] for item in items],
             [
                 [
                     i.possibly_active(context.valid_at, context.known_at),
@@ -261,7 +267,7 @@ def _group(contract, census, question, key, items, overdue):
     return ProjectRowResult(key, state, matches, fields)
 
 
-def _metadata(contract, census, question, rows, overdue):
+def _metadata(contract, census, question, rows, overdue, census_wire):
     """Cheap global proof/time fold; no full semantic field evaluation."""
     context = census.context
     active = [i for i in census.facts if i.possibly_active(context.valid_at, context.known_at)]
@@ -318,7 +324,7 @@ def _metadata(contract, census, question, rows, overdue):
         question,
         contract.fingerprint,
         census.id,
-        digest(to_jsonable(census)),
+        digest(census_wire),
         tuple(refs),
         context.valid_at,
         context.known_at,
@@ -335,7 +341,7 @@ def _metadata(contract, census, question, rows, overdue):
     return result
 
 
-def evaluate(contract, snapshot):
+def evaluate(contract, snapshot, *, _owned=False):
     census, question, overdue = (
         snapshot["census"].snapshot,
         snapshot["question"],
@@ -363,16 +369,29 @@ def evaluate(contract, snapshot):
         reason = "change_log_gap"
     elif not snapshot.get("generation_safe", False):
         reason = "original_generation_unsafe"
+    elif snapshot.get("generation_expired"):
+        reason = "time_transition"
+    elif (snapshot.get("previous_content") or {}).get("answer_status") in {"unknown", "empty"}:
+        reason = "coverage_recheck"
     groups = _groups(contract, census, question)
     rules = {"rule:" + r.id: r for r in (*contract.risk_rules, *contract.relation_plans)}
     from .relation_questions import incomplete_frontier
 
     relation_keys = {"rule:" + p.id for p in contract.relation_plans}
+    # One owned census projection drives both the complete input fingerprint
+    # and the group signatures. Only reuse the exact object in this evaluation.
+    census_wire = projected = None
+    if not reason:
+        census_wire = to_jsonable(census)
+        projected = {
+            id(fact): item
+            for fact, item in zip(census.facts, census_wire["facts"], strict=True)
+        }
     signatures = {
-        key: digest([_signature(items, census.context, rules.get(key), overdue),
+        key: digest([_signature(items, census.context, rules.get(key), overdue, projected),
                      incomplete_frontier(census)])
         if key in relation_keys
-        else _signature(items, census.context, rules.get(key), overdue)
+        else _signature(items, census.context, rules.get(key), overdue, projected)
         for key, items in groups.items()
     }
     if reason:
@@ -386,7 +405,9 @@ def evaluate(contract, snapshot):
         mode = "full"
     else:
         _validate_values(contract, census)
-        rows = deepcopy(old["rows"])
+        # Materialization owns a deep copy. Replace complete rows there, but
+        # preserve input/output isolation for standalone evaluator callers.
+        rows = dict(old["rows"]) if _owned else deepcopy(old["rows"])
         changed = {
             key
             for key in set(old["signatures"]) | set(signatures)
@@ -406,6 +427,7 @@ def evaluate(contract, snapshot):
             question,
             sorted(rows.values(), key=lambda r: (r["id"], r["origin"])),
             overdue,
+            census_wire,
         )
         mode = "delta"
     contributions = {

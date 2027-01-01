@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 
 from ..derived.model import DerivedError, timestamp
+from .restore_readiness import serving_access
 from .worker_runtime import BoundedWorker
 from .worker_tasks import WorkerLease, WorkerLimits
 
@@ -85,11 +86,10 @@ class RefreshHost:
 
     async def _apply(self, task, checkpoint):
         lease = WorkerLease(task, task.payload["fence"])
+        gate = self.restore_readiness
 
         async def apply():
-            if self.restore_readiness is None:
-                return await self.queue.apply(task, checkpoint)
-            async with self.restore_readiness.access(self.queue.repository, task.scope):
+            async with serving_access(self.queue.repository, gate, task.scope):
                 return await self.queue.apply(task, checkpoint)
 
         work = asyncio.create_task(apply())
@@ -123,6 +123,11 @@ class RefreshHost:
     async def run_once(self):
         if self._stop.is_set():
             return None
+        gate = self.restore_readiness
+        async with serving_access(self.queue.repository, gate):
+            return await self._run_once()
+
+    async def _run_once(self):
         if not self._initialized:
             try:
                 await self.queue.initialize()

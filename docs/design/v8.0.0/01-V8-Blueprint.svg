@@ -1,0 +1,323 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3024" height="2380" viewBox="0 0 3024 2380" role="img" aria-labelledby="title desc"><title id="title">Agent Memory V8  ·  多模型记忆引擎完整目标架构</title><desc id="desc">修订 11 设计提案，涵盖四个研发阶段。在线部分包括多源写入、双时态记忆与技能、按需联合取证以及核验交付。跨层服务管理依赖、遗忘、模型与索引。执行回执回流到观察端，获授权的轨迹在离线环境用于策略学习，通过独立验证后才允许发布。</desc><defs>
+<marker id="arr-k" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L12 6L0 12V0Z" fill="#102B40"/></marker>
+<marker id="arr-b" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L12 6L0 12V0Z" fill="#195D91"/></marker>
+<marker id="arr-t" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L12 6L0 12V0Z" fill="#00756F"/></marker>
+<marker id="arr-a" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L12 6L0 12V0Z" fill="#AD4F10"/></marker>
+<marker id="arr-p" viewBox="0 0 12 12" refX="10.5" refY="6" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L12 6L0 12V0Z" fill="#554287"/></marker>
+</defs>
+<rect x="0" y="0" width="3024" height="2380" rx="0" fill="#FFFFFF" stroke="none" stroke-width="2" />
+<g id="architecture">
+<path d="M82 83l38 -17 38 17 -38 17Z" fill="#FFFFFF" stroke="#102B40" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M82 66l38 -17 38 17 -38 17Z" fill="#FFFFFF" stroke="#102B40" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M82 49l38 -17 38 17 -38 17Z" fill="#E6F5F1" stroke="#00756F" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="184" y="91" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="58" fill="#102B40">Agent Memory V8</text>
+<path d="M707 38V102" fill="none" stroke="#AABDC7" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="749" y="91" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="52" fill="#102B40">多模型记忆引擎全景架构</text>
+<text x="2942" y="63" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="700" font-size="34" fill="#102B40">R11  目标设计</text>
+<text x="2942" y="107" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="500" font-size="25" fill="#425B6D">覆盖阶段 01–04   /   含规划与研究模块</text>
+</g>
+<g id="agent-host">
+<rect x="78" y="141" width="2868" height="126" rx="18" fill="#102B40" stroke="none" stroke-width="2" />
+<text x="113" y="196" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="33" fill="#FFFFFF">Agent 接入层</text>
+<text x="113" y="238" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="400" font-size="25" fill="#BDD3DF">多智能体 · SDK · MCP</text>
+<path d="M458 164V244" fill="none" stroke="#678296" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="636" y="193" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="26" fill="#A6E4DB">观察</text>
+<text x="636" y="239" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="600" font-size="32" fill="#FFFFFF">observe()</text>
+<text x="946" y="193" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="26" fill="#A6E4DB">归并</text>
+<text x="946" y="239" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="600" font-size="32" fill="#FFFFFF">consolidate()</text>
+<text x="1242" y="193" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="26" fill="#A6E4DB">读取</text>
+<text x="1242" y="239" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="600" font-size="32" fill="#FFFFFF">recall()</text>
+<text x="1510" y="193" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="26" fill="#A6E4DB">遗忘</text>
+<text x="1510" y="239" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="600" font-size="32" fill="#FFFFFF">forget()</text>
+<path d="M1675 164V244" fill="none" stroke="#678296" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="1992" y="195" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="31" fill="#FFFFFF">请求约束与工作上下文</text>
+<text x="1992" y="237" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#D2E4EC">主体 · 用途 · 两个时间坐标 · 全局预算</text>
+<path d="M2313 164V244" fill="none" stroke="#678296" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="2628" y="195" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="31" fill="#FFFFFF">宿主授权与工具执行</text>
+<text x="2628" y="237" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#D2E4EC">行动前再授权 · 幂等执行 · 结果登记</text>
+</g>
+<g id="feedback">
+<rect x="78" y="339" width="2868" height="844" rx="23" fill="#F2F6F8" stroke="none" stroke-width="2" />
+<text x="105" y="396" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#AD4F10">01</text>
+<text x="171" y="396" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#102B40">事件写入与知识归并</text>
+<text x="758" y="396" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#AD4F10">02</text>
+<text x="824" y="396" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#102B40">多层记忆与时态关系</text>
+<text x="1490" y="396" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#AD4F10">03</text>
+<text x="1556" y="396" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#102B40">按需召回与联合选证</text>
+<text x="2360" y="396" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#AD4F10">04</text>
+<text x="2426" y="396" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#102B40">推理核验与交付</text>
+<path d="M555 268V420" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<path d="M2009 268V420" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<path d="M2843 424V270" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M2502 268V302H2026Q2009 274 1992 302H632V270" fill="none" stroke="#00756F" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<rect x="978" y="276" width="750" height="50" rx="8" fill="#FFFFFF" stroke="none" stroke-width="2" />
+<text x="1353" y="312" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="27" fill="#00756F">执行回执、失败原因和用户更正作为新观察写回</text>
+</g>
+<g id="ingestion">
+<rect x="105" y="426" width="565" height="124" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="387.5" y="480" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">多源事件与轨迹</text>
+<text x="387.5" y="523" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">对话 · 文档 · 图像 · 工具请求与回执</text>
+<path d="M387 551V585" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="105" y="590" width="565" height="202" rx="15" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.5" />
+<text x="387" y="638" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">多粒度抽取与原文对齐</text>
+<rect x="128" y="663" width="156" height="49" rx="24" fill="#EDF5FB" stroke="none" stroke-width="2" />
+<text x="206" y="697" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">开放抽取</text>
+<rect x="304" y="663" width="156" height="49" rx="24" fill="#EDF5FB" stroke="none" stroke-width="2" />
+<text x="382" y="697" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">模式引导</text>
+<rect x="480" y="663" width="156" height="49" rx="24" fill="#EDF5FB" stroke="none" stroke-width="2" />
+<text x="558" y="697" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">严格约束</text>
+<text x="387" y="759" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">原子事实 · 时间归一化 · 精确引文定位</text>
+<path d="M387 793V830" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="105" y="835" width="565" height="163" rx="15" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.5" />
+<text x="387" y="884" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">实体消歧与增量归并</text>
+<text x="387" y="927" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">别名解析 · 同值合并 · 定向更正</text>
+<text x="387" y="967" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">保留否定与例外，歧义项待核</text>
+<path d="M387 999V1031" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="105" y="1036" width="565" height="120" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="387.5" y="1088" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">版本化准入与提交</text>
+<text x="387.5" y="1131" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">核验权限与来源，版本冲突时重算</text>
+</g>
+<g id="memory">
+<path d="M758 452V521C758 563 1396 563 1396 521V452Z" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"  />
+<ellipse cx="1077" cy="452" rx="319" ry="26" stroke="#82B5AF" stroke-width="2.5" fill="#DFF1ED"/>
+<text x="1077" y="510" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">L0 原文与事件记忆</text>
+<text x="1077" y="544" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">事件 ID · 来源修订 · 轮次与原文区间</text>
+<path d="M671 489H754" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M1077 554V586" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" stroke-dasharray="6 6"/>
+<rect x="758" y="590" width="638" height="259" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="1077" y="640" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="33" fill="#00756F">双时态事实与实体关系图</text>
+<rect x="782" y="660" width="590" height="55" rx="9" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="801" y="697" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="27" fill="#00756F">known_at</text>
+<text x="1351" y="697" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="500" font-size="25" fill="#102B40">重建当时已知的最新修订</text>
+<rect x="782" y="728" width="590" height="55" rx="9" fill="#EDF5FB" stroke="none" stroke-width="2" />
+<text x="801" y="765" font-family="Liberation Sans, Arial, sans-serif" text-anchor="start" font-weight="700" font-size="27" fill="#195D91">valid_at</text>
+<text x="1351" y="765" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="500" font-size="25" fill="#102B40">再筛选目标时刻生效的事实</text>
+<text x="1077" y="825" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">已接纳  /  待核  /  冲突  /  未知</text>
+<path d="M671 1096H711V802H754" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M1077 850V883" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<rect x="758" y="888" width="638" height="268" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="785" y="943" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="29" fill="#00756F">工作记忆</text>
+<text x="953" y="943" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="25" fill="#102B40">任务目标 · 中间状态 · 未履约承诺</text>
+<path d="M782 977H1370" fill="none" stroke="#CFDBE0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="785" y="1032" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="29" fill="#00756F">长期视图</text>
+<text x="953" y="1032" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="25" fill="#102B40">层级摘要 · 偏好 · 长期问答</text>
+<path d="M782 1066H1370" fill="none" stroke="#CFDBE0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="785" y="1121" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="29" fill="#00756F">技能记忆</text>
+<text x="953" y="1121" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="25" fill="#102B40">前置条件 · 反例 · 工具版本</text>
+</g>
+<g id="research">
+<path d="M1398 719H1443V489H1486" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M1397 1021H1443V719" fill="none" stroke="#00756F" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  stroke-dasharray="9 7"/>
+<circle cx="1443" cy="719" r="5.5" fill="#00756F" stroke="none" stroke-width="2"/>
+<rect x="1490" y="426" width="776" height="124" rx="15" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.5" />
+<text x="1878" y="480" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">查询规划与 AND / OR 前提图</text>
+<text x="1878" y="523" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">授权、时点与擦除过滤 · 必要条件、替代证据与互斥约束</text>
+<path d="M1878 551V620" fill="none" stroke="#102B40" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"  />
+<rect x="1540" y="562" width="673" height="46" rx="0" fill="#F2F6F8" stroke="none" stroke-width="2" />
+<text x="1878" y="594" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="26" fill="#102B40">词法与向量独立召回，实体与时间按需追加</text>
+<path d="M1577 620H2179" fill="none" stroke="#102B40" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1577 620V641" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="1490" y="645" width="174" height="100" rx="12" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.4" />
+<text x="1577" y="686" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">词法</text>
+<text x="1577" y="724" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="24" fill="#195D91">BM25</text>
+<path d="M1577 747V766" fill="none" stroke="#425B6D" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1778 620V641" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="1691" y="645" width="174" height="100" rx="12" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.4" />
+<text x="1778" y="686" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">向量</text>
+<text x="1778" y="724" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="24" fill="#195D91">Dense</text>
+<path d="M1778 747V766" fill="none" stroke="#425B6D" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1978 620V641" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="1891" y="645" width="174" height="100" rx="12" fill="#EDF5FB" stroke="#A5C2D5" stroke-width="2.4" />
+<text x="1978" y="686" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">实体</text>
+<text x="1978" y="724" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="24" fill="#195D91">Entity</text>
+<path d="M1978 747V766" fill="none" stroke="#425B6D" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M2179 620V641" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="2092" y="645" width="174" height="100" rx="12" fill="#EDF5FB" stroke="#A5C2D5" stroke-width="2.4" />
+<text x="2179" y="686" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">时间</text>
+<text x="2179" y="724" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="24" fill="#195D91">Temporal</text>
+<path d="M2179 747V766" fill="none" stroke="#425B6D" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1577 766H2179" fill="none" stroke="#425B6D" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1878 766V791" fill="none" stroke="#102B40" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-k)" />
+<rect x="1490" y="795" width="776" height="207" rx="15" fill="#FFFAF0" stroke="#D39250" stroke-width="2.5" />
+<text x="1878" y="841" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="33" fill="#AD4F10">预算约束下的证据组合优化</text>
+<text x="1878" y="885" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#102B40">融合与重排 · 跨窗整轮保序 · 保留更正、否定和例外</text>
+<text x="1878" y="929" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">小规模用位图动态规划，大规模用束搜索和局部交换</text>
+<text x="1878" y="971" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="26" fill="#AD4F10">覆盖全部必要前提，核对反证，按原序打包</text>
+<path d="M1878 1003V1031" fill="none" stroke="#AD4F10" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-a)" />
+<rect x="1490" y="1036" width="776" height="120" rx="15" fill="#FFFAF0" stroke="#D39250" stroke-width="2.5" />
+<text x="1878" y="1088" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#AD4F10">缺口检测与多轮补查</text>
+<text x="1878" y="1131" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">先重选，再查缺失前提，预算不足或无增益即停</text>
+<path d="M1490 1093H1465V569H1524V553" fill="none" stroke="#AD4F10" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-a)" stroke-dasharray="10 8"/>
+</g>
+<g id="answer">
+<rect x="2360" y="426" width="560" height="124" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="2640" y="480" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">结论登记与多智能体交接</text>
+<text x="2640" y="523" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">按角色交接最小字段、分歧和缺口</text>
+<rect x="2360" y="590" width="560" height="197" rx="15" fill="#FFFFFF" stroke="#82B5AF" stroke-width="2.5" />
+<text x="2640" y="642" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="33" fill="#00756F">四项独立终验</text>
+<rect x="2385" y="665" width="247" height="47" rx="8" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="2508.5" y="698" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#102B40">结论与引文</text>
+<rect x="2648" y="665" width="247" height="47" rx="8" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="2771.5" y="698" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#102B40">全部处理输入</text>
+<rect x="2385" y="725" width="247" height="47" rx="8" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="2508.5" y="758" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#102B40">范围与反证</text>
+<rect x="2648" y="725" width="247" height="47" rx="8" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="2771.5" y="758" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#102B40">当前授权版本</text>
+<path d="M2640 589V554" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M2267 490H2311V690H2356" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<rect x="2277" y="535" width="68" height="99" rx="5" fill="#F2F6F8" stroke="none" stroke-width="2" />
+<text x="2311" y="574" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="22" fill="#00756F">免模型</text>
+<text x="2311" y="608" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#00756F">直查</text>
+<rect x="2360" y="827" width="560" height="124" rx="15" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.5" />
+<text x="2640" y="881" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">逐条绑定结论与依据</text>
+<text x="2640" y="924" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">有据回答 · 行动建议 · 澄清或拒答</text>
+<path d="M2640 826V791" fill="none" stroke="#195D91" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-b)" />
+<rect x="2360" y="990" width="560" height="166" rx="15" fill="#FFFFFF" stroke="#A5C2D5" stroke-width="2.5" />
+<text x="2640" y="1039" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="32" fill="#102B40">模型阅读与确定性复算</text>
+<text x="2640" y="1082" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="26" fill="#425B6D">多跳核对身份、时点、单位与操作数</text>
+<text x="2640" y="1124" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">完整集合与同步进度支撑计数和判空</text>
+<path d="M2640 989V955" fill="none" stroke="#195D91" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-b)" />
+<path d="M2267 1096H2356" fill="none" stroke="#AD4F10" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-a)" />
+</g>
+<g id="maintenance">
+<path d="M1077 1157V1204" fill="none" stroke="#00756F" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  stroke-dasharray="7 6"/>
+<path d="M2640 1157V1204" fill="none" stroke="#00756F" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"  stroke-dasharray="7 6"/>
+<rect x="78" y="1205" width="2868" height="165" rx="16" fill="#FFFFFF" stroke="#9DC7C0" stroke-width="2.3" />
+<rect x="79" y="1206" width="503" height="163" rx="15" fill="#E6F5F1" stroke="none" stroke-width="2" />
+<text x="110" y="1269" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="32" fill="#00756F">依赖追踪与长期维护</text>
+<text x="110" y="1321" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="26" fill="#425B6D">更正 · 到期 · 撤权 · 遗忘</text>
+<text x="864" y="1254" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">反向依赖与空结果覆盖</text>
+<text x="864" y="1298" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">绑定来源、范围和生效边界</text>
+<text x="864" y="1338" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">新记录也能使旧结论失效</text>
+<text x="1436" y="1254" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">内容与新鲜度分离</text>
+<text x="1436" y="1298" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">可证明无关时只更新证明</text>
+<text x="1436" y="1338" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">影响可分离时局部重算</text>
+<text x="2015" y="1254" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">失效传播与擦除</text>
+<text x="2015" y="1298" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">阻止读取旧值，清理派生数据</text>
+<text x="2015" y="1338" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">过期任务不得回写</text>
+<text x="2605" y="1254" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">恢复前重放删除日志</text>
+<text x="2605" y="1298" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">复核恢复代次与处理水位</text>
+<text x="2605" y="1338" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">离线副本同步撤权后再用</text>
+<path d="M1111 1288h71" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M1681 1288h71" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+<path d="M2256 1288h71" fill="none" stroke="#00756F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-t)" />
+</g>
+<g id="persistence">
+<rect x="78" y="1392" width="2868" height="180" rx="16" fill="#F2F6F8" stroke="#C2D1D8" stroke-width="2" />
+<text x="110" y="1462" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="32" fill="#102B40">持久存储与索引</text>
+<text x="110" y="1517" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="25" fill="#425B6D">按访问域、实体和时间分区</text>
+<path d="M582 1413V1551" fill="none" stroke="#CFDBE0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="864" y="1446" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">权威事务与任务队列</text>
+<text x="864" y="1492" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">SQLite  /  PostgreSQL</text>
+<text x="864" y="1535" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">原文对象存储 · 异步幂等任务</text>
+<text x="1436" y="1446" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">全文与向量索引</text>
+<text x="1436" y="1492" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">Unicode · FTS5 · tsvector</text>
+<text x="1436" y="1535" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">sqlite-vec  /  pgvector</text>
+<text x="2015" y="1446" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">索引演进与一致性</text>
+<text x="2015" y="1492" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">按模型、维度、前缀隔离</text>
+<text x="2015" y="1535" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">双写回填 · 切换回滚 · 回表校验</text>
+<text x="2605" y="1446" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#102B40">百万至千万 Token 分层读取</text>
+<text x="2605" y="1492" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">主题与关键词并查 · 增量补齐</text>
+<text x="2605" y="1535" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">逐层展开到原始轮次或图像区域</text>
+<path d="M1145 1422V1543" fill="none" stroke="#C4D2D8" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1720 1422V1543" fill="none" stroke="#C4D2D8" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M2295 1422V1543" fill="none" stroke="#C4D2D8" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+</g>
+<g id="model-runtime">
+<rect x="78" y="1595" width="2868" height="226" rx="16" fill="#EDF5FB" stroke="#ACC7DC" stroke-width="2.3" />
+<text x="110" y="1650" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="33" fill="#195D91">多模型运行时</text>
+<text x="110" y="1699" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="26" fill="#102B40">按子任务实测表现路由</text>
+<text x="110" y="1744" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="400" font-size="25" fill="#425B6D">独立核对发送权限与配额</text>
+<text x="110" y="1787" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="400" font-size="25" fill="#425B6D">上下文与推理预算分别预留</text>
+<path d="M582 1619V1795" fill="none" stroke="#B6CDDC" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="868" y="1648" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="30" fill="#102B40">能力画像与执行策略</text>
+<text x="868" y="1699" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">上下文 · 结构化输出 · 工具 · 并发</text>
+<text x="868" y="1744" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">任务成功率 · 样本量 · 成本 · 时延</text>
+<text x="868" y="1787" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#425B6D">整批或原子抽取 · 受限修复重试</text>
+<path d="M1125 1690H1191" fill="none" stroke="#195D91" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-b)" />
+<rect x="1210" y="1621" width="314" height="99" rx="11" fill="#FFFFFF" stroke="#A6C0D6" stroke-width="2" />
+<text x="1367" y="1663" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">抽取</text>
+<text x="1367" y="1701" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">Extractor</text>
+<path d="M1367 1721v18" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<rect x="1553" y="1621" width="314" height="99" rx="11" fill="#FFFFFF" stroke="#A6C0D6" stroke-width="2" />
+<text x="1710" y="1663" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">向量化</text>
+<text x="1710" y="1701" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">Embedding</text>
+<path d="M1710 1721v18" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<rect x="1896" y="1621" width="314" height="99" rx="11" fill="#FFFFFF" stroke="#A6C0D6" stroke-width="2" />
+<text x="2053" y="1663" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">重排</text>
+<text x="2053" y="1701" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">Reranker</text>
+<path d="M2053 1721v18" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<rect x="2239" y="1621" width="314" height="99" rx="11" fill="#FFFFFF" stroke="#A6C0D6" stroke-width="2" />
+<text x="2396" y="1663" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">阅读</text>
+<text x="2396" y="1701" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">Reader</text>
+<path d="M2396 1721v18" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<rect x="2582" y="1621" width="314" height="99" rx="11" fill="#FFFFFF" stroke="#A6C0D6" stroke-width="2" />
+<text x="2739" y="1663" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="28" fill="#102B40">提议复核</text>
+<text x="2739" y="1701" font-family="Liberation Sans, Arial, sans-serif" text-anchor="middle" font-weight="500" font-size="25" fill="#195D91">Verifier</text>
+<path d="M2739 1721v18" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1367 1739H2739" fill="none" stroke="#6691B1" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"  />
+<text x="2053" y="1789" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="500" font-size="26" fill="#195D91">适配器    OpenAI 兼容服务   /   Anthropic   /   Gemini   /   vLLM   /   SGLang   /   Ollama   /   Transformers</text>
+</g>
+<g id="learning">
+<rect x="78" y="1845" width="2868" height="322" rx="19" fill="#F3F1FB" stroke="#C5BDE2" stroke-width="2.2" />
+<text x="109" y="1903" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="36" fill="#554287">离线经验学习与策略发布</text>
+<text x="2911" y="1901" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="500" font-size="26" fill="#554287">学习只影响获准的动作，事实准入和权限仍由内核裁决</text>
+<rect x="2360" y="1931" width="558" height="204" rx="15" fill="#FFFFFF" stroke="#C6BADF" stroke-width="2.5" />
+<text x="2639" y="1980" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="30" fill="#554287">授权轨迹与同快照回放</text>
+<text x="2639" y="2026" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">历史前缀 · 可选动作 · 选择概率</text>
+<text x="2639" y="2065" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">输入版本 · 工具反馈 · 延迟收益</text>
+<text x="2639" y="2104" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">训练与留出数据隔离</text>
+<rect x="1430" y="1931" width="840" height="204" rx="15" fill="#FFFFFF" stroke="#C6BADF" stroke-width="2.5" />
+<text x="1850" y="1980" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="30" fill="#554287">写入、检索与技能选择分别学习</text>
+<text x="1850" y="2026" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">写入蒸馏学习新建、修订或保持</text>
+<text x="1850" y="2065" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">检索先蒸馏低成本策略，再对照 GRPO</text>
+<text x="1850" y="2104" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">技能提炼保留前提和反例，跨任务与工具版本验证</text>
+<rect x="744" y="1931" width="599" height="204" rx="15" fill="#FFFFFF" stroke="#C6BADF" stroke-width="2.5" />
+<text x="1043.5" y="1980" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="30" fill="#554287">独立评测与消融</text>
+<text x="1043.5" y="2026" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">同模型、同预算比较证据与行动</text>
+<text x="1043.5" y="2065" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">动态记忆向量作为独立候选通道</text>
+<text x="1043.5" y="2104" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">按用户隔离，撤回后应能重建</text>
+<rect x="105" y="1931" width="550" height="204" rx="15" fill="#FFFFFF" stroke="#C6BADF" stroke-width="2.5" />
+<text x="380" y="1980" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="30" fill="#554287">策略注册与灰度发布</text>
+<text x="380" y="2026" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">质量、权限与开销达标后启用</text>
+<text x="380" y="2065" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">独立切换写入、检索或技能策略</text>
+<text x="380" y="2104" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="25" fill="#102B40">异常回退到上一稳定版本</text>
+<path d="M2359 2033H2274" fill="none" stroke="#554287" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-p)" />
+<path d="M1429 2033H1347" fill="none" stroke="#554287" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-p)" />
+<path d="M743 2033H659" fill="none" stroke="#554287" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-p)" />
+<path d="M2948 204H2984V2033H2922" fill="none" stroke="#554287" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-p)" stroke-dasharray="12 9"/>
+<path d="M104 2033H39V205H74" fill="none" stroke="#554287" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arr-p)" stroke-dasharray="12 9"/>
+<rect x="2963" y="849" width="42" height="231" rx="0" fill="#FFFFFF" stroke="none" stroke-width="2" />
+<text x="2984" y="880" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">授</text>
+<text x="2984" y="913" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">权</text>
+<text x="2984" y="946" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">轨</text>
+<text x="2984" y="979" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">迹</text>
+<text x="2984" y="1012" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">回</text>
+<text x="2984" y="1045" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">放</text>
+<rect x="18" y="849" width="42" height="198" rx="0" fill="#FFFFFF" stroke="none" stroke-width="2" />
+<text x="39" y="880" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">已</text>
+<text x="39" y="913" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">验</text>
+<text x="39" y="946" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">证</text>
+<text x="39" y="979" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">策</text>
+<text x="39" y="1012" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="23" fill="#554287">略</text>
+</g>
+<g id="independent-evaluation">
+<rect x="78" y="2192" width="2868" height="130" rx="15" fill="#102B40" stroke="none" stroke-width="2" />
+<text x="109" y="2246" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="700" font-size="32" fill="#FFFFFF">独立验收</text>
+<text x="109" y="2290" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="400" font-size="24" fill="#BED4DE">固定分母 · 分组配对</text>
+<text x="759" y="2246" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#FFFFFF">长程记忆与问答</text>
+<text x="759" y="2291" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="23" fill="#D5E7EF">LongMemEval-S  /  LoCoMo  /  BEAM 1M 与 10M</text>
+<text x="1464" y="2246" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#FFFFFF">证据损失归因</text>
+<text x="1464" y="2291" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="23" fill="#D5E7EF">候选覆盖 → 预算可行 → 上下文保留 → 有据正确</text>
+<text x="2068" y="2246" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#FFFFFF">行动与泛化</text>
+<text x="2068" y="2291" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="23" fill="#D5E7EF">成对行动正确率 · 误翻转 · 净收益</text>
+<text x="2632" y="2246" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="700" font-size="29" fill="#FFFFFF">三档模型与全周期成本</text>
+<text x="2632" y="2291" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-weight="450" font-size="23" fill="#D5E7EF">强模型 · 低成本 API · 本地模型  /  P50 与 P95</text>
+<path d="M374 2218V2298" fill="none" stroke="#577588" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1115 2218V2298" fill="none" stroke="#577588" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M1810 2218V2298" fill="none" stroke="#577588" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+<path d="M2319 2218V2298" fill="none" stroke="#577588" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"  />
+</g>
+<text x="80" y="2362" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="start" font-weight="500" font-size="23" fill="#425B6D">Agent Memory V8    /    R11 架构提案    ·    设计基线 dev/v8 @ cf8059a1</text>
+<text x="2943" y="2362" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="end" font-weight="400" font-size="23" fill="#425B6D">实线表示主数据流，虚线表示依赖或条件反馈。图中包含未实现模块，SOTA 需在同口径评测中验证。</text>
+</svg>

@@ -23,6 +23,10 @@ def parser() -> argparse.ArgumentParser:
         type=Path,
         help="externally maintained deletion checkpoint manifest for a restored instance",
     )
+    result.add_argument(
+        "--restore-recovery-id",
+        help="external ID of the completed SQLite recovery (requires --restore-checkpoints)",
+    )
     result.add_argument("--ontology-id")
     result.add_argument("--ontology-registry", type=Path, default=Path("ontology-registry.db"))
     result.add_argument("--ontology-backend", choices=("sqlite", "postgres"), default="sqlite")
@@ -64,11 +68,12 @@ def _static_resolver(args: argparse.Namespace) -> StaticIdentityResolver:
 
 
 def main() -> None:
-    args = parser().parse_args()
+    options = parser()
+    args = options.parse_args()
+    if args.restore_recovery_id is not None and args.restore_checkpoints is None:
+        options.error("--restore-recovery-id requires --restore-checkpoints")
     readiness = None
     if args.restore_checkpoints is not None:
-        from agent_memory.operations.restore_readiness import RestoreReadiness
-
         def latest():
             entries = json.loads(args.restore_checkpoints.read_bytes())["partitions"]
             pins = {MemoryScope(**entry["scope"]): entry["checkpoint"] for entry in entries}
@@ -76,7 +81,18 @@ def main() -> None:
                 raise ValueError("duplicate restore partition")
             return pins
 
-        readiness = RestoreReadiness(latest)
+        if args.restore_recovery_id is None:
+            from agent_memory.operations.restore_readiness import RestoreReadiness
+
+            readiness = RestoreReadiness(latest)
+        else:
+            from agent_memory.operations.retention import RetentionError
+            from agent_memory.operations.sqlite_restore_readiness import SQLiteRestoreReadiness
+
+            try:
+                readiness = SQLiteRestoreReadiness(latest, recovery_id=args.restore_recovery_id)
+            except RetentionError as error:
+                options.error(f"--restore-recovery-id: {error.code}")
     provider = build_local_kernel(args.database, restore_readiness=readiness)
     asyncio.run(provider.initialize())
     if args.transport == "stdio":

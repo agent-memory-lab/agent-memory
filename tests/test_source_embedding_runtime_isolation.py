@@ -18,6 +18,7 @@ from test_source_embeddings import Port, rows, setup
 from agent_memory.derived import ObservationService
 from agent_memory.retrieval.model_contracts import ModelError
 from agent_memory.retrieval.source_embeddings import (
+    BODY,
     HEADER,
     GovernedSourceEmbeddings,
     SourceEmbeddingAuthority,
@@ -213,6 +214,52 @@ def test_separate_thread_replacement_fences_old_publication_and_cleanup(store):
             assert current.cache_hit and not other.cache_hit
             assert port.calls == 0 and other_calls == 1
             assert (await rows(engine.repository, scope, HEADER))[0]["payload"]["state"] == "ready"
+
+    asyncio.run(run())
+
+
+def test_independent_revoke_and_regrant_fences_inflight_embedding(store):
+    async def run():
+        async with store() as (engine, kernel, scope, clock):
+            authority, coords, ids, port, cache, trace = await primary_runtime(
+                engine, kernel, scope, clock
+            )
+            target = connection_target(engine.repository)
+
+            async def revoke_and_regrant():
+                async with independent_runtime(
+                    target, scope, clock, authority.configuration, coords
+                ) as (other, other_port, other_trace):
+                    before = await other.authority.prepare(coords, ids[0])
+                    for version, revoked in ((1, True), (2, False)):
+                        await other.authority.allow_processing(
+                            ids[0],
+                            readers=("alice",),
+                            purposes=("agent_context",),
+                            expires_at=clock[0] + timedelta(hours=1),
+                            expected_version=version,
+                            revoked=revoked,
+                        )
+                    after = await other.authority.prepare(coords, ids[0])
+                    assert before.key != after.key
+                    assert other_port.calls == 0
+                    return other_trace
+
+            async def during_dispatch():
+                # Both commits occur while the first runtime is waiting for its model.
+                other_trace = await asyncio.to_thread(lambda: asyncio.run(revoke_and_regrant()))
+                distinct_runtimes(trace, other_trace, target)
+
+            port.callback = during_dispatch
+            with pytest.raises(ModelError, match="model_input_changed"):
+                await cache.embed_source(coords, ids[0])
+            for kind in (HEADER, BODY):
+                records = await rows(engine.repository, scope, kind)
+                assert [r["payload"] for r in records] == [{"state": "expired"}]
+            port.callback = None
+            assert not (await cache.embed_source(coords, ids[0])).cache_hit
+            assert (await cache.embed_source(coords, ids[0])).cache_hit
+            assert port.calls == 2
 
     asyncio.run(run())
 

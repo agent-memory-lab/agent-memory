@@ -605,3 +605,47 @@ def test_parallel_temporal_plugin_preserves_backend_history_snapshot(store):
             await plugin.close()
 
     asyncio.run(scenario())
+
+
+def test_forgotten_temporary_value_leaves_only_its_own_interval_unknown(store):
+    async def scenario():
+        async with store() as (memory, clock):
+            first = await assert_fact(memory, clock, "A", 1, 1, explicit=False)
+            proof = await assert_fact(memory, clock, "A", 2, 2, explicit=False)
+            temporary = await assert_fact(memory, clock, "B", 5, 9, end=8)
+            await memory.forget(memory_ids=(temporary.event_id,), erase=True)
+            # Even after a new source covers the gap, its later correction must
+            # not turn older A into evidence for a day it no longer covered.
+            followup = await assert_fact(memory, clock, "C", 5, 10)
+            await memory.forget(memory_ids=(first.event_id,), erase=True)
+            await assert_fact(memory, clock, "C", 12, 15, corrects=followup.claim_ids[0])
+            assert await state(memory, 5, 16) == ()
+            assert await state(memory, 7, 16) == ()
+            for day in (4, 8, 11):
+                (a,) = await state(memory, day, 16)
+                assert a.value == "A" and a.provenance.source_event_ids == (proof.event_id,)
+            assert (await state(memory, 12, 16))[0].value == "C"
+            assert (await state(memory, 6, 11))[0].value == "C"
+
+    asyncio.run(scenario())
+
+
+def test_fragment_budget_overflow_rolls_back_and_allows_a_clean_retry(store, monkeypatch):
+    async def scenario():
+        async with store() as (memory, clock):
+            import agent_memory.retrieval.temporal_history as history
+
+            await assert_fact(memory, clock, "A", 1, 1)
+            removed = await assert_fact(memory, clock, "B", 5, 9, end=8)
+            await memory.forget(memory_ids=(removed.event_id,), erase=True)
+            with monkeypatch.context() as limited:
+                limited.setattr(history, "MAX_OBSERVATIONS_PER_KEY", 2)
+                with pytest.raises(ValueError, match="interval limit"):
+                    await assert_fact(memory, clock, "C", 10, 12, end=11, idempotency="retry")
+            assert await state(memory, 6, 12) == ()
+            assert (await state(memory, 10, 12))[0].value == "A"
+            retry = await assert_fact(memory, clock, "C", 10, 13, end=11, idempotency="retry")
+            assert not retry.duplicate and (await state(memory, 10, 14))[0].value == "C"
+            assert await state(memory, 6, 14) == ()
+
+    asyncio.run(scenario())

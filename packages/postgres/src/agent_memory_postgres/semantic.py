@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from hashlib import sha256
 
 from agent_memory import ForgetMode, ForgetResult, MemoryBlock, MemoryScope
+from agent_memory.domain import canonical_json
 from agent_memory.ports import EmbeddingProvider, MemoryProvider
 
 from .vector import PgVectorIndex
@@ -11,8 +13,8 @@ from .vector import PgVectorIndex
 class PgVectorBlockMemory:
     """Optional durable semantic search for evidence-backed memory blocks.
 
-    pgvector stores only vectors, block ids, and scope fields. The supplied provider
-    remains authoritative for both block contents and visibility checks.
+    The index binds each vector to a block version and digest. The supplied
+    provider remains authoritative for both block contents and visibility.
     """
 
     def __init__(
@@ -41,8 +43,40 @@ class PgVectorBlockMemory:
         return saved
 
     async def index_block(self, block: MemoryBlock) -> None:
+        digest = self._block_digest(block)
+        await self._require_current(block, digest)
         embedding = await self._embed_one(self._block_text(block))
-        await self._index.upsert(block.id, block.scope, embedding, model=self._model)
+        # The model call runs outside both stores. Recheck before publishing;
+        # the index also rejects late writers in its own conflict predicate.
+        await self._require_current(block, digest)
+        await self._index.upsert(
+            block.id,
+            block.scope,
+            embedding,
+            model=self._model,
+            block_version=block.version,
+            block_sha256=digest,
+        )
+
+    async def _require_current(self, block: MemoryBlock, digest: str) -> None:
+        current = await self._provider.read_block(block.scope, block.id)
+        if current is None or self._block_digest(current) != digest:
+            raise ValueError("memory block is no longer current")
+
+    def _block_digest(self, block: MemoryBlock) -> str:
+        # Keep field boundaries even when the title or content contains newlines.
+        payload = canonical_json(
+            [
+                "pgvector-block/1",
+                self._model,
+                block.scope.partition_key(),
+                block.id,
+                block.version,
+                block.title,
+                block.content,
+            ]
+        )
+        return sha256(payload.encode("utf-8")).hexdigest()
 
     async def reindex(self, blocks: Iterable[MemoryBlock]) -> int:
         count = 0
@@ -63,11 +97,17 @@ class PgVectorBlockMemory:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         embedding = await self._embed_one(text)
-        hits = await self._index.search(scope, embedding, limit=min(limit * 3, 1000))
+        hits = await self._index.search(
+            scope, embedding, model=self._model, require_binding=True, limit=min(limit * 3, 1000)
+        )
         blocks: list[MemoryBlock] = []
         for hit in hits:
             block = await self._provider.read_block(scope, hit.memory_id)
-            if block is not None:
+            if (
+                block is not None
+                and block.version == hit.block_version
+                and self._block_digest(block) == hit.block_sha256
+            ):
                 blocks.append(block)
             if len(blocks) == limit:
                 break

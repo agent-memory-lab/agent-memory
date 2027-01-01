@@ -29,6 +29,7 @@ from ..domain import (
     utc_now,
 )
 from ..lifecycle import CAPTURE_METADATA_KEY, capture_annotation, is_memory_context
+from ..operations.restore_readiness import native_restore_fence
 from ..ports import AdmissionRepository, AdmissionUnitOfWork
 from ..retrieval.atom_state import project_records
 from ..serialization import to_jsonable
@@ -249,6 +250,9 @@ class AdmissionEngine:
             else self.repository.unit_of_work()
         )
         async with context as uow:
+            # The captured serving generation must still hold after acquiring
+            # the write transaction, including idempotent first-result returns.
+            await native_restore_fence(self.repository, uow)
             for scope in sorted(
                 {s.partition_key(): s for s in [event.scope, *scopes]}.values(),
                 key=lambda s: s.partition_key(),
@@ -417,6 +421,7 @@ class AdmissionEngine:
         """Read the saved first result without rerunning an external generator."""
         self._require_support()
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(scope)
             stored = await uow.find_event_by_idempotency(scope, idempotency_key)
             if stored is None:
@@ -638,6 +643,7 @@ class AdmissionEngine:
             else self.repository.unit_of_work()
         )
         async with transaction as uow:
+            await native_restore_fence(self.repository, uow)
             for item in sorted([scope, target_scope], key=lambda s: s.partition_key()):
                 await uow.lock_admission_scope(item)
             row = await uow.get_admission_record(target_scope, identity)

@@ -19,7 +19,7 @@ from .analyzer import lexical_terms, query_content_anchors
 from .candidate_identity import SOURCE_PROOF_FIELDS, candidate_identity, citation_proof
 from .evidence import text_matches_source as _text_matches
 from .packing import source_ids, token_estimate
-from .temporal_history import temporal_candidates
+from .temporal_history import claim_as_known, temporal_candidates
 
 
 def require_validated_delivery(bundle: MemoryBundle) -> None:
@@ -117,8 +117,14 @@ def filter_delivery(bundle, *, query, valid_at, known_at, claims, atoms, atom_in
     legacy = [claim for claim in claims if not claim.key.startswith(ATOM_PREFIX)
               and not claim.id.startswith("atom-claim:")
               and not protected.intersection(claim.provenance.source_event_ids)]
-    canonical = {claim.id: claim for claim in (*legacy, *atoms)
-                 if source_ids(claim) and set(source_ids(claim)) <= claim_source_ids_live}
+    # A concurrent correction may have closed the snapshot since ranking.
+    # Re-project the authoritative rows before refreshing claims and items.
+    historical = query.known_at is not None or query.valid_at is not None
+    canonical = {
+        claim.id: claim_as_known(claim, known_at) if historical else claim
+        for claim in (*legacy, *atoms)
+        if source_ids(claim) and set(source_ids(claim)) <= claim_source_ids_live
+    }
     temporal = {item.id: item for item in temporal_candidates(
         tuple(canonical.values()), query.text, len(canonical),
     )}

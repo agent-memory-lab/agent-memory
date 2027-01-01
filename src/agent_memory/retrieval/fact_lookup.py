@@ -1,14 +1,22 @@
 """Host-registered point reads of a single native fact group."""
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 from types import MappingProxyType
 from typing import Protocol
 
+from ..claim_binding import matches_field, parse_object
 from ..consolidation.admission import fact_slot_key
 from ..domain import Citation, Claim, MemoryBundle, MemoryScope, ScopeLevel, canonical_json
+
+FACT_EVENT = "agent.memory.registered-fact"
+CORRECTION_PREFIX = FACT_EVENT + ".correction."
+
+
+def is_fact_event(event_type: str) -> bool:
+    return event_type == FACT_EVENT or event_type.startswith(CORRECTION_PREFIX)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +47,13 @@ class FactGroup:
         elif not (self.subject_id and self.predicate):
             raise ValueError("admitted fact group requires a subject and predicate")
 
+    def correction_event_type(self, scope: MemoryScope) -> str:
+        """Count corrections to this field without mixing unrelated fields."""
+        if not self.claim_key or self.value_template is not None:
+            raise ValueError("registered plain fact required")
+        identity = (scope.project(self.scope_level).partition_key(), self.claim_key)
+        return CORRECTION_PREFIX + sha256(canonical_json(identity).encode()).hexdigest()
+
     def key(self, scope: MemoryScope) -> str:
         return self.claim_key or fact_slot_key(
             scope.project(self.scope_level), self.subject_id, self.predicate
@@ -57,6 +72,54 @@ def registered_questions(questions: Mapping[str, FactGroup] | None):
     return MappingProxyType(routes)
 
 
+def registered_event_fields(
+    fields: Mapping[tuple[str, str], str] | None,
+    questions: Mapping[str, FactGroup],
+):
+    """Freeze host-adjudicated canonical event identities to registered plain fields."""
+    if fields is None:
+        return MappingProxyType({})
+    if not isinstance(fields, Mapping):
+        raise ValueError("invalid registered event field")
+    plain_keys = {
+        group.claim_key for group in questions.values()
+        if group.claim_key and group.value_template is None
+    }
+    bindings = {}
+    used = set()
+    for identity, key in fields.items():
+        if (
+            type(identity) is not tuple or len(identity) != 2
+            or any(type(part) is not str or not part or part != part.strip()
+                   or len(part) > 128 for part in identity)
+            or type(key) is not str or key not in plain_keys
+        ):
+            raise ValueError("invalid registered event field")
+        if key in used:
+            raise ValueError("ambiguous registered event field")
+        bindings[identity] = key
+        used.add(key)
+    return MappingProxyType(bindings)
+
+
+def validate_fact_pair(scope, groups):
+    """The first native pair port is restricted to two distinct local plain fields."""
+    if (
+        type(scope) is not MemoryScope
+        or type(groups) is not tuple
+        or len(groups) != 2
+        or any(
+            type(group) is not FactGroup
+            or not group.claim_key
+            or group.value_template is not None
+            or scope.project(group.scope_level) != scope
+            for group in groups
+        )
+        or groups[0].claim_key == groups[1].claim_key
+    ):
+        raise ValueError("two_distinct_local_plain_fact_groups_required")
+
+
 class FactGroupOverflow(ValueError):
     """All members are required to determine the state of this group."""
 
@@ -69,6 +132,7 @@ class FactSnapshot:
     history_rows_read: int = 0
     partial_reason: str | None = None
     source_quote: dict | None = None
+    registered_source: bool = False
 
 
 class FactGroupReader(Protocol):
@@ -170,17 +234,6 @@ class FactAnswer:
         return cls(status, claim.value, proofs, reason)
 
 
-def _unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("ambiguous JSON field")
-    return fields
-
-
-def _reject_constant(value):
-    raise ValueError("non-finite JSON number")
-
-
 def _value_binding(group, claim):
     if group.value_template is not None:
         if isinstance(claim.value, str) and (
@@ -190,18 +243,53 @@ def _value_binding(group, claim):
         return None
     if isinstance(claim.value, str) and claim.value == claim.text:
         return "literal_value"
-    if claim.text.lstrip().startswith("{"):
-        try:
-            fields = json.loads(
-                claim.text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
-            )
-        except (ValueError, RecursionError):
-            return None
-        if group.claim_key in fields and (
-            canonical_json(fields[group.claim_key]) == canonical_json(claim.value)
-        ):
-            return "json_field"
+    if claim.text.lstrip().startswith("{") and matches_field(claim.text, group.claim_key, claim.value):
+        return "json_field"
     return None
+
+
+def _registered_source(group, claim, row):
+    """Attest only the native registered write's exact field and original source.
+
+    Literal value binding alone cannot establish that a generic event really
+    describes the registered field. Keep this flag separate from source_quote:
+    existing point lookups may legitimately use other kinds of observations.
+    The database adapter supplies all columns from the same read snapshot.
+    """
+    if (
+        group.value_template is not None
+        or not group.claim_key
+        or claim.key != group.claim_key
+        or claim.provenance.extractor != "registered_fact"
+        or claim.provenance.source_event_ids != (row["id"],)
+        or row["partition_key"] != claim.scope.partition_key()
+        or not row["whole_source"]
+        or _value_binding(group, claim) != "literal_value"
+    ):
+        return False
+    event_type = group.correction_event_type(claim.scope) if claim.corrects_id else FACT_EVENT
+    if row["event_type"] != event_type:
+        return False
+    metadata = row["metadata_json"]
+    try:
+        if isinstance(metadata, str):
+            metadata = parse_object(metadata)
+        if not isinstance(metadata, Mapping) or set(metadata) != {
+            "claim_key", "valid_from", "corrects_id"
+        }:
+            return False
+        start = datetime.fromisoformat(metadata["valid_from"])
+        if (
+            start.utcoffset() is None
+            or start != claim.valid_from
+            or metadata["claim_key"] != claim.key
+            or metadata["corrects_id"] != claim.corrects_id
+        ):
+            return False
+        payload = f"{event_type}:{claim.text}:{canonical_json(metadata)}"
+        return sha256(payload.encode("utf-8")).hexdigest() == row["content_hash"]
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return False
 
 
 def attach_source_quote(group, snapshot, row):
@@ -213,6 +301,7 @@ def attach_source_quote(group, snapshot, row):
     start = row["position"] - 1
     return replace(
         snapshot,
+        registered_source=_registered_source(group, claim, row),
         source_quote={
             "source_event_id": row["id"],
             "event_content_hash": row["content_hash"],

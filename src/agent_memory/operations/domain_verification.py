@@ -17,6 +17,7 @@ from ..derived.model import DerivedError
 from ..domain import MemoryEvent, SourceAuthority, utc_now
 from ..retrieval.model_contracts import ModelError, digest
 from .refresh_demand import observed_clock
+from .restore_readiness import native_restore_fence
 from .retention import RetentionError
 from .source_revisions import source_is_current
 
@@ -241,6 +242,7 @@ class DomainVerificationQueue:
         await self._flush_clock_checkpoint()
         recovery_required = False
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(self.scope)
             await observed_clock(uow, self.scope, self.clock)
             now = self.clock()
@@ -296,6 +298,7 @@ class DomainVerificationQueue:
         """Commit a single-use attempt before any fact transaction can begin."""
         attempt = token_urlsafe(24)
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(self.scope)
             task = await uow.derived_get(self.scope, KIND, lease["id"])
             if (
@@ -454,6 +457,7 @@ class DomainVerificationQueue:
 
     async def _publish(self, lease, finding, clock, attempt):
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             await uow.lock_admission_scope(self.scope)
             task = await uow.derived_get(self.scope, KIND, lease["id"])
             if (
@@ -497,6 +501,7 @@ class DomainVerificationQueue:
             epoch = await uow.retention_epoch(self.scope)
             authorized = await self.authorize(uow, self.scope, task["tool_id"])
             observed = await observed_clock(uow, self.scope, clock)
+            await native_restore_fence(self.repository, uow)
             # The clock write may suspend while host authorization is revoked.
             # This is the last authority await, followed by a no-await local fence.
             authorized = authorized is True and await self.authorize(
@@ -558,6 +563,8 @@ class DomainVerificationQueue:
         try:
             if before_dispatch is not None:
                 await before_dispatch(self.scope)
+            async with self.repository.unit_of_work() as uow:
+                await native_restore_fence(self.repository, uow)
             async with asyncio.timeout(self.timeout):
                 result = await self.tools[lease["task"]["tool_id"]].verify(
                     deepcopy(lease["candidate"])

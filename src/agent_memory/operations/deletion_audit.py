@@ -23,6 +23,7 @@ from ..ports import MemoryProvider
 class DeletionAuditStatus(StrEnum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
+    NOT_APPLIED = "not_applied"
     FAILED = "failed"
 
 
@@ -253,13 +254,26 @@ class DeletionAuditService:
         request: ForgetRequest,
         *,
         actor: str,
+        block: bool = False,
     ) -> DeletionAuditReceipt:
-        if not actor.strip():
+        if type(block) is not bool or type(request.all_in_scope) is not bool:
+            raise ValueError("deletion selectors must be booleans")
+        if not isinstance(request.memory_ids, (list, tuple)):
+            raise ValueError("memory_ids must be a list or tuple")
+        # The caller may reuse its list during audit admission. Sign and execute
+        # the same immutable snapshot, including on the ordinary deletion path.
+        ids = tuple(request.memory_ids)
+        if bool(ids) == request.all_in_scope or any(type(i) is not str or not i.strip() for i in ids):
+            raise ValueError("provide nonempty target IDs or an entire scope")
+        if block and len(ids) != 1:
+            raise ValueError("block deletion requires one target")
+        request = replace(request, memory_ids=ids, mode=ForgetMode(request.mode))
+        if not isinstance(actor, str) or not actor.strip():
             raise ValueError("actor must not be empty")
         receipt = self._sign(
             DeletionAuditReceipt(
                 operation_id=str(uuid4()),
-                request_fingerprint=self._request_fingerprint(request),
+                request_fingerprint=self._request_fingerprint(request, block=block),
                 scope_fingerprint=self.scope_fingerprint(request.scope),
                 actor_fingerprint=self._digest(actor),
                 mode=request.mode,
@@ -280,7 +294,10 @@ class DeletionAuditService:
                 operation_id=receipt.operation_id,
             ) from error
         try:
-            result = await provider.forget(request)
+            if block:
+                result = await provider.forget_block(request.scope, request.memory_ids[0], request.mode)
+            else:
+                result = await provider.forget(request)
         except Exception:
             failed = self._sign(
                 replace(
@@ -299,7 +316,8 @@ class DeletionAuditService:
         completed = self._sign(
             replace(
                 receipt,
-                status=DeletionAuditStatus.SUCCEEDED,
+                status=(DeletionAuditStatus.NOT_APPLIED if block and not result.affected_artifacts
+                        else DeletionAuditStatus.SUCCEEDED),
                 completed_at=utc_now(),
                 affected_events=result.affected_events,
                 affected_claims=result.affected_claims,
@@ -341,10 +359,11 @@ class DeletionAuditService:
     def _sign(self, receipt: DeletionAuditReceipt) -> DeletionAuditReceipt:
         return replace(receipt, integrity_digest=self._receipt_digest(receipt))
 
-    def _request_fingerprint(self, request: ForgetRequest) -> str:
+    def _request_fingerprint(self, request: ForgetRequest, *, block: bool = False) -> str:
         return self._digest(
             _canonical(
                 {
+                    **({"selector": "block"} if block else {}),
                     "scope": request.scope.partition_key(),
                     "memory_ids": sorted(set(request.memory_ids)),
                     "all_in_scope": request.all_in_scope,

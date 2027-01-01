@@ -1,0 +1,63 @@
+name: V8 compact citation control on complete synthetic histories
+on:
+  push:
+    branches: [codex/v8-r12-native-premise-veto-1230]
+    paths: [.github/workflows/v8-native-smoke.yml]
+permissions:
+  contents: read
+concurrency:
+  group: v8-native-synthetic-35ef789f
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'agent-memory-lab/agent-memory' &&
+      github.event.repository.private == false &&
+      github.event.repository.visibility == 'public' &&
+      github.run_attempt == 1 && github.event.forced == false &&
+      github.event.before == '35ef789f4492cb343f74926cf863b06c7f06ae8f'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - name: Require standard public hosted Linux and sufficient resources
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 9500000
+          test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 11000000
+          sudo -n /usr/bin/unshare --net -- /usr/bin/true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Reuse the pinned local CPU Reader without any provider API
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --only-binary=:all: numpy==2.2.6
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --quiet --no-cache-dir llama-cpp-python==0.3.23
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          url="https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/Qwen3.5-9B-Q4_K_M.gguf"
+          curl -fsSL --retry 1 --max-time 900 --max-filesize 5700000000 "$url" -o "$RUNNER_TEMP/native.gguf"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $RUNNER_TEMP/native.gguf" | sha256sum -c -
+      - name: Run isolated synthetic QA once and print counters only
+        timeout-minutes: 24
+        run: |
+          set -euo pipefail
+          umask 077
+          # Drop privileges and the inherited environment before starting Python.
+          sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" OPENBLAS_NUM_THREADS=1 \
+            LD_LIBRARY_PATH="$pythonLocation/lib" PYTHONPATH="$GITHUB_WORKSPACE/src" \
+            "$(command -v python)" -B -m experiments.public_longmemeval.v8_native_smoke \
+            "$RUNNER_TEMP/native.gguf" --implicit 2>/dev/null
+      - name: Remove the local Reader
+        if: always()
+        run: rm -f "$RUNNER_TEMP/native.gguf"

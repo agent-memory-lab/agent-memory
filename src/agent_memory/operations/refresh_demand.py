@@ -19,6 +19,7 @@ from ..domain import utc_now
 from .facet_refresh import stale, valid_completion
 from .refresh_policy import RefreshLimits, RefreshPolicy
 from .refresh_processor import ObservationRefreshProcessor as ObservationRefreshProcessor
+from .restore_readiness import native_restore_fence
 from .worker_tasks import WorkerFailureDisposition, WorkerLease, WorkerTask, WorkerTaskStatus
 
 CONTRACT = "durable-coalescing/1"
@@ -358,6 +359,10 @@ class RefreshProcessor(Protocol):
 
 async def publish_coverage(uow, service, job, definition, *, manifest, now):
     """Called only inside the processor's checked content-publication transaction."""
+    # The content, its head and coverage receipt must roll back together if a
+    # restore began after snapshotting. Reuse the host's captured generation;
+    # a full journal verify here would open another write transaction.
+    await native_restore_fence(service.repository, uow)
     execution_id = job.get("refresh_execution")
     if execution_id is None:
         return
@@ -1215,6 +1220,7 @@ class RefreshDemandQueue:
     async def apply(self, task, checkpoint=None):
         processor = self._task_processor(task)
         async with self.repository.unit_of_work() as uow:
+            await native_restore_fence(self.repository, uow)
             await open_derived(uow, processor.scope)
             await observed_clock(uow, processor.scope, self.clock)
         snapshot = await processor.snapshot(task)

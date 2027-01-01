@@ -1,0 +1,294 @@
+{
+  "schema": "agent-memory-v8-interval-replay-validation/1",
+  "recorded_at": "2026-12-14T13:42:04.392554+08:00",
+  "base_commit": "33a1add54526388cc0790a3926ddce840e12fc2a",
+  "python": "3.13.5 (main, Aug 10 2026, 12:06:59) [GCC 14.2.0]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "dependency_versions": {
+    "pytest": "8.4.2",
+    "psycopg": "3.3.10",
+    "psycopg-pool": "3.3.4",
+    "agent-memory": "0.1.2",
+    "agent-memory-postgres": "0.1.2"
+  },
+  "database": {
+    "postgres": "16.2",
+    "pgvector": "0.6.2",
+    "environment": "isolated temporary cloud test instance",
+    "real_pg_dump": true,
+    "external_production_database": false
+  },
+  "required_environment": [
+    "AGENT_MEMORY_TEST_POSTGRES_DSN (test database only)",
+    "AGENT_MEMORY_ONTOLOGY_TEST_DSN (test database only)",
+    "pg_dump/psql matching the test server on PATH"
+  ],
+  "command": [
+    "python3.13",
+    "-m",
+    "pytest",
+    "-o",
+    "addopts=",
+    "-q",
+    "--tb=short",
+    "tests/test_v8_census_delivery.py",
+    "tests/test_v8_census_epochs.py",
+    "tests/test_v8_census_handoff.py",
+    "tests/test_v8_census_restore.py",
+    "tests/test_v8_census_revision_inputs.py",
+    "tests/test_v8_census_roles.py",
+    "tests/test_v8_census_windows.py",
+    "tests/test_v8_delivery_inputs.py",
+    "tests/test_v8_deterministic_reader.py",
+    "tests/test_v8_evidence_proof.py",
+    "tests/test_v8_evidence_proof_integration.py",
+    "tests/test_v8_historical_projection.py",
+    "tests/test_v8_history_routing.py",
+    "tests/test_v8_identity_epoch.py",
+    "tests/test_v8_identity_join.py",
+    "tests/test_v8_identity_join_integration.py",
+    "tests/test_v8_mvp.py",
+    "tests/test_v8_orion.py",
+    "tests/test_v8_postgres_census.py",
+    "tests/test_v8_postgres_restore.py",
+    "tests/test_v8_requirement_graph.py",
+    "tests/test_v8_restore_dispatch.py",
+    "tests/test_v8_restore_kernel_guard.py",
+    "tests/test_v8_restore_worker_guard.py",
+    "tests/test_v8_temporal_join.py",
+    "tests/test_v8_temporal_join_integration.py",
+    "tests/test_v8_verified_days.py",
+    "tests/test_v8_wave_budget_integration.py",
+    "tests/test_architecture.py",
+    "tests/test_registered_fact_lookup.py",
+    "tests/test_bitemporal_claims.py",
+    "tests/test_temporal_precision.py",
+    "tests/test_evidence_research.py",
+    "tests/test_evidence_research_integration.py",
+    "tests/test_evidence_research_reader.py",
+    "tests/test_lightweight_runtime.py",
+    "tests/test_restore_readiness.py",
+    "tests/test_purge_restore.py",
+    "tests/test_atom_admission.py",
+    "tests/test_atom_temporal.py",
+    "tests/test_source_embedding_runtime_isolation.py",
+    "packages/postgres/tests/test_migration_contract.py",
+    "packages/postgres/tests/test_uow_lifecycle.py",
+    "tests/test_bounded_state_reads.py",
+    "tests/test_sqlite_lexical_index.py",
+    "--junitxml=../mvp26.xml",
+    "-W",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    "-W",
+    "error::ResourceWarning"
+  ],
+  "combined": {
+    "tests": 802,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "passed": 802,
+    "seconds": 132.15,
+    "started_at": "2026-12-14T13:39:52.242554+08:00",
+    "junit_sha256": "e5112da7192d8981d0d9fd2e88e4ab203dc599f44ba21d9eb02ee23cd796ac6f"
+  },
+  "v8_passed_by_module": {
+    "test_v8_census_delivery": 18,
+    "test_v8_census_epochs": 13,
+    "test_v8_census_handoff": 16,
+    "test_v8_census_restore": 28,
+    "test_v8_census_revision_inputs": 8,
+    "test_v8_census_roles": 11,
+    "test_v8_census_windows": 14,
+    "test_v8_delivery_inputs": 6,
+    "test_v8_deterministic_reader": 10,
+    "test_v8_evidence_proof": 19,
+    "test_v8_evidence_proof_integration": 3,
+    "test_v8_historical_projection": 6,
+    "test_v8_history_routing": 5,
+    "test_v8_identity_epoch": 4,
+    "test_v8_identity_join": 16,
+    "test_v8_identity_join_integration": 46,
+    "test_v8_mvp": 18,
+    "test_v8_orion": 6,
+    "test_v8_postgres_census": 20,
+    "test_v8_postgres_restore": 25,
+    "test_v8_requirement_graph": 21,
+    "test_v8_restore_dispatch": 9,
+    "test_v8_restore_kernel_guard": 18,
+    "test_v8_restore_worker_guard": 12,
+    "test_v8_temporal_join": 15,
+    "test_v8_temporal_join_integration": 2,
+    "test_v8_verified_days": 4,
+    "test_v8_wave_budget_integration": 2
+  },
+  "v8_before": {
+    "tests": 369,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "passed": 369,
+    "seconds": 58.463,
+    "started_at": "2026-12-14T13:33:27.581820+08:00",
+    "junit_sha256": "506f7dfd2ca6afe1c4a2130f0b124033426e1400cfc4d85cfc0684843f22702c"
+  },
+  "prior_v8_case_names_missing": 0,
+  "overlapping_fast_check": {
+    "tests": 175,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "passed": 175,
+    "seconds": 8.393,
+    "started_at": "2026-12-14T13:39:58.267666+08:00",
+    "junit_sha256": "7c07a8013bd1b634756e62630ee52eef27dd8c1549f692170d9953921f9b974f"
+  },
+  "source_sha256": {
+    "packages/postgres/src/agent_memory_postgres/temporal_history.py": "03011eee9d8f192ae6a5d65dcda32f64bcfb408ed22941af49b91c76a5411899",
+    "src/agent_memory/retrieval/temporal_history.py": "5a5b29fefb8655a26c013e1d2834bbc13f1eb3309fd418bb11aa768d2f5f671a",
+    "tests/test_bitemporal_claims.py": "8c117f972d71f1f55a28dc6605a762bbaf31e8f56f24fc33834d8141c59130a0",
+    "tests/test_v8_mvp.py": "a4d6b47d65c8a334fcd19468f7aae416c824e03d5b26bdc640f5597fda61b168"
+  },
+  "verified": [
+    "All baseline V8 class and test names passed again",
+    "Archived and erased correction gaps survived reopen, subsequent writes, later correction and partial refill",
+    "Limited interval, corroboration cleanup and fragment budget rollback on both backends",
+    "PR #49 plan versus merge fact, three cutoff pairs on each backend"
+  ],
+  "scope_limits": [
+    "Project status replay with controlled arrival times, no production conversation corpus or real model QA",
+    "Existing histories already incorrectly republished before this change are not automatically reconstructed",
+    "Upgrade writers together. Older writers cannot interpret retained_windows.",
+    "GitHub Actions PostgreSQL 17/full CI is recorded separately against its head commit",
+    "Backup exercises use pg_dump; pg_basebackup, WAL and file-level physical restores were not tested",
+    "raw maintenance and standalone legacy queue/vector/ontology adapters need host quiescence",
+    "One recipient within one store. No external identity provider, transport or remote acknowledgement.",
+    "No paid model calls, holdout tuning, QA scores or production throughput measurements"
+  ],
+  "replay": {
+    "source_plan_blob": "761bb80a782a22aea18f5be52d1cffb8f7d40b47",
+    "pull_request": "https://github.com/agent-memory-lab/agent-memory/pull/49",
+    "merged_at": "2026-12-14T03:43:07Z",
+    "read_checks": 6,
+    "unexpected_unknown": 0,
+    "incorrect_citations": 0
+  },
+  "latency_probe": {
+    "setup": "Isolated instances, sequential, one key, P50 median and P95 nearest rank. Five correction warmups, reopen, ten read warmups. Ordinary writes without erasure.",
+    "order": [
+      "a1",
+      "b1",
+      "b2",
+      "a2"
+    ],
+    "a": "baseline",
+    "b": "candidate",
+    "data": {
+      "a1": {
+        "sqlite": {
+          "read": {
+            "n": 100,
+            "p50_ms": 9.179,
+            "p95_ms": 14.353
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 8.514,
+            "p95_ms": 13.203
+          }
+        },
+        "postgres": {
+          "read": {
+            "n": 100,
+            "p50_ms": 6.852,
+            "p95_ms": 9.95
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 18.163,
+            "p95_ms": 26.199
+          }
+        }
+      },
+      "b1": {
+        "sqlite": {
+          "read": {
+            "n": 100,
+            "p50_ms": 8.21,
+            "p95_ms": 13.365
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 7.472,
+            "p95_ms": 9.68
+          }
+        },
+        "postgres": {
+          "read": {
+            "n": 100,
+            "p50_ms": 6.944,
+            "p95_ms": 9.053
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 12.947,
+            "p95_ms": 14.373
+          }
+        }
+      },
+      "b2": {
+        "sqlite": {
+          "read": {
+            "n": 100,
+            "p50_ms": 7.657,
+            "p95_ms": 10.795
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 7.283,
+            "p95_ms": 11.711
+          }
+        },
+        "postgres": {
+          "read": {
+            "n": 100,
+            "p50_ms": 9.615,
+            "p95_ms": 14.993
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 14.031,
+            "p95_ms": 16.765
+          }
+        }
+      },
+      "a2": {
+        "sqlite": {
+          "read": {
+            "n": 100,
+            "p50_ms": 8.2,
+            "p95_ms": 11.634
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 6.73,
+            "p95_ms": 10.461
+          }
+        },
+        "postgres": {
+          "read": {
+            "n": 100,
+            "p50_ms": 9.375,
+            "p95_ms": 14.694
+          },
+          "correction": {
+            "n": 30,
+            "p50_ms": 15.705,
+            "p95_ms": 25.491
+          }
+        }
+      }
+    }
+  },
+  "phase_acceptance": false
+}

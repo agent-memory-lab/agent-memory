@@ -19,6 +19,7 @@ from .domain import (
     AtomExtractionReceipt,
     Claim,
     DecisionRecord,
+    Episode,
     EvaluationRecord,
     FeedbackPage,
     FeedbackReceipt,
@@ -30,16 +31,19 @@ from .domain import (
     MemoryBundle,
     MemoryChannel,
     MemoryEvent,
+    MemoryProposal,
     MemoryQuery,
     MemoryScope,
     MemoryUsage,
     OutcomeEvent,
     OutcomeStatus,
+    Procedure,
+    ProposalResult,
     RewardSignal,
     SourceAuthority,
 )
 from .extensions.loader import LoadedPlugin
-from .extensions.protocol import RetrievalCandidate
+from .extensions.protocol import ConsolidationResult, RetrievalCandidate
 from .extensions.registry import PluginKind, PluginRegistry
 from .operations.restore_readiness import RestoreReadiness
 from .ports import (
@@ -51,6 +55,7 @@ from .ports import (
     Reranker,
     supports_pipeline_guard,
 )
+from .reader import ReaderProfile
 from .retrieval.fact_lookup import FactAnswer, FactGroup
 from .retrieval.governed import RecallPipeline
 from .retrieval.lossless_packing import LosslessBudget
@@ -86,7 +91,7 @@ class AgentMemory:
     """Zero-config bounded facade over a lazily selected MemoryProvider."""
 
     __slots__ = ("_provider", "_recall_pipeline", "scope", "limits", "_initialized",
-                 "_require_delivery_guard")
+                 "_require_delivery_guard", "_reader_profile", "_default_limits")
 
     def __init__(
         self,
@@ -96,9 +101,12 @@ class AgentMemory:
         limits: MemoryLimits | None = None,
         recall_pipeline: RecallPipeline | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
     ) -> None:
         if type(require_delivery_guard) is not bool:
             raise ValueError("require_delivery_guard must be a bool")
+        if getattr(recall_pipeline, "requires_delivery_guard", False) is True:
+            require_delivery_guard = True
         if require_delivery_guard:
             from .extensions.provider_contract import validate_provider
             validate_provider(provider, require_delivery_guard=True)
@@ -107,6 +115,10 @@ class AgentMemory:
         self._recall_pipeline = recall_pipeline
         self.scope = scope
         self.limits = limits or MemoryLimits()
+        self._default_limits = self.limits if limits is None else None
+        if reader_profile is not None and type(reader_profile) is not ReaderProfile:
+            raise TypeError("reader_profile must be a ReaderProfile")
+        self._reader_profile = reader_profile
         self._initialized = False
 
     @classmethod
@@ -131,6 +143,7 @@ class AgentMemory:
         fact_questions: Mapping[str, FactGroup] | None = None,
         restore_readiness: RestoreReadiness | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
     ) -> AgentMemory:
         return cls(
             PluginRegistry().create_provider(
@@ -154,6 +167,7 @@ class AgentMemory:
             scope or MemoryScope(tenant_id="local", session_id="default"),
             limits=limits,
             recall_pipeline=recall_pipeline,
+            reader_profile=reader_profile,
             require_delivery_guard=require_delivery_guard,
         )
 
@@ -166,6 +180,7 @@ class AgentMemory:
         limits: MemoryLimits | None = None,
         recall_pipeline: RecallPipeline | None = None,
         require_delivery_guard: bool = False,
+        reader_profile: ReaderProfile | None = None,
         **config: Any,
     ) -> AgentMemory:
         return cls(
@@ -173,6 +188,7 @@ class AgentMemory:
             scope,
             limits=limits,
             recall_pipeline=recall_pipeline,
+            reader_profile=reader_profile,
             require_delivery_guard=require_delivery_guard,
         )
 
@@ -200,6 +216,68 @@ class AgentMemory:
             result = close()
             if isawaitable(result):
                 await result
+
+    async def observe(
+        self, content: str, *, idempotency_key: str | None = None,
+        source_uri: str | None = None, actor: str | None = None,
+        event_type: str | None = None,
+        pipeline: AtomExtractionPipeline | None = None,
+        authority: SourceAuthority | None = None, policy: AdmissionPolicy | None = None,
+    ) -> IngestResult | AtomExtractionReceipt:
+        """Choose one write path. Typed observation requires a complete trusted binding.
+
+        Ordinary observation has the same defaults and retry identity as remember.
+        An explicit event_type selects the ordinary extractor's event contract.
+        A typed observation is one atomic extraction, never a second generic write.
+        """
+        self._require_initialized()
+        if pipeline is None and authority is None and policy is None:
+            if event_type is not None and (type(event_type) is not str or not event_type.strip()):
+                raise ValueError("ordinary observation requires a nonempty event_type")
+            return await self.remember(
+                content, event_type="agent.memory" if event_type is None else event_type,
+                idempotency_key=idempotency_key, source_uri=source_uri,
+                actor="agent" if actor is None else actor,
+            )
+        if event_type is not None:
+            raise ValueError("typed observation cannot override event_type")
+        if not (isinstance(pipeline, AtomExtractionPipeline)
+                and isinstance(authority, SourceAuthority) and isinstance(policy, AdmissionPolicy)):
+            raise ValueError("typed observation requires pipeline, authority and policy")
+        return await self.extract_atoms(
+            content, pipeline=pipeline, authority=authority, policy=policy,
+            idempotency_key=idempotency_key, source_uri=source_uri,
+            actor="user" if actor is None else actor,
+        )
+
+    async def consolidate(self, result: ConsolidationResult) -> tuple[ProposalResult, ...]:
+        """Commit a trusted host's bounded, same-scope batch, not raw model output.
+
+        Native commit rechecks live sources in the transaction. The return value
+        contains claim decisions only. Episodes and procedures have no claim IDs.
+        """
+        self._require_initialized()
+        if type(result) is not ConsolidationResult:
+            raise TypeError("a host ConsolidationResult is required")
+        if result.claim_evidence_updates or result.procedure_rejections:
+            raise ValueError("non-publishable consolidation records must be handled by the host")
+        batches = ((result.claims, MemoryProposal), (result.episodes, Episode),
+                   (result.procedures, Procedure))
+        if any(type(items) is not tuple for items, _ in batches):
+            raise TypeError("consolidation batches must be immutable tuples")
+        if not 1 <= sum(len(items) for items, _ in batches) <= self.limits.max_claims_per_event:
+            raise ValueError("empty or oversized consolidation batch")
+        for items, kind in batches:
+            for item in items:
+                if type(item) is not kind or item.scope != self.scope:
+                    raise ValueError("invalid consolidation item or scope")
+                if kind is MemoryProposal and item.scope.project(item.scope_level) != self.scope:
+                    raise ValueError("consolidation cannot widen the active scope")
+        commit = getattr(self._provider, "commit_consolidation", None)
+        if not callable(commit):
+            raise NotImplementedError("provider does not support transactional consolidation")
+        async with self._serving_access():
+            return await commit(result)
 
     async def remember(
         self,
@@ -235,6 +313,25 @@ class AgentMemory:
             )
         )
 
+    async def remember_fact(
+        self, question: str, value: str, *, valid_from: datetime, idempotency_key: str,
+        corrects_id: str | None = None, actor: str = "agent",
+    ) -> IngestResult:
+        """Record a host-supplied text value. Correct a previous claim by its claim ID."""
+        self._require_initialized()
+        write = getattr(self._provider, "ingest_fact", None)
+        if not callable(write):
+            raise NotImplementedError("provider does not support registered fact writes")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("registered fact value must be nonempty text")
+        if len(value) > self.limits.max_event_characters:
+            raise ValueError("event exceeds max_event_characters")
+        return await write(
+            self.scope, question, value, valid_from=valid_from, corrects_id=corrects_id,
+            idempotency_key=idempotency_key, actor=actor,
+            max_metadata_bytes=self.limits.max_metadata_bytes,
+        )
+
     async def recall(
         self,
         text: str,
@@ -243,6 +340,7 @@ class AgentMemory:
         token_budget: int | None = None,
         valid_at: datetime | None = None,
         known_at: datetime | None = None,
+        reader_profile: ReaderProfile | None = None,
     ) -> MemoryBundle:
         self._require_initialized()
         if (
@@ -251,10 +349,16 @@ class AgentMemory:
         ):
             raise NotImplementedError("provider does not support bitemporal claims")
         bounded_limit = min(limit or self.limits.max_recall_items, self.limits.max_recall_items)
-        bounded_tokens = min(
-            token_budget or self.limits.max_context_tokens,
-            self.limits.max_context_tokens,
-        )
+        reader = self._reader_profile if reader_profile is None else reader_profile
+        if reader is None:
+            bounded_tokens = min(token_budget or self.limits.max_context_tokens, self.limits.max_context_tokens)
+        else:
+            if type(reader) is not ReaderProfile:
+                raise TypeError("reader_profile must be a ReaderProfile")
+            from .extensions.provider_contract import validate_provider
+            validate_provider(self._provider, require_delivery_guard=True)
+            host_limit = None if self.limits is self._default_limits else self.limits.max_context_tokens
+            base, bounded_tokens = reader.budget(text, host_limit, token_budget)
         query = MemoryQuery(
             scope=self.scope,
             text=text,
@@ -263,9 +367,17 @@ class AgentMemory:
             valid_at=valid_at,
             known_at=known_at,
         )
+        bundle = await self._recall_query(query, require_delivery_guard=reader is not None)
+        if reader is not None:
+            options = getattr(self._provider, "retrieval_options", None)
+            return reader.finalize(text, bundle, base, bounded_tokens,
+                                   lossless=getattr(options, "lossless_packing_budget", None))
+        return bundle
+
+    async def _recall_query(self, query: MemoryQuery, *, require_delivery_guard=False) -> MemoryBundle:
         handles_fact = getattr(self._provider, "handles_fact_question", None)
-        if (self._recall_pipeline is None or valid_at is not None or known_at is not None
-                or (callable(handles_fact) and handles_fact(text))):
+        if (self._recall_pipeline is None or query.valid_at is not None or query.known_at is not None
+                or (callable(handles_fact) and handles_fact(query.text))):
             bundle = await self._provider.retrieve(query)
         else:
             async with self._serving_access():
@@ -273,16 +385,122 @@ class AgentMemory:
                 bundle = await self._recall_pipeline.retrieve(query, current_state)
                 if supports_pipeline_guard(self._provider):
                     bundle = await self._provider.guard_pipeline_delivery(query, bundle)
-                elif self._require_delivery_guard:
+                elif self._require_delivery_guard or require_delivery_guard:
                     raise RuntimeError("required final delivery guard is unavailable")
                 else:
                     guard = getattr(self._provider, "guard_admission_bundle", None)
                     if callable(guard):
                         bundle = await guard(self.scope, bundle)
-        if self._require_delivery_guard:
+        if self._require_delivery_guard or require_delivery_guard:
             from .retrieval.delivery_guard import require_validated_delivery
             require_validated_delivery(bundle)
         return bundle
+
+    async def _evidence_candidates(self, text):
+        guard = getattr(self._provider, "guard_native_delivery", None)
+        if not callable(guard):
+            raise NotImplementedError("native evidence revalidation required")
+        handles = getattr(self._provider, "handles_fact_question", None)
+        if callable(handles) and handles(text):
+            raise ValueError("registered questions require recall_fact")
+        query = MemoryQuery(self.scope, text, limit=self.limits.max_recall_items,
+                            token_budget=self.limits.max_context_tokens)
+        retrieve = getattr(self._provider, "retrieve_event_candidates", None)
+        if self._recall_pipeline is None and callable(retrieve):
+            bundle = await retrieve(query)
+        else:
+            bundle = await self._recall_query(query)
+        return query, bundle, guard
+
+    async def prepare_evidence(self, text: str, premises=None, *, reader, input_budget=None,
+                               item_limit: int = 8):
+        """Prepare sources without invoking the Reader. Only declared alternatives can be covered.
+
+        A ranked packet is partial evidence, never a proof of truth or absence.
+        Any later model dispatch requires fresh authorization and source checks.
+        """
+        from .model_execution import BoundReader
+        from .retrieval.delivery_guard import snapshot_delivery_bundle
+        from .retrieval.minimum_evidence import EvidencePacket, minimum_evidence, still_available
+        from .retrieval.premise_discovery import ranked_evidence
+
+        self._require_initialized()
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        budget = reader.exact_input_budget if input_budget is None else input_budget
+        if type(budget) is not int or not 1 <= budget <= reader.exact_input_budget:
+            raise ValueError("invalid evidence input budget")
+        query, bundle, guard = await self._evidence_candidates(text)
+        snapshot = snapshot_delivery_bundle(bundle)
+        limits = dict(count_input=reader.evidence_counter(query, budget),
+                      input_budget=budget, item_limit=item_limit)
+        packet = (ranked_evidence(text, snapshot, **limits) if premises is None
+                  else minimum_evidence(snapshot, text, premises, **limits))
+        if packet.citations and not await still_available(guard, query, snapshot):
+            return EvidencePacket("delivery_changed")
+        return packet
+
+    async def answer_from_evidence(
+        self, text: str, premises=None, *, reader, discover: bool = False, selector=None,
+        item_limit: int = 8, search_limit: int = 1024,
+    ):
+        """Answer a current event question with a ModelRuntime-bound reader.
+
+        MemoryLimits bounds candidate recall independently of the reader route.
+        Pass trusted alternatives or opt into question-driven discovery. A
+        discovered answer is only a proposal over the current candidate pool.
+        An optional selector returns a one-based ordinal or abstains. It
+        uses its own route within the final Reader's total input budget.
+        """
+        from .model_execution import BoundReader
+
+        self._require_initialized()
+        if type(discover) is not bool or discover != (premises is None):
+            raise ValueError("provide premises or use discover=True, exclusively")
+        if type(reader) is not BoundReader:
+            raise TypeError("reader must be bound by ModelRuntime")
+        if selector is not None and (not discover or type(selector) is not BoundReader):
+            raise TypeError("selector requires discovery and a ModelRuntime binding")
+        query, bundle, guard = await self._evidence_candidates(text)
+        usage = {}
+        remaining = None
+        if discover:
+            from .retrieval.delivery_guard import snapshot_delivery_bundle
+            from .retrieval.minimum_evidence import EvidenceAnswer
+            from .retrieval.premise_discovery import discover_premises
+
+            if selector is not None:
+                bundle = snapshot_delivery_bundle(bundle)
+            discovery = discover_premises(text, bundle, allow_semantic=selector is not None)
+            premises = discovery.premises
+            if selector is not None and discovery.nominees:
+                remaining = reader.exact_input_budget
+                # Reserve at least one input token for the final answer request.
+                cap = min(selector.exact_input_budget, max(0, remaining - 1))
+                choice = await selector.read_evidence(
+                    query, bundle, ((discovery.nominees,),), guard=guard,
+                    item_limit=item_limit, search_limit=search_limit, input_budget=cap,
+                )
+                usage = dict(selector_calls=choice.model_calls, selector_counted_input=choice.counted_input,
+                             selector_input_tokens=choice.input_tokens,
+                             selector_output_tokens=choice.output_tokens)
+                if choice.status != "answered":
+                    return EvidenceAnswer(choice.status, premise_source="selector", **usage)
+                remaining -= max(choice.counted_input, choice.input_tokens or 0)
+                allowed = {str(i): ref for i, ref in enumerate(choice.citations, 1)}
+                if choice.answer not in allowed:
+                    return EvidenceAnswer("invalid_selection", premise_source="selector", **usage)
+                premises = (((allowed[choice.answer],),),)
+            if not premises:
+                return EvidenceAnswer(discovery.status, premise_source="discovered")
+        result = await reader.read_evidence(
+            query, bundle, premises, guard=guard, item_limit=item_limit, search_limit=search_limit,
+            input_budget=remaining,
+        )
+        if not discover:
+            return result
+        return replace(result, premise_source="selector" if usage else "discovered", **usage,
+                       status="proposed" if result.status == "answered" else result.status)
 
     async def recall_fact(
         self, text: str, *, token_budget: int | None = None,

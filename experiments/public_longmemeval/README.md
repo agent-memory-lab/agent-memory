@@ -9,9 +9,13 @@ answers, saved live results or private account history are included.
 
 ## Offline checks (Python 3.13+)
 
-The HTTPS CLI defaults to source-bound extraction. It asks for a verbatim quotation
-and an assertion modality for each candidate. Use `--no-source-bound-claims` to
-reproduce a legacy extraction run. With the default packer, the v3/v4 structured
+The HTTPS CLI defaults to source-bound extraction (`quoted-claim-literal/3`).
+The extractor requires an asserted quotation and a value copied from that quotation.
+Literal presence alone cannot establish who asserted a fact, its polarity, or its validity period.
+The protocol records `extraction_version`. Results separate proposed, above-threshold,
+accepted and persisted counts, with rejection totals by reason under `extraction_rejections`.
+Use `--no-source-bound-claims` for unquoted `trajectory-claims-v1`. To replay the earlier
+quoted protocol, use its original commit. With the default packer, the v3/v4 structured
 reader includes dated current claims and their source IDs in the same eight-record
 budget. Reader v2 retains its original text-only format.
 
@@ -319,3 +323,64 @@ The optional `replay_qa --execute` harness currently requires POSIX private
 credential-file permissions. It refuses paid execution on Windows before loading
 run files or credentials; `prepare`, `--offline` and `qa_report` remain portable.
 This restriction does not apply to the separate Windows HTTPS runner above.
+
+## V8 input inventory
+
+Run from the repository root. A protocol-only check validates the pinned manifest,
+neutral case IDs, split membership and ordering. It leaves missing inputs unverified.
+
+```bash
+python -m experiments.public_longmemeval.v8_preflight
+python -m experiments.public_longmemeval.v8_preflight --require-inputs \
+  --data "$LONGMEMEVAL_FILE" --prepared "$BLIND_DIRECTORY" \
+  --candidates "$CANDIDATE_FILE" --candidates-sha256 "$FROZEN_CANDIDATE_SHA256" \
+  --ledger "$COST_FILE" --ledger-sha256 "$FROZEN_COST_SHA256"
+```
+
+Obtain both additional digests from an independent, previously frozen record.
+The command hashes input bytes and checks the prepared blind files against the
+repository protocol. It neither parses benchmark answers nor opens the separate
+evaluator gold file. A supplied invalid input exits with code 2. Strict mode also
+exits with code 2 for missing inputs. A complete set of matching digests only
+establishes byte identity. Candidate parity, prior expenditure, historical controls
+and quality still require separate verification. This command never starts a run.
+
+## V8 development selection replay
+
+From a clean checkout with the development dependencies, run both retrieval
+commands at the same revision. Use a fresh output directory. Skip the download
+if the pinned file is already present. The SQLite control and instrumented run
+build fresh databases, so allow several minutes. No provider is used.
+
+```sh
+python -m experiments.public_longmemeval.download_full
+data=experiments/public_longmemeval/data/longmemeval_s_cleaned.json
+out=$(mktemp -d)
+python -m experiments.public_longmemeval.public_retrieval prepare --data "$data" --output "$out/prepared"
+python -m experiments.public_longmemeval.development_retrieval retrieve --window-mode turn-aligned \
+  --prepared "$out/prepared" --output "$out/matched.json"
+python -m experiments.public_longmemeval.candidate_attribution retrieve \
+  --prepared "$out/prepared" --output "$out/candidates.json"
+python -m experiments.public_longmemeval.v8_selection --prepared "$out/prepared" \
+  --matched "$out/matched.json" --candidates "$out/candidates.json" --output "$out/selections.json"
+python -m experiments.public_longmemeval.v8_window_oracle --prepared "$out/prepared" \
+  --matched "$out/matched.json" --candidates "$out/candidates.json" --selections "$out/selections.json" \
+  --data "$data" --output "$out/report.json"
+```
+
+The selector takes only pinned blind inputs and the two retrieval artifacts.
+The evaluator repeats selection before reading gold, verifies exact character
+spans and budgets, and scores only eligible development cases. The upper bound
+uses complete windows. The two reservation arms may also use Native excerpts.
+Keep all generated files outside Git. Compare the canonical control digest,
+metrics and per-case differences with the [development record](../../docs/design/v8.0.0/phase-02-window-replay.md).
+Timing and revision fields can change the raw artifact hashes. A changed pool or
+delivery fails the replay. Investigate drift before establishing any new reference.
+The experiment does not evaluate answers, authorize delivery or change defaults.
+
+To reproduce the separate synthetic date-conflict counterexample, run
+`python -m experiments.public_longmemeval.v8_day_selection`. The fixture supplies
+host-reviewed date bindings and eligible snapshots. It permutes window order
+within each snapshot and needs no public data. Keep these counts separate from
+LongMemEval results. They measure sensitivity to ordering under explicit
+assumptions about the host's input.

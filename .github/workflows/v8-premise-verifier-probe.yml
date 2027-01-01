@@ -1,0 +1,74 @@
+name: V8 R12-N2c pinned premise verifier capability probe
+on:
+  push:
+    branches: [codex/v8-r12-active-qa]
+    paths: [.github/workflows/v8-premise-verifier-probe.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v8-r12-n2c-premise-verifier-once-20261227
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    # One authorized ref transition, no manual/retry or paid runner.
+    if: github.repository == 'agent-memory-lab/agent-memory' && github.event.repository.private == false && github.run_attempt == 1 && github.event.before == 'afd90594776ca10b45a8911bbcac455d2da8ffa4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env:
+      PYTHONPATH: src:packages/local-models/src
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - name: Verify the single execution identity and free standard runner before work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=100 | python -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["total_count"] <= 100
+          runs = [r for r in data["workflow_runs"] if r.get("path", "").split("@")[0] == ".github/workflows/v8-premise-verifier-probe.yml"]
+          assert len(runs) == 1 and str(runs[0]["id"]) == os.environ["GITHUB_RUN_ID"] and runs[0]["run_attempt"] == 1
+          print("PREMISE_EXECUTION_CLAIM", os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+          '
+          disk=$(df -PB1 "$RUNNER_TEMP" | awk 'END {print $4}')
+          ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2*1024}' /proc/meminfo)
+          printf 'RESOURCE_PREFLIGHT disk=%s ram=%s\n' "$disk" "$ram"
+          test "$disk" -ge 14000000000
+          test "$ram" -ge 13500000000
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Check isolated premise verifier contracts
+        run: python -m unittest -v experiments.public_longmemeval.tests.test_v8_premise_verifier_probe
+      - name: Acquire pinned public Qwen Reader
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6 tokenizers==0.21.4 onnxruntime==1.22.1
+          CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install --no-cache-dir llama-cpp-python==0.3.23 openai-harmony==0.0.8 jinja2==3.1.6
+          dir="$RUNNER_TEMP/qwen35"
+          mkdir -p "$dir"
+          test "$(df -Pk "$dir" | awk 'END {print $4}')" -ge 7000000
+          rev=1379f25c6b505a3fc737bd7818cb09389cf807c1
+          f=Qwen3.5-9B-Q4_K_M.gguf
+          echo "$rev" > "$dir/revision"
+          curl -fsSL --retry 2 --max-time 1200 --max-filesize 5700000000 "https://huggingface.co/lmstudio-community/Qwen3.5-9B-GGUF/resolve/$rev/$f" -o "$dir/$f"
+          echo "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13  $dir/$f" | sha256sum -c -
+      - name: Verify repaired source cardinality, budgets and first compact generations
+        run: |
+          set -euo pipefail
+          python -m experiments.public_longmemeval.v8_premise_verifier_probe "$RUNNER_TEMP/qwen35/Qwen3.5-9B-Q4_K_M.gguf"
+      - name: Remove temporary model
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/qwen35"

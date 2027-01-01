@@ -2,6 +2,34 @@
 
 本文件记录架构方案变化，不是软件功能发布日志。软件变更仍见仓库根目录 CHANGELOG.md。
 
+## 8.0.0 · 2026-12-13 · 01C 原生登记
+
+[受限清单登记](v8.0.0/requirements.md)按请求、主体、用途和策略版本签发票据，提交时重查范围并复算结果。新增双连接竞争、撤权恢复、到期和进程退出测试。当前只登记本地决定，不发送正文。
+
+## 8.0.0 · 2026-12-13 · 01C 来源修订与时间窗
+
+[SQLite 受限清单](v8.0.0/requirements.md)按分区、事件类型、来源和修订号识别重复输入。写入与当前映射同事务更新。先选现行修订，再筛选发生时间。清单专用路由避免初轮普通检索泄露窗外材料。
+
+## 8.0.0 · 2026-12-13 · 01C 登记清单试点
+
+[SQLite 登记清单](v8.0.0/requirements.md)新增显式启用的范围版本检查。对查询可见的每个分区分别登记事件类型，拦截空结果期间的写入再擦除。保持既有默认路径，未覆盖任意过滤条件或持久交付。
+
+## 8.0.0 · 2026-12-13 · 01C 身份版本试点
+
+[受审核身份查询](v8.0.0/requirements.md)在读取前和交付前检查本体定义、身份来源和 SQLite 记忆快照。新增身份索引范围版本，拦截撤回再同值重建。通用范围及持久交付仍由 V8-16、17 跟踪。
+
+## 8.0.0 · 2026-12-13 · 01B 实施增补
+
+[需求与设计](v8.0.0/requirements.md)对照各项验收条件。V8-15 增加历史声明时间投影与视图能力检查，受审核日期查询增加 SQLite 身份及来源联合终验。[实施边界](v8.0.0/phase-01.md)记录当前覆盖和未验证范围。
+
+## 8.0.0 · 2026-12-13 · 修订 2（PROPOSED_RESEARCH）
+
+[架构复核版](AGENT_MEMORY_DESIGN_V8.0.0.md)将历史纠错、访问控制与交付一致性列为第一阶段，后续独立验证组合选证、按需读取和经验学习。新增 [PDF 原件](v8.0.0/Agent-Memory-Architecture-20261213.pdf)及[交付实验](v8.0.0/Memory_Delivery_Lab.py)。[计划](v8.0.0/plan.md)记录新旧阶段映射，[台账](v8.0.0/task.md)保留原任务编号。[初版及验证快照](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/v8.0.0/manifest.json)固定在 0fb07806。
+
+## 8.0.0 — 2026-12-12（PROPOSED_RESEARCH）
+
+新增[证据充分性驱动的自适应运行时](https://github.com/agent-memory-lab/agent-memory/blob/0fb07806a00b2fa7ea122eff6e95d4dea24715c0/docs/design/AGENT_MEMORY_DESIGN_V8.0.0.md)研究方案，继承 V7.3 及 V7 生命周期合同。预算感知多轮检索显式启用；Evidence Portfolio、Query Compiler、充分性判断、长期知识及 Learned Memory Policy 的独立验收顺序见[计划](v8.0.0/plan.md)。已有 13 项源代码级替身合同测试，不是实际 QA 或真实后端验收。保留旧设计登记和软件版本；研究版清单见 [manifest](v8.0.0/manifest.json)。
+
 ## 7.2.0 — 2026-10-10
 
 [生命周期闭环](AGENT_MEMORY_DESIGN_V7.2.0.md)增加自动原文项目交接、明确保存/独立核验业务政策、

@@ -18,6 +18,11 @@ def _json(value: Any) -> str:
 
 
 async def lock_scope(connection: Any, scope: MemoryScope) -> None:
+    from .restore_state import lock
+
+    # Raw maintenance paths use the same order as native UoWs. In a recovery
+    # transaction this is reentrant with the exclusive lock held by this session.
+    await lock(connection)
     # One namespace lock also fences sources promoted out of their session scope.
     await connection.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",

@@ -183,3 +183,14 @@ def test_invalid_json_ci_response_fails_closed(monkeypatch):
     monkeypatch.setitem(MODULE["require_ci"].__globals__, "command", lambda *args: "not JSON")
     with pytest.raises(json.JSONDecodeError):
         MODULE["require_ci"]("agent-memory-lab/agent-memory", "a" * 40)
+
+
+def test_container_security_floor_covers_latest_alpine_324_fixes():
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    base_stage = dockerfile.split("FROM base AS builder", 1)[0]
+    for package in ("busybox", "busybox-binsh", "ssl_client"):
+        assert f"'{package}>=1.37.0-r35'" in base_stage
+        assert f"{package}=1.37.0-r32" not in base_stage
+    assert "'sqlite-libs>=3.54.1-r1'" in base_stage
+    assert "--allow-untrusted" not in base_stage
+    assert "@sha256:" in base_stage.splitlines()[0]

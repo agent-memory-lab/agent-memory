@@ -14,6 +14,7 @@ from .publication_manifest import (
     valid_manifest,
 )
 from .retention import RetentionError, _time
+from .restore_readiness import native_restore_fence
 
 
 def pack(items, size):
@@ -115,6 +116,7 @@ async def initial(handler, task, source, prepared):
     for index, indices in enumerate(plan):
         handler._check_config()
         async with queue.repository.unit_of_work() as uow:
+            await native_restore_fence(queue.repository, uow)
             row = await queue.checked(uow, task.id, task.payload["fence"])
             manifest = row.get("publication_manifest", {})
             if manifest.get("schema") != "publication-manifest/2":
@@ -171,9 +173,11 @@ async def initial(handler, task, source, prepared):
                 source, prepared, authority=handler.authority, policy=handler.policy,
                 unit_of_work=uow,
             )
+            await native_restore_fence(queue.repository, uow)
             handler._publication_guard(task, row)
     handler._check_config()
     async with queue.repository.unit_of_work() as uow:
+        await native_restore_fence(queue.repository, uow)
         row = await queue.checked(uow, task.id, task.payload["fence"])
         if (
             not valid_manifest(scope, row)
@@ -196,6 +200,7 @@ async def initial(handler, task, source, prepared):
             source, prepared, authority=handler.authority, policy=handler.policy,
             unit_of_work=uow,
         )
+        await native_restore_fence(queue.repository, uow)
         handler._publication_guard(task, row)
 
 

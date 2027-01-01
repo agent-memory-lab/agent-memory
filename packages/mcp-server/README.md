@@ -82,6 +82,37 @@ The timestamp is checked to limit replay. Never expose the server around the gat
 For local development only, `--allow-insecure-single-tenant-http` binds HTTP to one
 fixed CLI scope. It must not be used for multi-tenant deployment.
 
+## Serving a restored SQLite database
+
+Keep a physical restore offline until the host finishes the
+[SQLite recovery procedure](../../docs/design/v8.0.0/requirements.md).
+Allocate a fresh recovery ID outside the backup, call `SQLiteRestoreReadiness.begin`,
+replay the signed deletion stream for every partition, then call `complete`.
+The CLI only serves a completed recovery. It never starts or completes one.
+
+Pass that same external ID and a current checkpoint manifest to **every** stdio
+and Streamable HTTP process, including on ordinary restarts.
+
+```bash
+agent-memory-mcp --transport stdio --database ./restored.db --tenant-id acme \
+  --restore-checkpoints /srv/control/checkpoints.json \
+  --restore-recovery-id "$RECOVERY_ID"
+```
+
+The trusted host must atomically replace the JSON manifest outside the backup.
+Its `partitions` array contains one entry per writer scope, including inherited
+and registered empty partitions. For example, serialize the same mapping used
+by the offline recovery gate with
+`{"partitions": [{"scope": asdict(scope), "checkpoint": pin} for scope, pin in pins.items()]}`
+using Python's `dataclasses.asdict`. The server rereads the manifest while serving.
+Missing or duplicate pins block access. A pending recovery, a wrong or omitted
+ID, or an ID supplied without a manifest prevents startup.
+
+For databases that have never entered explicit recovery, the original
+`--restore-checkpoints`-only mode remains available. These flags govern the
+CLI's SQLite memory database only. `--ontology-backend` selects a separate
+ontology store. Custom providers have their own recovery configuration.
+
 ## Another provider
 
 Install `packages/postgres` in addition to this package. Set

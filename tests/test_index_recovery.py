@@ -476,11 +476,12 @@ def test_rollover_readiness_and_locator_recheck_deletion_and_stream_integrity(st
                 )
             assert len(await queue.lookup(candidate["slot_key"])) == 1
             if damage in {"source", "scope"}:
+                all_in_scope = damage == "scope"
                 await kernel.forget(
                     ForgetRequest(
                         scope,
-                        memory_ids=(source_id(scope, "1"),),
-                        all_in_scope=damage == "scope",
+                        memory_ids=() if all_in_scope else (source_id(scope, "1"),),
+                        all_in_scope=all_in_scope,
                         mode=ForgetMode.ERASE,
                     )
                 )

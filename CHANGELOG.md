@@ -7,6 +7,14 @@ the first stable release.
 
 ### Added
 
+- Add the opt-in [V8 registered fact example](examples/v8_mvp.py).
+  `AgentMemory.remember_fact` writes a text value and its source in one native
+  transaction. A host can share a windowed count of these correction events
+  through the existing SQLite or PostgreSQL handoff. No schema change is required.
+- Both native backends reject corrections targeting archived claims. Replay
+  receipts exclude archived claims. The new writer rejects conflicting retries
+  and refuses to replay a forgotten claim.
+
 - Add `enable_source_context=False` to the native kernel and SQLite public
   factories to skip post-ranking adjacent-source reads. Existing defaults and
   packing contracts are unchanged; retrieval metadata reports `disabled_config`.
@@ -22,6 +30,11 @@ the first stable release.
   [attribution boundaries](docs/ENTITY_ATTRIBUTION_BOUNDARIES.md).
 
 ### Fixed
+
+- Prevent later writes and corrections from reviving a forgotten interval on
+  SQLite and PostgreSQL. Existing observations may gain an internal
+  `retained_windows` field when coverage shrinks. Upgrade writers together
+  before resuming writes. See the [upgrade notes](docs/BITEMPORAL_MEMORY.md).
 
 - Forward native retrieval options through the SQLite plugin and local facade.
   PostgreSQL accepts lossless packing and rejects explicit source expansion before

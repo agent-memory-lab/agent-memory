@@ -169,12 +169,12 @@ def terms(text):
     return re.findall(r"[a-z0-9]+", text.casefold())
 
 
-def bm25(question, sessions, k):
-    """Positive-IDF BM25, k1=1.2, b=.75, casefolded ASCII words; no model calls."""
-    frequencies = [Counter(terms(session.text)) for session in sessions]
+def bm25(question, sessions, k, *, tokenizer=terms):
+    """Positive-IDF BM25, k1=1.2, b=.75, ASCII by default. Use one tokenizer for both sides."""
+    frequencies = [Counter(tokenizer(session.text)) for session in sessions]
     lengths = [sum(row.values()) for row in frequencies]
     average = sum(lengths) / len(lengths) if lengths else 0
-    query = set(terms(question))
+    query = set(tokenizer(question))
     df = Counter(term for row in frequencies for term in query.intersection(row))
     results = []
     for session, row, length in zip(sessions, frequencies, lengths, strict=True):

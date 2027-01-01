@@ -1,0 +1,218 @@
+"""One-shot SQLite transport smoke on synthetic facts only. No benchmark claims."""
+import asyncio
+import hashlib
+import json
+import sys
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from agent_memory import AgentMemory
+from agent_memory.domain import MemoryQuery
+from agent_memory.retrieval.evidence_research import (
+    EvidenceResearchLoop,
+    QueryContract,
+    ResearchLimits,
+)
+from agent_memory.retrieval.evidence_research_adapters import SQLiteResearchBackend
+from agent_memory.retrieval.evidence_research_reader import (
+    BoundedJsonResearchReader,
+    ResearchModelReply,
+)
+from agent_memory.retrieval.reviewed_qa import answer_reviewed_question
+
+WEIGHTS = "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13"
+TEMPLATE = "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
+LIMITS = ResearchLimits(max_rounds=1, max_model_calls=2, max_elapsed_ms=300000,
+                        reader_output_tokens=192)
+INPUT = 1280
+CASES = (
+    ("The Lantern workshop is in Oslo.", "In which city is the Lantern workshop?", "oslo"),
+    ("The Maple seminar is in Lima.", "In which city is the Maple seminar?", "lima"),
+    ("The Cedar seminar starts at noon.", "In which city is the Cedar seminar?", None),
+)
+
+
+# A separate, fixed pilot. Each raw history contains exactly two relevant
+# records. Giving both to both readers removes discovery as a confounder.
+IMPLICIT = (
+    (("The original Atlas booking cost 30 dollars.",
+      "The corrected Atlas booking cost 42 dollars."),
+     "How much did the Atlas booking cost increase after the correction?", "12"),
+    (("The actual Harbor trip took 26 hours.",
+      "The planned Harbor trip duration was 21 hours."),
+     "By how many hours did the actual Harbor trip exceed the planned duration?", "5"),
+)
+PLAN_LIMITS = replace(LIMITS, max_model_calls=3, reader_output_tokens=384)
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("native_smoke_guard")
+
+
+def load(path, *, implicit=False):
+    import llama_cpp
+
+    with path.open("rb") as f:
+        require(hashlib.file_digest(f, "sha256").hexdigest() == WEIGHTS)
+    require(llama_cpp.__version__ == "0.3.23")
+    model = llama_cpp.Llama(model_path=str(path), n_ctx=2560 if implicit else 1536, n_batch=128, n_ubatch=128,
+                            n_threads=4, n_threads_batch=4, n_gpu_layers=0,
+                            seed=20261225, verbose=False)
+    require(model.metadata.get("general.architecture") == "qwen35"
+            and hashlib.sha256(model.metadata["tokenizer.chat_template"].encode()).hexdigest()
+            == TEMPLATE)
+    return model
+
+
+async def case(model, memory, fact, question, expected):
+    implicit = isinstance(fact, tuple)
+    limits, cap = (PLAN_LIMITS, 2048) if implicit else (LIMITS, INPUT)
+    for text in fact if implicit else (fact,):
+        await memory.remember(text)
+    instruction = (" Cite both sources. Answer with just the integer." if implicit
+                   else " Answer with just the city name.")
+    query = MemoryQuery(memory.scope, question + instruction, token_budget=cap,
+                        include_current_state=False, request_id="native-smoke")
+    cache, meter, receipts = {}, Counter(), []
+    tags, packets = {}, {}
+    arm = "direct"
+
+    def encode(prompt):
+        require("<|" not in prompt)
+        system, body = prompt.split("INPUT_JSON=", 1)
+        rendered = (f"<|im_start|>system\n{system}INPUT_JSON=<|im_end|>\n<|im_start|>user\n{body}"
+                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return model.tokenize(rendered.encode(), add_bos=False, special=True)
+
+    def count(prompt):
+        return len(encode(prompt))
+
+    def observe(*receipt):
+        receipts.append(receipt)
+        meter[arm + "_receipt_input"] += receipt[1]
+        meter[arm + "_receipt_output"] += receipt[2]
+
+    async def generate(stage, prompt, allowance):
+        ids = encode(prompt)
+        require(0 < len(ids) <= min(cap, allowance.input_tokens)
+                and allowance.max_output_tokens == limits.reader_output_tokens
+                and allowance.remaining_ms > 0 and allowance.max_model_calls == 1)
+        key = arm, stage
+        require(key not in tags)
+        tags[key] = True
+        if stage == "read":
+            evidence = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+            packets[arm] = evidence
+            if implicit:
+                require(len(packets[arm]) == 2 and {r["text"] for r in packets[arm]} == set(fact))
+        # Share a Reader output only on exactly identical token sequences.
+        if stage in cache and cache[stage][0] == ids:
+            require(stage == "read")
+            meter["reused"] += 1
+            return cache[stage][1]
+        require(meter["calls"] < (4 if implicit else 2))
+        meter["calls"] += 1
+        start = monotonic()
+        model.reset()
+        result = await asyncio.to_thread(
+            model.create_completion, prompt=ids, max_tokens=allowance.max_output_tokens,
+            temperature=0, top_p=1.0, seed=20261225,
+        )
+        used, item = result["usage"], result["choices"][0]
+        inp, out = used["prompt_tokens"], used["completion_tokens"]
+        require(inp == len(ids) and 0 < out <= allowance.max_output_tokens)
+        meter.update(input=inp, output=out, elapsed_ms=int((monotonic() - start) * 1000))
+        stage_tag = arm + "_" + stage
+        meter[stage_tag + "_input"] += inp
+        meter[stage_tag + "_output"] += out
+        meter[stage_tag + "_hit_output_cap"] += int(out == allowance.max_output_tokens)
+        meter[stage_tag + "_incomplete"] += int(item["finish_reason"] != "stop")
+        reply = ResearchModelReply(item["text"], inp, out, item["finish_reason"])
+        cache[stage] = (ids, reply)
+        return reply
+
+    async def read(prompt, allowance):
+        return await generate("read", prompt, allowance)
+
+    async def verify(prompt, allowance):
+        return await generate("verify", prompt, allowance)
+
+    async def plan(prompt, allowance):
+        require(set(json.loads(prompt.split("INPUT_JSON=", 1)[1])) == {"question"})
+        return await generate("plan", prompt, allowance)
+
+    # Same native raw-evidence retrieval and caps. Only the second arm verifies.
+    reader = BoundedJsonResearchReader(read, count_prompt_tokens=count,
+                                       strict_receipts=True, receipt_observer=observe,
+                                       compact_references=implicit)
+    baseline = EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory), reader)
+    direct = await baseline.answer(replace(QueryContract.for_question(query), limits=limits))
+    require("read" in cache and direct.reason != "deadline_exceeded")
+    direct_raw = cache["read"][1].text
+    arm = "reviewed"
+    reviewed = await answer_reviewed_question(
+        memory, query, reader_transport=read, verifier_transport=verify,
+        count_prompt_tokens=count, receipt_observer=observe, limits=limits, planner_transport=plan if implicit else None,
+        compact_references=implicit,
+    )
+    require(reviewed.reason != "deadline_exceeded")
+    if implicit:
+        meter["plans"] = int("plan" in cache)
+        meter["nonempty_plans"] = int(any(e.stage == "question_plan_size" and e.outcome != "0"
+                                            for e in reviewed.events))
+        meter["matched_packets"] = int(packets.get("direct") == packets.get("reviewed"))
+    else:
+        require(meter["reused"] == 1)
+    meter["verified_calls"] = int("verify" in cache)
+    meter["review_completed"] = int(any(
+        e.stage == "premise_review" and e.outcome == "completed" for e in reviewed.events
+    ))
+    meter["receipts"] = len(receipts)
+    require(len(receipts) == meter["calls"] + meter["reused"])
+    for name, result in (("direct", direct), ("reviewed", reviewed)):
+        for event in result.events:
+            if event.outcome in ("failed", "timed_out"):
+                meter[name + "_" + event.stage + "_failure"] += 1
+        meter[name + "_logical_input"] = result.known_input_tokens
+        meter[name + "_logical_output"] = result.known_output_tokens
+        meter[name + "_unknown_usage"] = result.unknown_model_usage_calls
+        meter[name + "_answered"] = int(result.status == "answered")
+        meter[name + "_callback_failed"] = int(result.reason == "callback_failed")
+        if expected is None:
+            meter[name + "_unsupported_answer"] = int(result.answer is not None)
+        else:
+            meter[name + "_exact"] = int(result.status == "answered"
+                                         and result.answer.strip().casefold().rstrip(".") == expected)
+        if implicit and result.answer is not None:
+            raw = cache["read"][1].text if name == "reviewed" or meter["reused"] else direct_raw
+            uses = json.loads(raw)["supports"]
+            cited = {k for row in uses for k in row["evidence_keys"]}
+            meter[name + "_exact_with_both_keys"] = int(
+                meter[name + "_exact"] and cited == {r["key"] for r in packets[name]}
+            )
+    return meter
+
+
+async def smoke(model, *, implicit=False):
+    cases = IMPLICIT if implicit else CASES
+    totals = Counter()
+    with TemporaryDirectory() as root:
+        for i, args in enumerate(cases):
+            async with AgentMemory.local(Path(root) / f"{i}.sqlite") as memory:
+                totals.update(await case(model, memory, *args))
+    print("NATIVE_SMOKE", json.dumps(dict(totals, cases=len(cases), implicit=implicit, formal_gate=False),
+                                     sort_keys=True), flush=True)
+    require(totals["review_completed"] > 0)
+    if implicit:
+        require(totals["matched_packets"] == totals["plans"] == len(cases))
+        require(totals["review_completed"] == len(cases))
+        require(totals["reviewed_callback_failed"] == totals["direct_callback_failed"] == 0)
+
+
+if __name__ == "__main__":
+    use_plan = sys.argv[2:] == ["--implicit"]
+    asyncio.run(smoke(load(Path(sys.argv[1]), implicit=use_plan), implicit=use_plan))

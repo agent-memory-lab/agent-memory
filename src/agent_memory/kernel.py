@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from inspect import isawaitable
 from json import dumps
 from typing import TYPE_CHECKING, Any
@@ -57,6 +56,7 @@ from .domain import (
     canonical_json,
     utc_now,
 )
+from .event_identity import check_event_payload
 from .extraction_result import (
     ExtractionDiagnostic,
     ExtractionError,
@@ -70,7 +70,12 @@ from .operations.consolidation_outbox import (
     drain_consolidation_cancellations,
     drain_consolidation_outbox,
 )
-from .operations.restore_readiness import RestoreReadiness
+from .operations.restore_readiness import (
+    RestoreReadiness,
+    native_restore_access,
+    serving_access,
+    serving_write,
+)
 from .ports import (
     BitemporalMemoryRepository,
     ClaimExtractor,
@@ -86,11 +91,17 @@ from .ports import (
     supports_source_context,
 )
 from .retrieval.config import NativeRetrievalOptions
-from .retrieval.fact_lookup import FactGroup, registered_questions
+from .retrieval.fact_lookup import (
+    FACT_EVENT,
+    FactGroup,
+    is_fact_event,
+    registered_event_fields,
+    registered_questions,
+)
 from .retrieval.lossless_packing import LosslessBudget
-from .retrieval.packing import contiguous_excerpt, pack_native_evidence
+from .retrieval.packing import pack_native_evidence, token_estimate as _token_estimate
 from .retrieval.packing_policy import PACKING_VERSIONS
-from .retrieval.temporal_history import temporal_candidates
+from .retrieval.temporal_history import claim_as_known, temporal_candidates
 from .retrieval.trace import persist_trace, request_bundle_id
 
 if TYPE_CHECKING:
@@ -99,17 +110,6 @@ if TYPE_CHECKING:
 
 def _canonical_value(value: Any) -> str:
     return dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _token_estimate(text: str) -> int:
-    latin = sum(1 for character in text if ord(character) < 128)
-    non_latin = len(text) - latin
-    return max(1, non_latin + (latin + 3) // 4)
-
-
-def _event_excerpt(text: str, query: str, max_characters: int) -> str:
-    """Compatibility helper returning a single exact source substring."""
-    return contiguous_excerpt(text, query, max_characters)[0]
 
 
 class MemoryKernel:
@@ -134,6 +134,7 @@ class MemoryKernel:
         fact_questions: Mapping[str, FactGroup] | None = None,
         restore_readiness: RestoreReadiness | None = None,
         require_delivery_guard: bool = False,
+        fact_event_fields: Mapping[tuple[str, str], str] | None = None,
     ) -> None:
         self._retrieval_options = NativeRetrievalOptions(
             packing_version, passage_reranker, enable_source_context,
@@ -141,6 +142,7 @@ class MemoryKernel:
         )
         self.restore_readiness = restore_readiness
         self._fact_questions = registered_questions(fact_questions)
+        self._fact_event_fields = registered_event_fields(fact_event_fields, self._fact_questions)
         if self._fact_questions and not all(
             callable(getattr(repository, method, None))
             for method in ("read_fact_group", "save_fact_lookup_trace")
@@ -172,30 +174,24 @@ class MemoryKernel:
             ),
         )
 
-    @asynccontextmanager
-    async def serving_access(self, scope):
-        if self.restore_readiness is None:
-            yield
-        else:
-            async with self.restore_readiness.access(self._repository, scope):
-                yield
+    def _native_restore_access(self):
+        return native_restore_access(self._repository, self.restore_readiness)
+
+    def serving_access(self, scope):
+        return serving_access(self._repository, self.restore_readiness, scope)
 
     @property
     def retrieval_options(self) -> NativeRetrievalOptions:
         return self._retrieval_options
 
-    @asynccontextmanager
-    async def forwarding_read(self, scope):
-        if self.restore_readiness is None:
-            yield
-        else:
-            async with self.restore_readiness.forwarding_read(self._repository, scope):
-                yield
+    def forwarding_read(self, scope):
+        return serving_access(self._repository, self.restore_readiness, scope, forwarding=True)
 
     async def initialize(self) -> None:
         await self._repository.initialize()
-        if self.restore_readiness is not None:
-            await self.restore_readiness.verify(self._repository)
+        async with self._native_restore_access():
+            if self.restore_readiness is not None:
+                await self.restore_readiness.verify(self._repository)
         if self._consolidation_scheduler is not None:
             self._require_consolidation_outbox()
             await self.retry_consolidation(limit=64)
@@ -231,31 +227,33 @@ class MemoryKernel:
         lease_seconds: int = 60,
     ) -> dict[str, int]:
         """Retry committed scheduling intents; the scheduler deduplicates event identity."""
-        if self._consolidation_scheduler is None:
-            raise RuntimeError("no consolidation scheduler is configured")
-        self._require_consolidation_outbox()
-        cancellations = await drain_consolidation_cancellations(
-            self._repository,
-            self._consolidation_scheduler,
-            scope=scope,
-            limit=limit,
-        )
-        deliveries = await drain_consolidation_outbox(
-            self._repository,
-            self._consolidation_scheduler,
-            scope=scope,
-            limit=limit,
-            lease_seconds=lease_seconds,
-            before_dispatch=self._check_restore_dispatch if self.restore_readiness else None,
-        )
-        return {
-            **deliveries,
-            **{f"cancellation_{key}": value for key, value in cancellations.items()},
-        }
+        async with self.serving_access(scope):
+            if self._consolidation_scheduler is None:
+                raise RuntimeError("no consolidation scheduler is configured")
+            self._require_consolidation_outbox()
+            cancellations = await drain_consolidation_cancellations(
+                self._repository,
+                self._consolidation_scheduler,
+                scope=scope,
+                limit=limit,
+            )
+            deliveries = await drain_consolidation_outbox(
+                self._repository,
+                self._consolidation_scheduler,
+                scope=scope,
+                limit=limit,
+                lease_seconds=lease_seconds,
+                before_dispatch=self._check_restore_dispatch,
+            )
+            return {
+                **deliveries,
+                **{f"cancellation_{key}": value for key, value in cancellations.items()},
+            }
 
     async def _check_restore_dispatch(self, scope):
-        if self.restore_readiness is not None:
-            await self.restore_readiness.verify(self._repository, scope)
+        async with self._native_restore_access():
+            if self.restore_readiness is not None:
+                await self.restore_readiness.verify(self._repository, scope)
 
     async def _save_consolidation_intent(
         self,
@@ -279,7 +277,7 @@ class MemoryKernel:
             scope=event.scope,
             event_id=event.id,
             limit=1,
-            before_dispatch=self._check_restore_dispatch if self.restore_readiness else None,
+            before_dispatch=self._check_restore_dispatch,
         )
         state = await self._repository.consolidation_intent_state(event.scope, event.id)
         status = (
@@ -342,16 +340,65 @@ class MemoryKernel:
             ),
         )
 
+    async def ingest_fact(
+        self, scope: MemoryScope, question: str, value: str, *, valid_from: datetime,
+        corrects_id: str | None, idempotency_key: str, actor: str, max_metadata_bytes: int,
+    ) -> IngestResult:
+        """Use the host's registered field and publish its source and value atomically."""
+        if any(type(v) is not str or not v.strip() for v in (question, actor, idempotency_key)):
+            raise ValueError("question, actor and idempotency_key must be nonempty text")
+        group = self._fact_questions.get(question.strip())
+        if not group or not group.claim_key or group.value_template is not None:
+            raise ValueError("registered plain fact required")
+        if scope.project(group.scope_level) != scope:
+            raise ValueError("fact write cannot broaden scope")
+        if not isinstance(valid_from, datetime) or valid_from.utcoffset() is None:
+            raise ValueError("valid_from must include a timezone")
+        start = valid_from.astimezone(UTC)
+        metadata = {
+            "claim_key": group.claim_key, "valid_from": start.isoformat(), "corrects_id": corrects_id,
+        }
+        if len(dumps(metadata, ensure_ascii=False, default=str).encode()) > max_metadata_bytes:
+            raise ValueError("event metadata exceeds max_metadata_bytes")
+        now = utc_now()
+        event = MemoryEvent(
+            scope, group.correction_event_type(scope) if corrects_id else FACT_EVENT, value,
+            metadata=metadata, actor=actor, occurred_at=now, ingested_at=now,
+            idempotency_key=idempotency_key,
+        )
+        draft = ClaimDraft(
+            group.claim_key, value, value, scope_level=group.scope_level,
+            valid_from=start, corrects_id=corrects_id,
+            provenance=Provenance(
+                (event.id,), "registered_fact", self._manifest.name, created_at=now,
+            ),
+        )
+        async with self.serving_access(scope):
+            if not await self._policy.should_extract(event) or not await self._policy.accept_claim(
+                event, draft,
+            ):
+                raise PermissionError("registered fact rejected by policy")
+            return await self._ingest_event(event, fact=draft)
+
     async def ingest_event(self, event: MemoryEvent) -> IngestResult:
+        if is_fact_event(event.event_type):
+            raise ValueError("registered facts require remember_fact")
+        async with self.serving_access(event.scope):
+            return await self._ingest_event(event)
+
+    async def _ingest_event(
+        self, event: MemoryEvent, *, fact: ClaimDraft | None = None,
+    ) -> IngestResult:
         if event.event_type in ATOM_EVENT_TYPES:
             raise ValueError("typed atom events require admit_event or resolve_atom")
         duplicate_result = None
         stored_event = None
-        if event.idempotency_key:
-            async with self._repository.unit_of_work() as uow:
+        # Registered writes have no model work. Check their key once in the write UoW.
+        if event.idempotency_key and fact is None:
+            async with serving_write(self._repository) as uow:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
-                    self._check_lifecycle_duplicate(stored, event)
+                    self._check_event_duplicate(stored, event)
                     claim_ids = tuple(await uow.claim_ids_for_event(stored.id))
                     duplicate_result = IngestResult(stored.id, claim_ids, (), True, ())
                     stored_event = stored
@@ -361,9 +408,10 @@ class MemoryKernel:
 
         drafts: Sequence[ClaimDraft] = ()
         diagnostic = ExtractionDiagnostic("skipped")
-        if not is_memory_context(event) and await self._policy.should_extract(event):
-            if self.restore_readiness:
-                await self._check_restore_dispatch(event.scope)
+        if fact is not None:
+            drafts = (fact,)
+        elif not is_memory_context(event) and await self._policy.should_extract(event):
+            await self._check_restore_dispatch(event.scope)
             report = await self._extract_with_diagnostic(event)
             accepted: list[ClaimDraft] = []
             seen_drafts: set[tuple[ScopeLevel, str]] = set()
@@ -389,12 +437,14 @@ class MemoryKernel:
                 rejections=tuple(rejected),
             )
 
-        async with self._repository.unit_of_work() as uow:
+        async with serving_write(self._repository) as uow:
             if event.idempotency_key:
                 stored = await uow.find_event_by_idempotency(event.scope, event.idempotency_key)
                 if stored:
-                    self._check_lifecycle_duplicate(stored, event)
+                    self._check_event_duplicate(stored, event)
                     claim_ids = tuple(await uow.claim_ids_for_event(stored.id))
+                    if fact is not None and len(claim_ids) != 1:
+                        raise ValueError("registered fact no longer available")
                     duplicate_result = IngestResult(stored.id, claim_ids, (), True, ())
                     stored_event = stored
                     await self._save_consolidation_intent(uow, stored, duplicate_result)
@@ -425,7 +475,12 @@ class MemoryKernel:
         return await self._finish_ingestion(event, result)
 
     @staticmethod
-    def _check_lifecycle_duplicate(stored: MemoryEvent, incoming: MemoryEvent) -> None:
+    def _check_event_duplicate(stored: MemoryEvent, incoming: MemoryEvent) -> None:
+        registered = is_fact_event(stored.event_type) or is_fact_event(incoming.event_type)
+        if registered:
+            if (stored.event_type != incoming.event_type or stored.actor != incoming.actor
+                    or stored.content != incoming.content or stored.metadata != incoming.metadata):
+                raise ValueError("registered fact idempotency conflict")
         stored_lifecycle = stored.metadata.get("lifecycle")
         incoming_lifecycle = incoming.metadata.get("lifecycle")
         stored_hash = (
@@ -438,6 +493,8 @@ class MemoryKernel:
         )
         if (stored_hash is not None or incoming_hash is not None) and stored_hash != incoming_hash:
             raise ValueError("lifecycle event ID reused with different content")
+        if not registered:
+            check_event_payload(stored, incoming)
 
     async def _apply_claim(
         self,
@@ -545,11 +602,9 @@ class MemoryKernel:
         authority: SourceAuthority, policy: AdmissionPolicy,
     ) -> AtomExtractionReceipt:
         async with self.serving_access(event.scope):
-            options = (
-                {"before_dispatch": self._check_restore_dispatch} if self.restore_readiness else {}
-            )
             return await pipeline.process(
-                self._repository, event, authority=authority, policy=policy, **options
+                self._repository, event, authority=authority, policy=policy,
+                before_dispatch=self._check_restore_dispatch,
             )
 
     async def extraction_status(
@@ -564,17 +619,20 @@ class MemoryKernel:
         self, event: MemoryEvent, drafts: Sequence[AtomDraft], *,
         authority: SourceAuthority, policy: AdmissionPolicy,
     ) -> AdmissionReceipt:
-        return await AdmissionEngine(self._repository).admit(
-            event, drafts, authority=authority, policy=policy,
-        )
+        async with self.serving_access(event.scope):
+            return await AdmissionEngine(self._repository).admit(
+                event, drafts, authority=authority, policy=policy,
+            )
 
     async def retract_atom(self, scope: MemoryScope, candidate_id: str, **termination: Any):
-        return await AdmissionEngine(self._repository).retract(scope, candidate_id, **termination)
+        async with self.serving_access(scope):
+            return await AdmissionEngine(self._repository).retract(scope, candidate_id, **termination)
 
     async def resolve_atom(
         self, scope: MemoryScope, candidate_id: str, **review: Any,
     ) -> AdmissionReceipt:
-        return await AdmissionEngine(self._repository).resolve(scope, candidate_id, **review)
+        async with self.serving_access(scope):
+            return await AdmissionEngine(self._repository).resolve(scope, candidate_id, **review)
 
     async def admission_status(
         self, scope: MemoryScope, candidate_id: str,
@@ -656,18 +714,20 @@ class MemoryKernel:
     async def get_state_at(
         self, scope: MemoryScope, *, valid_at: datetime, known_at: datetime
     ) -> tuple[Claim, ...]:
-        async with self.serving_access(scope):
-            return await self._get_state_at(scope, valid_at=valid_at, known_at=known_at)
-
-    async def _get_state_at(
-        self, scope: MemoryScope, *, valid_at: datetime, known_at: datetime
-    ) -> tuple[Claim, ...]:
+        # Capability checks are pure. Unsupported operations must fail before
+        # the native serving fence opens (and may create) a SQLite file.
         history = self._claim_history()
-        atoms, _ = await AdmissionEngine(self._repository).state(
-            scope, valid_at=valid_at, known_at=known_at,
-        )
-        legacy = await history.claims_at(scope, valid_at=valid_at, known_at=known_at)
-        return (await self._legacy_state(scope, legacy)) + atoms
+        async with self.serving_access(scope):
+            atoms, _ = await AdmissionEngine(self._repository).state(
+                scope, valid_at=valid_at, known_at=known_at,
+            )
+            legacy = await history.claims_at(scope, valid_at=valid_at, known_at=known_at)
+            return (await self._legacy_state(scope, legacy)) + atoms
+
+    async def guard_native_delivery(self, query: MemoryQuery, bundle: MemoryBundle) -> MemoryBundle:
+        """Recheck every event against this store, without external resolver delegation."""
+        async with self.serving_access(query.scope):
+            return await self._finalize_retrieval(query, bundle)
 
     async def guard_pipeline_delivery(
         self, query: MemoryQuery, bundle: MemoryBundle,
@@ -724,8 +784,20 @@ class MemoryKernel:
         return text.strip() in self._fact_questions
 
     async def retrieve(self, query: MemoryQuery) -> MemoryBundle:
+        return await self._guarded_retrieve(query)
+
+    async def retrieve_event_candidates(self, query: MemoryQuery) -> MemoryBundle:
+        """Try bounded question anchors on an empty primary event search."""
+        return await self._guarded_retrieve(query, event_fallback=True)
+
+    async def _guarded_retrieve(self, query, **options):
+        # Registered fact questions use the fact store's own temporal route.
+        historical = query.valid_at is not None or query.known_at is not None
+        history = None
+        if historical and not self.handles_fact_question(query.text):
+            history = self._claim_history()
         async with self.serving_access(query.scope):
-            return await self._retrieve(query)
+            return await self._retrieve(query, history=history, **options)
 
     async def retrieve_for_contract(
         self, contract, *, reader_budget: LosslessBudget
@@ -739,16 +811,14 @@ class MemoryKernel:
             raise ValueError(
                 "question packing and configured lossless packing are separate policies"
             )
-        async with self.serving_access(contract.query.scope):
-            return await self._retrieve(
-                contract.query, plan=plan, reader_budget=reader_budget,
-                contract_id=contract.fingerprint if contract.query.trace_enabled else None,
-            )
+        return await self._guarded_retrieve(
+            contract.query, plan=plan, reader_budget=reader_budget,
+            contract_id=contract.fingerprint if contract.query.trace_enabled else None,
+        )
 
     async def _rank_and_pack(self, query, current, candidates, plan, reader_budget, historical, requirements):
         """Rank, expand and select one bounded pool before final authorization."""
-        if self.restore_readiness:
-            await self._check_restore_dispatch(query.scope)
+        await self._check_restore_dispatch(query.scope)
         ranked = await self._reranker.rerank(query, candidates)
 
         from .retrieval.candidate_selection import stage_summary
@@ -785,8 +855,7 @@ class MemoryKernel:
         options = self.retrieval_options
         if plan is None and options.passage_reranker is not None:
             from .retrieval.passage_reranking import rerank_passages
-            if self.restore_readiness:
-                await self._check_restore_dispatch(query.scope)
+            await self._check_restore_dispatch(query.scope)
             passage_options["passages"] = await rerank_passages(
                 query, packing_input, options.passage_reranker,
             )
@@ -796,7 +865,9 @@ class MemoryKernel:
         elif options.lossless_packing_budget is None:
             from .retrieval.packing import protect_first_match
 
-            version = "v5" if requirements and options.packing_version == "v2" else options.packing_version
+            # An inferred gap can justify another search, never a policy change.
+            version = options.packing_version
+
             def select_raw(*, preserve_matches=False):
                 return pack_native_evidence(query, current, packing_input, version=version,
                     requirements=requirements, preserve_matches=preserve_matches, **passage_options)
@@ -834,7 +905,7 @@ class MemoryKernel:
         }
 
     async def _retrieve(
-        self, query, *, plan=None, reader_budget=None, contract_id=None,
+        self, query, *, history, plan=None, reader_budget=None, contract_id=None, event_fallback=False,
     ) -> MemoryBundle:
         group = self._fact_questions.get(query.text.strip())
         bundle_id = (
@@ -860,8 +931,7 @@ class MemoryKernel:
                 bundle_id,
             )
         now = utc_now()
-        historical = query.valid_at is not None or query.known_at is not None
-        history = self._claim_history() if historical else None
+        historical = history is not None
         valid_at, known_at = query.valid_at or now, query.known_at or now
         atoms, atom_info = await AdmissionEngine(self._repository).state(
             query.scope, valid_at=valid_at, known_at=known_at,
@@ -870,7 +940,9 @@ class MemoryKernel:
             # Resolve both axes once so state and candidates use the same snapshot.
             query = replace(query, valid_at=valid_at, known_at=known_at)
             legacy = await history.claims_at(query.scope, valid_at=valid_at, known_at=known_at)
-            historical_state = (await self._legacy_state(query.scope, legacy)) + atoms
+            selected = (await self._legacy_state(query.scope, legacy)) + atoms
+            # Rerankers and reader budget callbacks run before final delivery.
+            historical_state = tuple(claim_as_known(c, known_at) for c in selected)
         else:
             historical_state = None
         current = ()
@@ -890,13 +962,16 @@ class MemoryKernel:
         if historical_state is None:
             requirements = plan.requirements if plan else QueryContract.independent_requirements(query)
             discovered = await self._repository.search(query, query.limit * 6)
+            if event_fallback and not discovered and not requirements:
+                from .retrieval.question_packing import search_event_anchors
+                discovered = await search_event_anchors(self._repository, query)
             candidates = await self._guard_atom_candidates(query.scope, discovered)
             if MemoryChannel.SEMANTIC in query.channels:
-                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6))
+                atom_candidates = tuple(temporal_candidates(atoms, query.text, query.limit * 6, skip_unparsed=True))
                 candidates += atom_candidates
         else:
             candidates = (
-                temporal_candidates(historical_state, query.text, query.limit * 6)
+                temporal_candidates(historical_state, query.text, query.limit * 6, skip_unparsed=True)
                 if MemoryChannel.SEMANTIC in query.channels else ()
             )
         packed, stages = await self._rank_and_pack(
@@ -986,7 +1061,7 @@ class MemoryKernel:
                 idempotency_key=query.request_id,
                 delivery_stage="pre_delivery",
             )
-            async with self._repository.unit_of_work() as uow:
+            async with serving_write(self._repository) as uow:
                 bundle = replace(bundle, bundle_id=await persist_trace(uow, trace))
         # This is deliberately the last awaited boundary. Reranking, context
         # expansion and even trace persistence can yield to a completed erase.
@@ -995,8 +1070,9 @@ class MemoryKernel:
         return await self._finalize_retrieval(query, bundle, reader_budget=reader_budget)
 
     async def propose(self, proposal: MemoryProposal) -> ProposalResult:
-        async with self._repository.unit_of_work() as uow:
-            return await self._propose_in_uow(uow, proposal)
+        async with self.serving_access(proposal.scope):
+            async with serving_write(self._repository) as uow:
+                return await self._propose_in_uow(uow, proposal)
 
     async def _propose_in_uow(
         self,
@@ -1131,61 +1207,65 @@ class MemoryKernel:
         self,
         result: ConsolidationResult,
     ) -> tuple[ProposalResult, ...]:
-        async with self._repository.unit_of_work() as uow:
-            sourced = (*result.claims, *result.episodes, *result.procedures)
-            for item in sourced:
-                source_event_ids = (
-                    item.source_event_ids
-                    if isinstance(item, MemoryProposal)
-                    else item.provenance.source_event_ids
-                )
-                if not source_event_ids or not await uow.events_exist(
-                    item.scope, source_event_ids
-                ):
-                    raise ValueError(
-                        "source evidence is missing or outside the authorized scope"
+        async with self.serving_access(None):
+            async with serving_write(self._repository) as uow:
+                sourced = (*result.claims, *result.episodes, *result.procedures)
+                for item in sourced:
+                    source_event_ids = (
+                        item.source_event_ids
+                        if isinstance(item, MemoryProposal)
+                        else item.provenance.source_event_ids
                     )
-            proposal_results = tuple(
-                [await self._propose_in_uow(uow, proposal) for proposal in result.claims]
-            )
-            for episode in result.episodes:
-                await uow.save_episode(episode)
-            for procedure in result.procedures:
-                await uow.save_procedure(procedure)
-            return proposal_results
+                    if not source_event_ids or not await uow.events_exist(
+                        item.scope, source_event_ids
+                    ):
+                        raise ValueError(
+                            "source evidence is missing or outside the authorized scope"
+                        )
+                proposal_results = tuple(
+                    [await self._propose_in_uow(uow, proposal) for proposal in result.claims]
+                )
+                for episode in result.episodes:
+                    await uow.save_episode(episode)
+                for procedure in result.procedures:
+                    await uow.save_procedure(procedure)
+                return proposal_results
 
     async def record_episode(self, episode: Episode) -> str:
-        async with self._repository.unit_of_work() as uow:
-            if not episode.provenance.source_event_ids or not await uow.events_exist(
-                episode.scope, episode.provenance.source_event_ids
-            ):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            await uow.save_episode(episode)
-        return episode.id
+        async with self.serving_access(episode.scope):
+            async with serving_write(self._repository) as uow:
+                if not episode.provenance.source_event_ids or not await uow.events_exist(
+                    episode.scope, episode.provenance.source_event_ids
+                ):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                await uow.save_episode(episode)
+            return episode.id
 
     async def publish_procedure(self, procedure: Procedure) -> str:
-        async with self._repository.unit_of_work() as uow:
-            if not procedure.provenance.source_event_ids or not await uow.events_exist(
-                procedure.scope, procedure.provenance.source_event_ids
-            ):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            await uow.save_procedure(procedure)
-        return procedure.id
+        async with self.serving_access(procedure.scope):
+            async with serving_write(self._repository) as uow:
+                if not procedure.provenance.source_event_ids or not await uow.events_exist(
+                    procedure.scope, procedure.provenance.source_event_ids
+                ):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                await uow.save_procedure(procedure)
+            return procedure.id
 
     async def write_block(self, block: MemoryBlock, expected_version: int = 0) -> MemoryBlock:
-        self._require_block_capability()
-        if expected_version < 0:
-            raise ValueError("expected_version must be zero or greater")
-        if _token_estimate(f"{block.title}\n{block.content}") > block.token_budget:
-            raise ValueError("memory block content exceeds its token_budget")
-        candidate = replace(
-            block,
-            provenance=replace(block.provenance, source_event_ids=block.event_ids),
-        )
-        async with self._repository.unit_of_work() as uow:
-            if not await uow.events_exist(block.scope, block.event_ids):
-                raise ValueError("source evidence is missing or outside the authorized scope")
-            return await uow.save_block(candidate, expected_version)
+        async with self.serving_access(block.scope):
+            self._require_block_capability()
+            if expected_version < 0:
+                raise ValueError("expected_version must be zero or greater")
+            if _token_estimate(f"{block.title}\n{block.content}") > block.token_budget:
+                raise ValueError("memory block content exceeds its token_budget")
+            candidate = replace(
+                block,
+                provenance=replace(block.provenance, source_event_ids=block.event_ids),
+            )
+            async with serving_write(self._repository) as uow:
+                if not await uow.events_exist(block.scope, block.event_ids):
+                    raise ValueError("source evidence is missing or outside the authorized scope")
+                return await uow.save_block(candidate, expected_version)
 
     async def read_block(self, scope: MemoryScope, block_id: str) -> MemoryBlock | None:
         self._require_block_capability()
@@ -1252,7 +1332,7 @@ class MemoryKernel:
             and record.evaluator_id not in self._trusted_evaluator_ids
         ):
             raise ValueError("evaluation source is not authorized by the host")
-        async with self._repository.unit_of_work() as uow:
+        async with self.serving_access(record.scope), serving_write(self._repository) as uow:
             if record_type == "decision" and isinstance(record, DecisionRecord):
                 await self._validate_decision_bundle(uow, record)
             existing = await uow.find_feedback_record(record.id, record_type)
@@ -1410,18 +1490,20 @@ class MemoryKernel:
         return comparable
 
     async def forget(self, request: ForgetRequest) -> ForgetResult:
-        result = await self._repository.forget(request)
-        if self._consolidation_scheduler is not None:
-            try:
-                await self._consolidation_scheduler.cancel_forget(request)
-            except Exception:
-                pass
-            await drain_consolidation_cancellations(
-                self._repository,
-                self._consolidation_scheduler,
-                limit=64,
-            )
-        return result
+        async with self.serving_access(request.scope):
+            forget = getattr(self._repository, "guarded_forget", self._repository.forget)
+            result = await forget(request)
+            if self._consolidation_scheduler is not None:
+                try:
+                    await self._consolidation_scheduler.cancel_forget(request)
+                except Exception:
+                    pass
+                await drain_consolidation_cancellations(
+                    self._repository,
+                    self._consolidation_scheduler,
+                    limit=64,
+                )
+            return result
 
     async def forget_block(
         self,
@@ -1429,13 +1511,12 @@ class MemoryKernel:
         block_id: str,
         mode: ForgetMode = ForgetMode.ARCHIVE,
     ) -> ForgetResult:
-        self._require_block_capability()
-        block = await self._repository.read_block(scope, block_id)
-        if block is None:
-            return ForgetResult(0, 0, 0, mode)
-        return await self._repository.forget(
-            ForgetRequest(scope=scope, memory_ids=(block.id,), mode=mode)
-        )
+        async with self.serving_access(scope):
+            self._require_block_capability()
+            forget = getattr(self._repository, "guarded_forget_block", None)
+            if forget is None:
+                raise NotImplementedError("repository lacks atomic block deletion")
+            return await forget(ForgetRequest(scope=scope, memory_ids=(block_id,), mode=mode))
 
     def manifest(self) -> ProviderManifest:
         return self._manifest

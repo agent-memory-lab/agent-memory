@@ -57,7 +57,11 @@ def test_cancel_sql_binds_exact_scope_filters_active_jobs_and_retains_identity(a
         queue = PostgresConsolidationQueue(pool)
         # IDs containing SQL syntax remain data, never part of the SQL statement.
         ids = ("source'); DROP TABLE anything; --", "claim")
-        request = ForgetRequest(SCOPE, ids, all_in_scope)
+        if all_in_scope:
+            with pytest.raises(ValueError, match="not both"):
+                ForgetRequest(SCOPE, ids, all_in_scope=True)
+            assert not pool.calls
+        request = ForgetRequest(SCOPE, () if all_in_scope else ids, all_in_scope)
         assert await queue.cancel_forget(request) == 2
         query, parameters = pool.calls[0]
         assert "partition_key = %s" in query
