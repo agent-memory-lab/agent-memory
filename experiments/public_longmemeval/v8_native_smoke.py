@@ -264,41 +264,7 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
         require(set(json.loads(prompt.split("INPUT_JSON=", 1)[1])) == {"question"})
         return await generate("plan", prompt, allowance)
 
-    # Same native raw-evidence retrieval and caps. Only the second arm verifies.
-    reader = BoundedJsonResearchReader(read, count_prompt_tokens=count,
-                                       strict_receipts=True, receipt_observer=observe,
-                                       compact_references=implicit)
-    baseline = EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory), reader)
-    direct = await baseline.answer(replace(QueryContract.for_question(query), limits=limits))
-    if not diagnostic:
-        require("read" in cache and direct.reason != "deadline_exceeded")
-    direct_raw = cache["read"][1].text if "read" in cache else ""
-    arm = "reviewed"
-    reviewed = await answer_reviewed_question(
-        memory, query, reader_transport=read, verifier_transport=verify,
-        count_prompt_tokens=count, receipt_observer=observe, limits=limits, planner_transport=plan if implicit else None,
-        compact_references=implicit,
-    )
-    if not diagnostic:
-        require(reviewed.reason != "deadline_exceeded")
-    if implicit:
-        meter["plans"] = int("plan" in cache)
-        meter["nonempty_plans"] = int(any(e.stage == "question_plan_size" and e.outcome != "0"
-                                            for e in reviewed.events))
-        meter["matched_packets"] = int("direct" in packets and "reviewed" in packets
-                                       and packets["direct"] == packets["reviewed"])
-        meter["validated_plan_size"] = max((int(e.outcome) for e in reviewed.events
-                                           if e.stage == "question_plan_size"), default=-1)
-        meter["two_or_more_anchors"] = int(meter["validated_plan_size"] >= 2)
-    else:
-        require(meter["reused"] == 1)
-    meter["verified_calls"] = int("verify" in cache)
-    meter["review_completed"] = int(any(
-        e.stage == "premise_review" and e.outcome == "completed" for e in reviewed.events
-    ))
-    meter["receipts"] = len(receipts)
-    require(len(receipts) == meter["calls"] + meter["reused"])
-    for name, result in (("direct", direct), ("reviewed", reviewed)):
+    def score(name, result, raw):
         for event in result.events:
             if event.stage == "review_rejection":
                 meter[name + "_rejected_" + event.outcome] += 1
@@ -338,13 +304,67 @@ async def case(model, memory, fact, question, expected, *, verifier_grammar=None
             meter[name + "_exact"] = int(result.status == "answered"
                                          and result.answer.strip().casefold().rstrip(".") == expected)
         if implicit and result.answer is not None and expected is not None:
-            raw = cache["read"][1].text if name == "reviewed" or meter["reused"] else direct_raw
             uses = json.loads(raw)["supports"]
             cited = {k for row in uses for k in row["evidence_keys"]}
             meter[name + "_exact_with_both_keys"] = int(
                 meter[name + "_exact"] and meter[name + "_full_packet"]
                 and cited == {r["key"] for r in packets[name]}
             )
+
+    # Same native raw-evidence retrieval and caps. Only the second arm verifies.
+    reader = BoundedJsonResearchReader(read, count_prompt_tokens=count,
+                                       strict_receipts=True, receipt_observer=observe,
+                                       compact_references=implicit)
+    baseline = EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory), reader)
+    direct = await baseline.answer(replace(QueryContract.for_question(query), limits=limits))
+    if not diagnostic:
+        require("read" in cache and direct.reason != "deadline_exceeded")
+    direct_raw = cache["read"][1].text if "read" in cache else ""
+    # Freeze the completed control before any reviewed-arm failure can erase it.
+    score("direct", direct, direct_raw)
+    meter["direct_completed"] = 1
+    arm = "reviewed"
+    try:
+        reviewed = await answer_reviewed_question(
+            memory, query, reader_transport=read, verifier_transport=verify,
+            count_prompt_tokens=count, receipt_observer=observe, limits=limits,
+            planner_transport=plan if implicit else None, compact_references=implicit,
+        )
+    except Exception as exc:
+        if not diagnostic:
+            raise
+        # The completed control remains valid; reviewed is a failed attempt.
+        # Receipts already received are lower bounds, never a full cost.
+        meter.update(execution_error=1, usage_incomplete=1, reviewed_execution_error=1,
+                     reviewed_unknown_usage=1)
+        meter["reviewed_logical_input"] = meter["reviewed_receipt_input"]
+        meter["reviewed_logical_output"] = meter["reviewed_receipt_output"]
+        meter["receipts"] = len(receipts)
+        print("CHALLENGE_STAGE", json.dumps(dict(arm="reviewed",
+              status="python_exception", exception_type=type(exc).__name__)), flush=True)
+        return meter
+    if not diagnostic:
+        require(reviewed.reason != "deadline_exceeded")
+    if implicit:
+        meter["plans"] = int("plan" in cache)
+        meter["nonempty_plans"] = int(any(e.stage == "question_plan_size" and e.outcome != "0"
+                                            for e in reviewed.events))
+        meter["matched_packets"] = int("direct" in packets and "reviewed" in packets
+                                       and packets["direct"] == packets["reviewed"])
+        meter["validated_plan_size"] = max((int(e.outcome) for e in reviewed.events
+                                           if e.stage == "question_plan_size"), default=-1)
+        meter["two_or_more_anchors"] = int(meter["validated_plan_size"] >= 2)
+    else:
+        require(meter["reused"] == 1)
+    meter["verified_calls"] = int("verify" in cache)
+    meter["review_completed"] = int(any(
+        e.stage == "premise_review" and e.outcome == "completed" for e in reviewed.events
+    ))
+    meter["receipts"] = len(receipts)
+    require(len(receipts) == meter["calls"] + meter["reused"])
+    score("reviewed", reviewed, cache["read"][1].text if "read" in cache else "")
+    if gate.poisoned:
+        meter.update(execution_error=1, usage_incomplete=1, reviewed_execution_error=1)
     return meter
 
 
@@ -408,13 +428,16 @@ async def challenge_child(path, name):
                 row = await case(model, memory, facts, question, expected,
                                  verifier_grammar=grammar, diagnostic=True, both_sources=both,
                                  constrained_planner=True)
-        row["plan_expected_match"] = int(
-            row["validated_plan_size"] >= 2 if should_plan else row["validated_plan_size"] == 0)
+        row["plan_expected_match"] = int(not row["reviewed_execution_error"] and (
+            row["validated_plan_size"] >= 2 if should_plan else row["validated_plan_size"] == 0))
         for arm in ("direct", "reviewed"):
             row[arm + "_strict_correct"] = (
                 row[arm + "_refusal"] if expected is None else
                 row[arm + "_exact_with_both_keys"] if both else row[arm + "_exact"])
-        row["usage_incomplete"] = int(bool(row["direct_unknown_usage"] or row["reviewed_unknown_usage"]))
+        if row["reviewed_execution_error"]:
+            row["reviewed_strict_correct"] = 0
+        row["usage_incomplete"] = int(bool(row["usage_incomplete"] or
+                                         row["direct_unknown_usage"] or row["reviewed_unknown_usage"]))
     except Exception as exc:
         # A failed runtime case is never credited as an abstention.
         row = Counter(execution_error=1, usage_incomplete=1)
@@ -424,10 +447,20 @@ async def challenge_child(path, name):
     require(not row["execution_error"] and not row["usage_incomplete"])
 
 
+def apply_isolated_exit(row, code):
+    """Keep independently finished control scores; never credit failed review."""
+    if code != 0:
+        row["execution_error"] = 1
+        row["usage_incomplete"] = 1
+        row["reviewed_strict_correct"] = 0
+        if row["direct_completed"] != 1:
+            row["direct_strict_correct"] = 0
+    return row
+
+
 def challenge_isolated(path):
-    # Full fixed synthetic control set: changed verifier semantics only.
-    # Keep planner grammar, Reader, host gates, model and limits unchanged.
-    names = tuple(row[0] for row in CHALLENGE)
+    # Target the two observed deadline failures; never combine with old scores.
+    names = ("correction", "counterevidence")
     totals = Counter()
     for name in names:
         cmd = [sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
@@ -449,17 +482,13 @@ def challenge_isolated(path):
             row = Counter(rows[0])
         else:
             row = Counter(execution_error=1, usage_incomplete=1)
-        if code != 0:
-            row["execution_error"] = 1
-            row["usage_incomplete"] = 1
-            # A process failure cannot be reported as a successful answer.
-            row["direct_strict_correct"] = row["reviewed_strict_correct"] = 0
+        row = apply_isolated_exit(row, code)
         totals.update(row)
         print("ISOLATED_CASE", json.dumps(dict(row, name=name, process_returncode=code),
                                           sort_keys=True), flush=True)
     print("ISOLATED_TOTAL", json.dumps(dict(totals, cases=len(names), formal_gate=False,
-                                         historical_run=53191237299,
-                                         verifier_prompt="role_conditioned_historical",
+                                         historical_run=53198191755,
+                                         verifier_prompt="compact_role_conditioned_historical",
                                          planner_wire="exact_question_spans"), sort_keys=True), flush=True)
     require(not totals["execution_error"] and not totals["usage_incomplete"])
 

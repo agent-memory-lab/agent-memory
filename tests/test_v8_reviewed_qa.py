@@ -55,6 +55,23 @@ class PlannerWireSchema(unittest.TestCase):
             planner_wire_schema("word " * 33)
 
 
+class IsolatedSmokeAccounting(unittest.TestCase):
+    def test_review_failure_cannot_erase_completed_control_or_count_as_refusal(self):
+        from collections import Counter
+        from experiments.public_longmemeval.v8_native_smoke import apply_isolated_exit
+        row = Counter(direct_completed=1, direct_strict_correct=1,
+                      reviewed_strict_correct=1, direct_logical_input=100)
+        result = apply_isolated_exit(row, 1)
+        self.assertEqual(result["direct_strict_correct"], 1)
+        self.assertEqual(result["direct_logical_input"], 100)
+        self.assertEqual(result["reviewed_strict_correct"], 0)
+        self.assertEqual(result["execution_error"], 1)
+        self.assertEqual(result["usage_incomplete"], 1)
+        unknown = apply_isolated_exit(Counter(direct_strict_correct=1), 139)
+        self.assertEqual(unknown["direct_strict_correct"], 0)
+        self.assertEqual(unknown["usage_incomplete"], 1)
+
+
 class Decomposition(unittest.TestCase):
     def test_explicit_questions_only(self):
         for text in (

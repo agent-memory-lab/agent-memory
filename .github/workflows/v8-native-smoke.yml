@@ -1,4 +1,4 @@
-name: V8 native role-conditioned premise review
+name: V8 native compact role review deadline diagnostic
 on:
   push:
     branches: [codex/v8-r12-premise-challenge-0102]
@@ -15,7 +15,7 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
       github.run_attempt == 1 && github.event.forced == false &&
-      github.event.before == '347398cda4b9210ba376cc05e5a5915696583cd2'
+      github.event.before == '25305ffb1b9491de4505f3a5392dcb4b7f418f64'
     runs-on: ubuntu-latest
     timeout-minutes: 70
     env:
