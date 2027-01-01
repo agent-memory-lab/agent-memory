@@ -86,6 +86,7 @@ def decompose_question(query, *, limits=ResearchLimits()):
 async def answer_reviewed_question(
     memory, query, *, reader_transport, verifier_transport, count_prompt_tokens,
     receipt_observer, limits=ResearchLimits(), day_join=None, planner_transport=None,
+    compact_references=False,
 ):
     """Run two independently dispatched model calls per wave on the native backend.
 
@@ -122,11 +123,11 @@ async def answer_reviewed_question(
         )
     reader = BoundedJsonResearchReader(
         reader_transport, count_prompt_tokens=count_prompt_tokens,
-        strict_receipts=True, receipt_observer=receipt_observer,
+        strict_receipts=True, receipt_observer=receipt_observer, compact_references=compact_references,
     )
     verifier = BoundedJsonPremiseVerifier(
         verifier_transport, count_prompt_tokens=count_prompt_tokens,
-        receipt_observer=receipt_observer,
+        receipt_observer=receipt_observer, compact_references=compact_references,
     )
     return await EvidenceResearchLoop(
         SQLiteResearchBackend.from_memory(memory), reader, premise_verifier=verifier,

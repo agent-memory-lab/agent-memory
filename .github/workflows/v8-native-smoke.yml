@@ -1,4 +1,4 @@
-name: V8 implicit question planning on complete synthetic histories
+name: V8 compact citation control on complete synthetic histories
 on:
   push:
     branches: [codex/v8-r12-native-premise-veto-1230]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: v8-native-synthetic-cbded3c3
+  group: v8-native-synthetic-35ef789f
   cancel-in-progress: false
 jobs:
   smoke:
@@ -15,7 +15,7 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
       github.run_attempt == 1 && github.event.forced == false &&
-      github.event.before == 'cbded3c35cd814791d65aea09b43f8f4d2367925'
+      github.event.before == '35ef789f4492cb343f74926cf863b06c7f06ae8f'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

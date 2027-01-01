@@ -93,6 +93,8 @@ async def case(model, memory, fact, question, expected):
 
     def observe(*receipt):
         receipts.append(receipt)
+        meter[arm + "_receipt_input"] += receipt[1]
+        meter[arm + "_receipt_output"] += receipt[2]
 
     async def generate(stage, prompt, allowance):
         ids = encode(prompt)
@@ -104,9 +106,9 @@ async def case(model, memory, fact, question, expected):
         tags[key] = True
         if stage == "read":
             evidence = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
-            packets[arm] = [(r["key"], r["text"]) for r in evidence]
+            packets[arm] = evidence
             if implicit:
-                require(len(packets[arm]) == 2 and {t for _, t in packets[arm]} == set(fact))
+                require(len(packets[arm]) == 2 and {r["text"] for r in packets[arm]} == set(fact))
         # Share a Reader output only on exactly identical token sequences.
         if stage in cache and cache[stage][0] == ids:
             require(stage == "read")
@@ -124,6 +126,11 @@ async def case(model, memory, fact, question, expected):
         inp, out = used["prompt_tokens"], used["completion_tokens"]
         require(inp == len(ids) and 0 < out <= allowance.max_output_tokens)
         meter.update(input=inp, output=out, elapsed_ms=int((monotonic() - start) * 1000))
+        stage_tag = arm + "_" + stage
+        meter[stage_tag + "_input"] += inp
+        meter[stage_tag + "_output"] += out
+        meter[stage_tag + "_hit_output_cap"] += int(out == allowance.max_output_tokens)
+        meter[stage_tag + "_incomplete"] += int(item["finish_reason"] != "stop")
         reply = ResearchModelReply(item["text"], inp, out, item["finish_reason"])
         cache[stage] = (ids, reply)
         return reply
@@ -140,7 +147,8 @@ async def case(model, memory, fact, question, expected):
 
     # Same native raw-evidence retrieval and caps. Only the second arm verifies.
     reader = BoundedJsonResearchReader(read, count_prompt_tokens=count,
-                                       strict_receipts=True, receipt_observer=observe)
+                                       strict_receipts=True, receipt_observer=observe,
+                                       compact_references=implicit)
     baseline = EvidenceResearchLoop(SQLiteResearchBackend.from_memory(memory), reader)
     direct = await baseline.answer(replace(QueryContract.for_question(query), limits=limits))
     require("read" in cache and direct.reason != "deadline_exceeded")
@@ -149,6 +157,7 @@ async def case(model, memory, fact, question, expected):
     reviewed = await answer_reviewed_question(
         memory, query, reader_transport=read, verifier_transport=verify,
         count_prompt_tokens=count, receipt_observer=observe, limits=limits, planner_transport=plan if implicit else None,
+        compact_references=implicit,
     )
     require(reviewed.reason != "deadline_exceeded")
     if implicit:
@@ -165,6 +174,9 @@ async def case(model, memory, fact, question, expected):
     meter["receipts"] = len(receipts)
     require(len(receipts) == meter["calls"] + meter["reused"])
     for name, result in (("direct", direct), ("reviewed", reviewed)):
+        for event in result.events:
+            if event.outcome in ("failed", "timed_out"):
+                meter[name + "_" + event.stage + "_failure"] += 1
         meter[name + "_logical_input"] = result.known_input_tokens
         meter[name + "_logical_output"] = result.known_output_tokens
         meter[name + "_unknown_usage"] = result.unknown_model_usage_calls
@@ -180,7 +192,7 @@ async def case(model, memory, fact, question, expected):
             uses = json.loads(raw)["supports"]
             cited = {k for row in uses for k in row["evidence_keys"]}
             meter[name + "_exact_with_both_keys"] = int(
-                meter[name + "_exact"] and cited == {k for k, _ in packets[name]}
+                meter[name + "_exact"] and cited == {r["key"] for r in packets[name]}
             )
     return meter
 
@@ -197,6 +209,8 @@ async def smoke(model, *, implicit=False):
     require(totals["review_completed"] > 0)
     if implicit:
         require(totals["matched_packets"] == totals["plans"] == len(cases))
+        require(totals["review_completed"] == len(cases))
+        require(totals["reviewed_callback_failed"] == totals["direct_callback_failed"] == 0)
 
 
 if __name__ == "__main__":

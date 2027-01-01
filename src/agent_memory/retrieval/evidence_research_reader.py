@@ -57,12 +57,32 @@ def _constant(value):
     raise ValueError("nonfinite_reader_json")
 
 
+def _reference_view(records, compact):
+    """Request-local aliases, never authorized IDs or persistent references."""
+    if type(compact) is not bool:
+        raise ValueError("invalid_reference_mode")
+    if not compact:
+        return tuple(asdict(r) for r in records), None
+    aliases = {f"e{i}": r.key for i, r in enumerate(records, 1)}
+    if len(set(aliases.values())) != len(aliases):
+        raise ValueError("duplicate_evidence_record")
+    return tuple(dict(asdict(r), key=k) for k, r in zip(aliases, records, strict=True)), aliases
+
+
+def _resolve_refs(keys, aliases):
+    if aliases is None:
+        return tuple(keys)
+    if any(type(k) is not str or k not in aliases for k in keys):
+        raise ValueError("unknown_request_local_reference")
+    return tuple(aliases[k] for k in keys)
+
+
 class BoundedJsonResearchReader:
     input_overhead_bytes = len(PROMPT.encode()) + 128
 
     def __init__(
         self, transport, *, count_prompt_tokens=None, strict_receipts=False,
-        receipt_observer=None,
+        receipt_observer=None, compact_references=False,
     ):
         """Keep legacy transport compatibility unless strict receipts are selected.
 
@@ -84,12 +104,14 @@ class BoundedJsonResearchReader:
         self.count_prompt_tokens = count_prompt_tokens
         self.strict_receipts = strict_receipts
         self.receipt_observer = receipt_observer
+        self.compact_references = compact_references
 
     async def __call__(self, contract, records, allowance):
         if allowance.max_model_calls != 1:
             raise ValueError("single_reader_call_allowance_required")
+        wire, aliases = _reference_view(records, self.compact_references)
         prompt = PROMPT + canonical_json(
-            {"contract": contract.reader_view(), "evidence": tuple(asdict(r) for r in records)}
+            {"contract": contract.reader_view(), "evidence": wire}
         )
         if len(prompt.encode()) > allowance.input_tokens:
             raise ValueError("reader_prompt_exceeds_reservation")
@@ -133,7 +155,7 @@ class BoundedJsonResearchReader:
                 or type(use["evidence_keys"]) is not list
             ):
                 raise ValueError("invalid_reader_support_fields")
-            supports.append(EvidenceUse(use["requirement_id"], tuple(use["evidence_keys"])))
+            supports.append(EvidenceUse(use["requirement_id"], _resolve_refs(use["evidence_keys"], aliases)))
         for gap in value["gaps"]:
             if type(gap) is not dict or set(gap) != {"requirement_id", "route"}:
                 raise ValueError("invalid_reader_gap_fields")
@@ -175,12 +197,14 @@ class BoundedJsonPremiseVerifier:
 
     input_overhead_bytes = len(PREMISE_PROMPT.encode()) + 128
 
-    def __init__(self, transport, *, count_prompt_tokens, receipt_observer=None):
+    def __init__(self, transport, *, count_prompt_tokens, receipt_observer=None,
+                 compact_references=False):
         if not callable(transport) or not callable(count_prompt_tokens):
             raise ValueError("premise verifier requires transport and complete-input counter")
         if receipt_observer is not None and not callable(receipt_observer):
             raise ValueError("invalid_premise_receipt_observer")
         self.receipt_observer = receipt_observer
+        self.compact_references = compact_references
         self.transport = transport
         self.count_prompt_tokens = count_prompt_tokens
 
@@ -189,10 +213,16 @@ class BoundedJsonPremiseVerifier:
 
         if allowance.max_model_calls != 1:
             raise ValueError("single_premise_call_allowance_required")
+        wire, aliases = _reference_view(records, self.compact_references)
+        proposal = asdict(assessment)
+        if aliases is not None:
+            ids = {v: k for k, v in aliases.items()}
+            for use in proposal["supports"]:
+                use["evidence_keys"] = tuple(ids[k] for k in use["evidence_keys"])
         prompt = PREMISE_PROMPT + canonical_json({
             "contract": contract.reader_view(),
-            "proposal": asdict(assessment),
-            "evidence": tuple(asdict(r) for r in records),
+            "proposal": proposal,
+            "evidence": wire,
         })
         if len(prompt.encode()) > allowance.input_tokens:
             raise ValueError("premise_prompt_exceeds_reservation")
@@ -226,7 +256,7 @@ class BoundedJsonPremiseVerifier:
                     or type(row["evidence_keys"]) is not list):
                 raise ValueError("invalid_premise_disposition_fields")
             disposition = PremiseDisposition(
-                row["requirement_id"], row["state"], tuple(row["evidence_keys"]),
+                row["requirement_id"], row["state"], _resolve_refs(row["evidence_keys"], aliases),
             )
             if not set(disposition.evidence_keys) <= visible:
                 raise ValueError("invalid_premise_review_witness")

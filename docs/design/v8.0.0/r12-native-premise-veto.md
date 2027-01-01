@@ -74,3 +74,9 @@ PYTHONPATH=src:tests:packages/postgres/src python -m pytest -q -rs tests/test_ar
 ```bash
 PYTHONPATH=src python -m pytest -q experiments/public_longmemeval/tests/test_v8_{ranked_pair,paired_acceptance,decomposition_probe}.py tests/test_v8_reviewed_qa.py
 ```
+
+### 2027-01-01 两源控制的真实退化和紧凑引用实验
+
+[489f0793 实测](https://github.com/agent-memory-lab/agent-memory/actions/runs/53107994880/job/164455383173) 使用固定 Qwen3.5-9B Q4。两题均确认两路收到相同完整原文。直答正确且引用两源 2/2，规划复核 1/2，净退化一题。规划两次，其中一次有额外前提。仅一次到达复核，另一次回调失败、有一次未知计量。6 次物理生成、1 次共享，输入 4553、输出 971，生成合计 318085 ms。旧检查允许一次复核成功即通过，绿色状态不能证明逐题流程完整。旧日志没有分阶段完成原因，无法将失败确定归因为长度或键抄写。
+
+新控制保持相同输入、权重与两路上限，显式启用 compact_references。每次模型请求仅使用 e1、e2 等局部引用，模型返回后立即按相同请求的有序记录解析回完整键。审查、版本绑定、终验仍使用完整键，拒绝未见或非规范别名。未改默认。增加按阶段的失败、上限命中、非完整输出、原始回执和逻辑计量，要求两题均完成复核且两路均无回调失败。实际结果待新运行，保留两题分母和错误，不自动重试。两题的引用检查无法替代独立语义裁判或 50 题对照。受控回归 54 项通过。

@@ -255,3 +255,52 @@ class ReviewedQA(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "answered", result)
         self.assertIn("2 calendar days (2024-02-29 to 2024-03-02)", result.answer)
         self.assertNotIn("999 days", result.answer)
+
+    async def test_alias_round_trip_still_binds_the_complete_record(self):
+        await self.memory.remember("Atlas parcel was returned.")
+        query = MemoryQuery(self.memory.scope, "What happened to the Atlas parcel?")
+        seen = []
+
+        def read(packet):
+            key = packet["evidence"][0]["key"]
+            seen.append(key)
+            return proposal("returned", {"fact": [key]})
+
+        def check(packet):
+            seen.extend(packet["proposal"]["supports"][0]["evidence_keys"])
+            seen.append(packet["evidence"][0]["key"])
+            return verify(packet)
+
+        result = await self.ask(query, read, check, compact_references=True)
+        self.assertEqual(seen, ["e1", "e1", "e1"])
+        self.assertEqual(result.answer, "returned")
+        key = result.evidence[0].key
+        self.assertEqual(len(key), 64)
+        reviewed = [e for e in result.events if e.stage == "premise_review_state"]
+        self.assertEqual(reviewed[0].evidence_keys, (key,))
+        original = await self.ask(query, read, check)
+        self.assertEqual(original.evidence, result.evidence)
+        self.assertEqual(seen[-3:], [key, key, key])
+
+    async def test_unseen_or_persistent_keys_cannot_replace_local_aliases(self):
+        await self.memory.remember("Atlas parcel was returned.")
+        query = MemoryQuery(self.memory.scope, "What happened to the Atlas parcel?")
+        for bad in ("e0", "e2", "e01", "0" * 64, 1):
+            with self.subTest(bad=bad):
+                def read(packet):
+                    return proposal("unconfirmed", {"fact": [bad]})
+
+                result = await self.ask(query, read, compact_references=True)
+                self.assertEqual(result.reason, "callback_failed")
+                self.assertIsNone(result.answer)
+                self.assertFalse(any(e.stage == "premise_review" for e in result.events))
+
+        def unbound(packet):
+            row = verify(packet)
+            row["dispositions"][0]["evidence_keys"] = ["e2"]
+            return row
+
+        result = await self.ask(query, lambda p: proposal("returned", {"fact": ["e1"]}),
+                                unbound, compact_references=True)
+        self.assertEqual(result.reason, "callback_failed")
+        self.assertIsNone(result.answer)
