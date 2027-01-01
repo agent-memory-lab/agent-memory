@@ -1,4 +1,4 @@
-name: V8 compact citation rejection diagnostics after PR 86
+name: V8 compact citation schema-constrained verifier control
 on:
   push:
     branches: [codex/v8-r12-diagnostic-smoke-0101]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: v8-native-diagnostic-5e156f12
+  group: v8-native-diagnostic-84416e7e
   cancel-in-progress: false
 jobs:
   smoke:
@@ -15,7 +15,7 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
       github.run_attempt == 1 && github.event.forced == false &&
-      github.event.before == '5e156f12f289a6e0a67f3319a88699bf593e740e'
+      github.event.before == '84416e7eea88d8ec031fd4ca72a57152ac6c48f6'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -57,7 +57,7 @@ jobs:
             /usr/bin/env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" OPENBLAS_NUM_THREADS=1 \
             LD_LIBRARY_PATH="$pythonLocation/lib" PYTHONPATH="$GITHUB_WORKSPACE/src" \
             "$(command -v python)" -B -m experiments.public_longmemeval.v8_native_smoke \
-            "$RUNNER_TEMP/native.gguf" --implicit 2>/dev/null
+            "$RUNNER_TEMP/native.gguf" --implicit --structured-verifier 2>/dev/null
       - name: Remove the local Reader
         if: always()
         run: rm -f "$RUNNER_TEMP/native.gguf"

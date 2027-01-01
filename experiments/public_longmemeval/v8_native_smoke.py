@@ -68,7 +68,28 @@ def load(path, *, implicit=False):
     return model
 
 
-async def case(model, memory, fact, question, expected):
+def verifier_wire_schema():
+    """Constrain wire shape only; the host still checks every citation and premise."""
+    return {
+        "type": "object",
+        "properties": {"dispositions": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "requirement_id": {"type": "string"},
+                    "state": {"enum": ["supported", "missing", "conflict", "refuted", "unknown"]},
+                    "evidence_keys": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["requirement_id", "state", "evidence_keys"],
+                "additionalProperties": False,
+            },
+        }},
+        "required": ["dispositions"], "additionalProperties": False,
+    }
+
+
+async def case(model, memory, fact, question, expected, *, verifier_grammar=None):
     implicit = isinstance(fact, tuple)
     limits, cap = (PLAN_LIMITS, 2048) if implicit else (LIMITS, INPUT)
     for text in fact if implicit else (fact,):
@@ -118,9 +139,13 @@ async def case(model, memory, fact, question, expected):
         meter["calls"] += 1
         start = monotonic()
         model.reset()
+        options = {}
+        if stage == "verify" and verifier_grammar is not None:
+            options["grammar"] = verifier_grammar
+            meter["reviewed_verify_grammar_calls"] += 1
         result = await asyncio.to_thread(
             model.create_completion, prompt=ids, max_tokens=allowance.max_output_tokens,
-            temperature=0, top_p=1.0, seed=20261225,
+            temperature=0, top_p=1.0, seed=20261225, **options,
         )
         used, item = result["usage"], result["choices"][0]
         inp, out = used["prompt_tokens"], used["completion_tokens"]
@@ -199,15 +224,21 @@ async def case(model, memory, fact, question, expected):
     return meter
 
 
-async def smoke(model, *, implicit=False):
+async def smoke(model, *, implicit=False, structured_verifier=False):
+    grammar = None
+    if structured_verifier:
+        from llama_cpp import LlamaGrammar
+        grammar = LlamaGrammar.from_json_schema(json.dumps(verifier_wire_schema()), verbose=False)
     cases = IMPLICIT if implicit else CASES
     totals = Counter()
     with TemporaryDirectory() as root:
         for i, args in enumerate(cases):
             async with AgentMemory.local(Path(root) / f"{i}.sqlite") as memory:
-                totals.update(await case(model, memory, *args))
-    print("NATIVE_SMOKE", json.dumps(dict(totals, cases=len(cases), implicit=implicit, formal_gate=False),
+                totals.update(await case(model, memory, *args, verifier_grammar=grammar))
+    print("NATIVE_SMOKE", json.dumps(dict(totals, cases=len(cases), implicit=implicit, structured_verifier=structured_verifier, formal_gate=False),
                                      sort_keys=True), flush=True)
+    if structured_verifier:
+        require(totals["reviewed_verify_grammar_calls"] == totals["verified_calls"] == len(cases))
     require(totals["review_completed"] > 0)
     if implicit:
         require(totals["matched_packets"] == totals["plans"] == len(cases))
@@ -216,5 +247,8 @@ async def smoke(model, *, implicit=False):
 
 
 if __name__ == "__main__":
-    use_plan = sys.argv[2:] == ["--implicit"]
-    asyncio.run(smoke(load(Path(sys.argv[1]), implicit=use_plan), implicit=use_plan))
+    flags = sys.argv[2:]
+    require(flags in ([], ["--implicit"], ["--implicit", "--structured-verifier"]))
+    use_plan = "--implicit" in flags
+    asyncio.run(smoke(load(Path(sys.argv[1]), implicit=use_plan), implicit=use_plan,
+                      structured_verifier="--structured-verifier" in flags))
