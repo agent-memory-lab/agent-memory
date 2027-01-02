@@ -225,6 +225,48 @@ class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeGenerationReceiptTest(unittest.IsolatedAsyncioTestCase):
+    def test_native_post_reader_rejection_preserves_both_outcomes(self):
+        # The same Reader proposal can pass raw RAG and fail the later verifier.
+        case = "synthetic-guard"
+        packet = audit.digest("packet")
+        protocol = dict(schema=audit.TERMINAL_SCHEMA, split="development",
+                        cases=[dict(case_id=case, conversation_id=case, abstain=False,
+                                    rag_packet_sha256=packet, candidate_packet_sha256=packet)],
+                        limits=dict(calls=5, tokens=55, input=12, output=3),
+                        **{key: audit.digest(key) for key in audit.PINS})
+        pin = audit.digest(protocol)
+
+        def receipt(arm, row):
+            policy = protocol[arm + "_sha256"]
+            row = copy.deepcopy(row)
+            row["generation"] = dict(packet_sha256=packet,
+                receipt_sha256=audit._generation_digest(row, pin, policy, arm, packet))
+            return dict(contract_sha256=pin, policy_sha256=policy, rows=[row])
+
+        good = record(case, 0)
+        rejected = copy.deepcopy(good)
+        rejected.update(proposal_status="invalid", views=dict.fromkeys(audit.VIEWS))
+        rejected["calls"].append(dict(good["calls"][0], role="review", input=4, output=1,
+                                      prompt_sha256=audit.digest("review")))
+        for baseline, candidate, expected in ((good, rejected, (1, 0)),
+                                               (rejected, good, (0, 1))):
+            report = audit.evaluate(protocol, receipt("rag", baseline),
+                                    receipt("candidate", candidate), expected_sha256=pin)
+            self.assertEqual(report["strict"]["n"], 1)
+            for metric in ("strict", "supported_correct"):
+                self.assertEqual((report[metric]["rag"], report[metric]["candidate"]), expected)
+            self.assertEqual(report["logical_usage"]["rag"]["calls"] +
+                             report["logical_usage"]["candidate"]["calls"], 3)
+        changed = copy.deepcopy(good)
+        changed["views"]["full"]["input_sha256"] = audit.digest("drift")
+        with self.assertRaisesRegex(ValueError, "inconsistent views"):
+            audit.evaluate(protocol, receipt("rag", good), receipt("candidate", changed),
+                           expected_sha256=pin)
+        rejected["calls"][0]["input"] += 1
+        with self.assertRaisesRegex(ValueError, "inconsistent meters"):
+            audit.evaluate(protocol, receipt("rag", good), receipt("candidate", rejected),
+                           expected_sha256=pin)
+
     async def test_real_native_pair_export_and_packet_binding(self):
         from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
         from experiments.public_longmemeval import v8_ranked_pair as pair

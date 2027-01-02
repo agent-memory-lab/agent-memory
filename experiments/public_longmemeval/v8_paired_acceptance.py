@@ -82,7 +82,7 @@ def validate(contract, expected):
     return cases
 
 
-def score(row, abstain, judges, answers):
+def score(row, abstain, judges, answers, *, native=False):
     state, views = row["proposal_status"], row["views"]
     require(state in ("hypothesis", "abstain", "invalid"), "missing or unknown delivery")
     fields(views, *VIEWS)
@@ -104,8 +104,15 @@ def score(row, abstain, judges, answers):
         require(judges.setdefault(key, vote) == vote, "conflicting verdict for identical input")
         votes[name] = vote
     signature = (state, views, last["input"], last["output"])
-    require(answers.setdefault(identity, signature) == signature,
-            "inconsistent views or status on identical Reader input and output")
+    if native and readers:
+        # A later host/verifier decision may reject an otherwise identical proposal.
+        # Its Reader usage must still agree with an identical Reader call.
+        meters = (last["input"], last["output"])
+        require(answers.setdefault(("native-reader-meter", *identity), meters) == meters,
+                "inconsistent meters on identical Reader input and output")
+    if not (native and state == "invalid"):
+        require(answers.setdefault(identity, signature) == signature,
+                "inconsistent views or status on identical Reader input and output")
     expected = "abstain" if abstain else "hypothesis"
     strict = state == expected and votes["correctness"] == "yes"
     supported = strict and not abstain and votes["full"] == votes["cited"] == "yes"
@@ -327,7 +334,7 @@ def read_arm(receipt, expected, policy, limits, cases, judges, answers,
             usage.update(calls=1, tokens=inp + out, input=inp, output=out)
             require(usage["calls"] <= limits["calls"] and usage["tokens"] <= limits["tokens"],
                     "arm over budget")
-        scores[key] = score(row, cases[key]["abstain"], judges, answers)
+        scores[key] = score(row, cases[key]["abstain"], judges, answers, native=terminal_enabled)
     require(scores.keys() == cases.keys(), "incomplete cohort")
     return scores, dict(usage), dict(terminals)
 
