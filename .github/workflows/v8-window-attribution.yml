@@ -36,7 +36,7 @@ jobs:
           mkdir "$RUNNER_TEMP/window-attribution"
           for mode in raw turn-aligned; do
             python -m experiments.public_longmemeval.candidate_attribution retrieve \
-              --window-mode "$mode" --joint-shadow --prepared "$RUNNER_TEMP/prepared" \
+              --window-mode "$mode" --joint-shadow --rank-ablation --prepared "$RUNNER_TEMP/prepared" \
               --output "$RUNNER_TEMP/window-attribution/$mode-rankings.json"
           done
       - name: Score only frozen development cohort
@@ -63,7 +63,9 @@ jobs:
               bounds = result["aggregate"]["whole_window_feasibility"]
               assert 0 <= bounds["exact_whole"]["max_joint_full_turns"] <= bounds["optimistic_whole"]["max_joint_full_turns"] <= 79
               shadow = result["aggregate"]["joint_shadow"]
-              for arm in ("prefix", "full"):
+              assert result["rank_ablation"] is True
+              assert shadow["rank"]["exact_solver_cases"] is None
+              for arm in ("prefix", "full", "rank", "rank_guarded"):
                   assert 0 <= shadow[arm]["full_turns"] <= 79
                   assert 0 <= shadow[arm]["all_turns_cases"] <= 44
               print(mode, json.dumps(result["aggregate"]))
