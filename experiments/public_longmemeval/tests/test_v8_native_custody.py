@@ -99,3 +99,58 @@ class NativeCustodyTest(unittest.TestCase):
             (Path(root) / "predictions.json").chmod(0o644)
             with self.assertRaises(ValueError):
                 custody.read(root, digest, self.blind, self.pin, self.ids)
+
+
+    @unittest.skipUnless(os.name == "posix", "POSIX private storage")
+    def test_isolated_scoring_preserves_zero_call_failures(self):
+        def forbidden(*args):
+            raise AssertionError("a failed delivery must not invoke a judge")
+        with tempfile.TemporaryDirectory() as root:
+            custody.reserve(root, self.blind, self.pin, self.ids)
+            digest = custody.freeze(root, self.seal, self.blind, self.pin, self.ids)
+            report = custody.score_private(
+                root, digest, self.blind, self.pin, self.ids, self.scoring,
+                audit.digest(self.scoring), render_judge=forbidden, judge=forbidden)
+            self.assertEqual(report["strict"]["n"], 50)
+            self.assertEqual(report["supported_correct"]["n"], 44)
+            self.assertEqual(report["strict"]["rag"], 0)
+            self.assertEqual(report["logical_usage"]["candidate"]["calls"], 0)
+            self.assertFalse(report["formal_gate"] or report["sota"])
+            changed = copy.deepcopy(self.scoring)
+            changed["limits"]["input"] += 1
+            with self.assertRaises(ValueError):
+                custody.score_private(root, digest, self.blind, self.pin, self.ids,
+                    changed, audit.digest(changed), render_judge=forbidden, judge=forbidden)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX private storage")
+    def test_independent_judge_receives_sealed_final_answer_and_views(self):
+        a = "rag"
+        item = self.seal["arms"][a][6]
+        row = item["receipt"]
+        packet = row.pop("terminal")["packet_sha256"]
+        row.update(calls=[dict(role="reader", input=10, output=2,
+                              prompt_sha256=audit.digest("input"),
+                              response_sha256=audit.digest("output"))],
+                   proposal_status="hypothesis")
+        row["generation"] = dict(packet_sha256=packet, receipt_sha256=audit._generation_digest(
+            row, self.pin, self.blind[a + "_sha256"], a, packet))
+        def record(key, value):
+            return dict(key=key, source_id="s", text=value,
+                        text_sha256=hashlib.sha256(value.encode()).hexdigest(),
+                        occurred_at=None, source_revision=None)
+        item.update(answer="synthetic", evidence=[record("k", "cited"), record("x", "uncited")],
+                    citations=[["fact", [["s", "k"]]]])
+        observed = []
+        def render(case, view, answer, evidence):
+            observed.append((view, answer, [r["text"] for r in evidence]))
+            return json.dumps([case, view, answer, evidence], sort_keys=True).encode()
+        with tempfile.TemporaryDirectory() as root:
+            custody.reserve(root, self.blind, self.pin, self.ids)
+            digest = custody.freeze(root, self.seal, self.blind, self.pin, self.ids)
+            result = custody.score_private(root, digest, self.blind, self.pin, self.ids,
+                self.scoring, audit.digest(self.scoring), render_judge=render, judge=lambda _: "yes")
+        self.assertEqual(observed, [("correctness", "synthetic", []),
+            ("full", "synthetic", ["cited", "uncited"]), ("cited", "synthetic", ["cited"])])
+        self.assertEqual(result["strict"]["rag"], 1)
+        self.assertEqual(result["supported_correct"]["rag"], 1)
+        self.assertNotIn("synthetic", json.dumps(result))

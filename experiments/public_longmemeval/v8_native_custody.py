@@ -137,8 +137,23 @@ def validate_predictions(seal, blind, expected, ids_raw):
         rows = seal["arms"][arm]
         audit.require(type(rows) is list and len(rows) == len(cases),
                       "incomplete prediction arm")
+        calls = tokens = 0
+        limits = blind["limits"]
         for item in rows:
             _private_row(item, blind, expected, arm, cases)
+            for call in item["receipt"]["calls"]:
+                audit.fields(call, "role", "input", "output", "prompt_sha256", "response_sha256")
+                audit.check_sha(call["prompt_sha256"])
+                audit.check_sha(call["response_sha256"])
+                inp, out = call["input"], call["output"]
+                audit.require(call["role"] in ("reader", "plan", "review", "retrieve")
+                              and audit.positive(inp) and inp <= limits["input"]
+                              and type(out) is int and 0 <= out <= limits["output"],
+                              "invalid sealed call meter")
+                calls += 1
+                tokens += inp + out
+                audit.require(calls <= limits["calls"] and tokens <= limits["tokens"],
+                              "sealed arm over budget")
         audit.require([r["receipt"]["case_id"] for r in rows] == sorted(cases),
                       "missing, duplicate or reordered predictions")
     return cases
@@ -214,3 +229,53 @@ def read(root, expected_seal, blind, expected, ids_raw):
     seal = json.loads(raw, object_pairs_hook=audit.unique)
     validate_predictions(seal, blind, expected, ids_raw)
     return seal
+
+
+def score_private(root, seal_sha256, blind, blind_sha256, ids_raw, scoring,
+                  scoring_sha256, *, render_judge, judge):
+    """Evaluator only: rebind verified private predictions to frozen scoring.
+
+    The isolated evaluator supplies the independently pinned renderer and judge.
+    Render the actual judge request, hash those bytes, then pass the same bytes
+    to the judge. Neither this adapter nor local file mode establishes judge
+    calibration, provider billing, or externally trusted custody.
+    """
+    audit.require(dispatch_contract(scoring, scoring_sha256, ids_raw) == blind,
+                  "scoring and blind dispatch contracts differ")
+    seal = read(root, seal_sha256, blind, blind_sha256, ids_raw)
+    cases = validate_dispatch(blind, blind_sha256, ids_raw)
+    audit.require(callable(render_judge) and callable(judge), "independent judge required")
+    receipts, votes = {}, {}
+    for arm in ARMS:
+        policy = blind[arm + "_sha256"]
+        rows = []
+        for item in seal["arms"][arm]:
+            cited = _private_row(item, blind, blind_sha256, arm, cases)
+            row = json.loads(json.dumps(item["receipt"], allow_nan=False))
+            case = row["case_id"]
+            packet = cases[case][arm + "_packet_sha256"]
+            if "terminal" in row:
+                terminal = row["terminal"]
+                terminal["receipt_sha256"] = audit._terminal_digest(
+                    case, scoring_sha256, policy, arm, terminal["reason"], packet)
+            else:
+                if row["proposal_status"] == "hypothesis":
+                    for view, evidence in (("correctness", []), ("full", item["evidence"]),
+                                           ("cited", cited)):
+                        rendered = render_judge(case, view, item["answer"],
+                                                json.loads(json.dumps(evidence)))
+                        audit.require(type(rendered) is bytes and bool(rendered),
+                                      "judge renderer must return exact request bytes")
+                        key = hashlib.sha256(rendered).hexdigest()
+                        if key not in votes:
+                            vote = judge(rendered)
+                            audit.require(vote in ("yes", "no", "unresolved"),
+                                          "invalid independent verdict")
+                            votes[key] = vote
+                        row["views"][view] = dict(input_sha256=key, verdict=votes[key])
+                row["generation"]["receipt_sha256"] = audit._generation_digest(
+                    row, scoring_sha256, policy, arm, packet)
+            rows.append(row)
+        receipts[arm] = dict(contract_sha256=scoring_sha256, policy_sha256=policy, rows=rows)
+    return audit.evaluate(scoring, receipts["rag"], receipts["candidate"],
+                          expected_sha256=scoring_sha256)
