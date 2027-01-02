@@ -132,5 +132,74 @@ class PairedAcceptanceTest(unittest.TestCase):
         self.assertIsNone(report["supported_correct"]["cluster_ci95_pp"])
 
 
+class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_empty_packet_and_no_fabricated_calls(self):
+        from experiments.public_longmemeval import v8_ranked_pair as pair
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze, count
+
+        frozen = freeze(*data(), first_cap=120)
+        def unused(*args):
+            raise AssertionError("unexpected dispatch or receipt")
+        arms = await pair.run_pair(frozen, read=unused, plan=unused, review=lambda *_: None,
+                                   count=count, observe=unused)
+        # Both an answerable and an expected-refusal case are counted incorrect.
+        cases = [dict(case_id="a", conversation_id="a", abstain=False),
+                 dict(case_id="b", conversation_id="b", abstain=True)]
+        protocol = dict(schema=audit.TERMINAL_SCHEMA, split="development", cases=cases,
+                        limits=dict(calls=2, tokens=30, input=12, output=3),
+                        **{key: audit.digest(key) for key in audit.PINS})
+        pin = audit.digest(protocol)
+        receipts = {}
+        for arm, native in arms.items():
+            policy = protocol[arm + "_sha256"]
+            receipts[arm] = dict(contract_sha256=pin, policy_sha256=policy, rows=[
+                audit.host_terminal_row(case["case_id"], pin, policy, arm, native, [])
+                for case in cases])
+        a, b = receipts["rag"], receipts["candidate"]
+        report = audit.evaluate(protocol, a, b, expected_sha256=pin)
+        self.assertEqual(report["strict"]["n"], 2)
+        self.assertEqual(report["supported_correct"]["n"], 1)
+        self.assertEqual((report["strict"]["rag"], report["strict"]["candidate"]), (0, 0))
+        self.assertEqual(report["logical_usage"]["rag"], dict(calls=0, tokens=0, input=0, output=0))
+        self.assertEqual(report["host_terminals"]["candidate"], {"empty_pinned_packet": 2})
+        for edit in (
+            lambda row: row.pop("terminal"),
+            lambda row: row.update(proposal_status="abstain"),
+            lambda row: row["views"].update(correctness={"verdict": "yes"}),
+            lambda row: row["terminal"].update(packet_sha256=audit.digest("other")),
+            lambda row: row["terminal"].update(reason="host_day_join_required"),
+            lambda row: row.update(calls=record("a", 0)["calls"]),
+        ):
+            bad = copy.deepcopy(a)
+            edit(bad["rows"][0])
+            with self.assertRaises(ValueError):
+                audit.evaluate(protocol, bad, b, expected_sha256=pin)
+        with self.assertRaises(ValueError):
+            audit.host_terminal_row("a", pin, a["policy_sha256"], "rag", arms["rag"], [1])
+        old = dict(protocol, schema="v8-paired-acceptance/1")
+        old_pin = audit.digest(old)
+        with self.assertRaises(ValueError):
+            audit.evaluate(old, dict(a, contract_sha256=old_pin),
+                           dict(b, contract_sha256=old_pin), expected_sha256=old_pin)
+
+    async def test_route_terminal_scope_and_binding(self):
+        from agent_memory.retrieval.evidence_research_contracts import ResearchResult
+        from experiments.public_longmemeval.v8_ranked_pair import Arm
+
+        pin, policy, packet = map(audit.digest, ("contract", "policy", "packet"))
+        native = Arm(ResearchResult("partial", None, "host_day_join_required"), (), packet)
+        row = audit.host_terminal_row("a", pin, policy, "candidate", native, [])
+        self.assertEqual(audit._validate_terminal(row, pin, policy, "candidate"),
+                         "host_day_join_required")
+        for changed in (dict(row, case_id="b"), dict(row, terminal=dict(
+                row["terminal"], receipt_sha256=audit.digest("other")))):
+            with self.assertRaises(ValueError):
+                audit._validate_terminal(changed, pin, policy, "candidate")
+        with self.assertRaises(ValueError):
+            audit.host_terminal_row("a", pin, policy, "rag", native, [])
+        with self.assertRaises(ValueError):
+            audit._validate_terminal(row, pin, audit.digest("other policy"), "candidate")
+
+
 if __name__ == "__main__":
     unittest.main()

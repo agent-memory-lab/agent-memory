@@ -24,6 +24,9 @@ SEED = 20261229
 PINS = ("dataset_sha256", "reader_sha256", "template_sha256", "judge_sha256",
         "environment_sha256", "rag_sha256", "candidate_sha256")
 VIEWS = ("correctness", "full", "cited")
+TERMINAL_SCHEMA = "v8-paired-acceptance/2"
+HOST_REASONS = ("empty_pinned_packet", "host_day_join_required",
+                "mixed_day_join_requires_explicit_contract")
 
 
 def require(ok, why):
@@ -50,7 +53,7 @@ def positive(n):
 
 def validate(contract, expected):
     fields(contract, "schema", "split", "cases", "limits", *PINS)
-    require(contract["schema"] == "v8-paired-acceptance/1"
+    require(contract["schema"] in ("v8-paired-acceptance/1", TERMINAL_SCHEMA)
             and contract["split"] in ("development", "holdout"), "unknown protocol")
     require(digest(contract) == expected, "contract drift")
     for name in PINS:
@@ -104,17 +107,76 @@ def score(row, abstain, judges, answers):
     return strict, supported
 
 
-def read_arm(receipt, expected, policy, limits, cases, judges, answers):
+def _terminal_digest(case, expected, policy, arm, reason, packet):
+    return digest(("native-no-dispatch/1", case, expected, policy, arm, reason, packet))
+
+
+def _terminal_reason(arm, reason):
+    require(arm in ("rag", "candidate") and reason in HOST_REASONS
+            and (arm == "candidate" or reason == "empty_pinned_packet"),
+            "unknown host termination")
+
+
+def host_terminal_row(case, expected, policy, arm, native, observed_calls):
+    """Export a native pre-dispatch failure from a trusted host, not a judge.
+
+    The caller must supply its complete observed call ledger. The digest binds
+    this receipt to the evaluation and packet; it does not authenticate the host
+    or prove that an external exporter has not omitted calls.
+    """
+    from agent_memory.retrieval.evidence_research_contracts import ResearchResult
+    from .v8_ranked_pair import Arm
+
+    require(type(native) is Arm and type(observed_calls) is list
+            and not observed_calls, "not a native zero-call termination")
+    reason = native.result.reason
+    _terminal_reason(arm, reason)
+    require(native.result == ResearchResult("partial", None, reason)
+            and native.citations == (), "not a native pre-dispatch result")
+    packet = native.first_packet_sha256
+    for pin in (expected, policy, packet):
+        check_sha(pin)
+    return dict(case_id=case, calls=[], proposal_status="invalid",
+                views=dict.fromkeys(VIEWS), terminal=dict(
+                    reason=reason, packet_sha256=packet,
+                    receipt_sha256=_terminal_digest(case, expected, policy, arm, reason, packet)))
+
+
+def _validate_terminal(row, expected, policy, arm):
+    require(type(row["calls"]) is list and not row["calls"]
+            and row["proposal_status"] == "invalid", "invalid host termination state")
+    fields(row["views"], *VIEWS)
+    require(all(v is None for v in row["views"].values()), "host termination has judge views")
+    terminal = row["terminal"]
+    fields(terminal, "reason", "packet_sha256", "receipt_sha256")
+    reason, packet = terminal["reason"], terminal["packet_sha256"]
+    _terminal_reason(arm, reason)
+    check_sha(packet)
+    check_sha(terminal["receipt_sha256"])
+    require(terminal["receipt_sha256"] ==
+            _terminal_digest(row["case_id"], expected, policy, arm, reason, packet),
+            "host termination binding mismatch")
+    return reason
+
+
+def read_arm(receipt, expected, policy, limits, cases, judges, answers,
+             *, arm, terminal_enabled):
     fields(receipt, "contract_sha256", "policy_sha256", "rows")
     require(receipt["contract_sha256"] == expected and receipt["policy_sha256"] == policy,
             "arm protocol or policy mismatch")
     require(type(receipt["rows"]) is list, "bad ledger")
-    scores, usage = {}, Counter()
+    scores, usage, terminals = {}, Counter(calls=0, tokens=0, input=0, output=0), Counter()
     for row in receipt["rows"]:
-        fields(row, "case_id", "calls", "proposal_status", "views")
+        terminal = terminal_enabled and type(row) is dict and "terminal" in row
+        fields(row, "case_id", "calls", "proposal_status", "views",
+               *(("terminal",) if terminal else ()))
         key = row["case_id"]
         require(type(key) is str and key in cases and key not in scores,
                 "unexpected or duplicate case")
+        if terminal:
+            terminals[_validate_terminal(row, expected, policy, arm)] += 1
+            scores[key] = (False, False)
+            continue
         require(type(row["calls"]) is list and row["calls"], "missing generation receipt")
         for call in row["calls"]:
             fields(call, "role", "input", "output", "prompt_sha256", "response_sha256")
@@ -129,7 +191,7 @@ def read_arm(receipt, expected, policy, limits, cases, judges, answers):
                     "arm over budget")
         scores[key] = score(row, cases[key]["abstain"], judges, answers)
     require(scores.keys() == cases.keys(), "incomplete cohort")
-    return scores, dict(usage)
+    return scores, dict(usage), dict(terminals)
 
 
 def paired(cases, baseline, candidate, index):
@@ -161,13 +223,19 @@ def evaluate(contract, rag, candidate, *, expected_sha256):
     cases = validate(contract, expected_sha256)
     judges, answers = {}, {}
     args = (contract["limits"], cases, judges, answers)
-    a, cost_a = read_arm(rag, expected_sha256, contract["rag_sha256"], *args)
-    b, cost_b = read_arm(candidate, expected_sha256, contract["candidate_sha256"], *args)
+    terminal_enabled = contract["schema"] == TERMINAL_SCHEMA
+    a, cost_a, terminal_a = read_arm(rag, expected_sha256, contract["rag_sha256"], *args,
+                                      arm="rag", terminal_enabled=terminal_enabled)
+    b, cost_b, terminal_b = read_arm(candidate, expected_sha256, contract["candidate_sha256"], *args,
+                                      arm="candidate", terminal_enabled=terminal_enabled)
     require("unresolved" not in judges.values(), "unresolved judge input blocks comparison")
-    return dict(contract_sha256=expected_sha256, split=contract["split"], formal_gate=False,
-                sota=False, unique_judge_inputs=len(judges), draws=DRAWS, seed=SEED,
-                logical_usage=dict(rag=cost_a, candidate=cost_b),
-                strict=paired(cases, a, b, 0), supported_correct=paired(cases, a, b, 1))
+    report = dict(contract_sha256=expected_sha256, split=contract["split"], formal_gate=False,
+                  sota=False, unique_judge_inputs=len(judges), draws=DRAWS, seed=SEED,
+                  logical_usage=dict(rag=cost_a, candidate=cost_b),
+                  strict=paired(cases, a, b, 0), supported_correct=paired(cases, a, b, 1))
+    if terminal_enabled:
+        report["host_terminals"] = dict(rag=terminal_a, candidate=terminal_b)
+    return report
 
 
 def unique(pairs):
