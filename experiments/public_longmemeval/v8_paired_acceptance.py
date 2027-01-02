@@ -3,6 +3,7 @@
 Freeze the evaluator contract and its canonical SHA-256 before unblinding. Its
 cases bind the split, conversation clusters and expected refusal states. Policy
 digests cover the strong raw-RAG configuration and the challenger respectively.
+Protocol /2 binds both normal generation and host termination to each pinned packet.
 Each arm must attest to that contract and emit all logical generation calls
 (including planning/retries) in order, with an explicit role for each call. Count complete rendered
 inputs. The judge input digest covers the actual rendered request for that view.
@@ -178,6 +179,121 @@ def _validate_terminal(row, expected, policy, arm, expected_packet):
     return reason
 
 
+
+def _generation_digest(row, expected, policy, arm, packet):
+    return digest(("native-generation/1", row["case_id"], expected, policy, arm,
+                   packet, row["calls"], row["proposal_status"], row["views"]))
+
+
+def _validate_generation(row, expected, policy, arm, expected_packet):
+    generation = row["generation"]
+    fields(generation, "packet_sha256", "receipt_sha256")
+    packet = generation["packet_sha256"]
+    check_sha(packet)
+    check_sha(generation["receipt_sha256"])
+    require(packet == expected_packet, "generation packet differs from evaluation pin")
+    require(generation["receipt_sha256"] ==
+            _generation_digest(row, expected, policy, arm, packet),
+            "generation receipt binding mismatch")
+
+
+class NativeCallLedger:
+    """One native pair's trusted host transport boundary, not a provider audit.
+
+    Supply the exact input renderer used by the transport (including its chat
+    template). Store hashes and meters only. The caller still needs independently
+    settled provider usage, pricing and private prediction custody. An unmatched
+    or unknown transport outcome blocks export, rather than inventing zero cost.
+    """
+    STAGES = {"reader": "reader", "plan": "question_plan", "review": "premise_review"}
+
+    def __init__(self, render):
+        require(callable(render), "exact transport renderer required")
+        self.render = render
+        self.pending = {}
+        self.seen = set()
+        self.by_arm = {"rag": [], "candidate": []}
+
+    def transport(self, role, send):
+        require(role in self.STAGES and callable(send), "invalid native transport")
+
+        async def dispatch(prompt, allowance):
+            from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+
+            call_id = allowance.call_id
+            check_sha(call_id)
+            require(call_id not in self.seen, "duplicate native dispatch")
+            self.seen.add(call_id)
+            self.pending[call_id] = None
+            rendered = self.render(prompt)
+            require(type(rendered) in (str, bytes) and bool(rendered),
+                    "invalid exact rendered input")
+            if type(rendered) is str:
+                rendered = rendered.encode()
+            reply = await send(prompt, allowance)
+            require(type(reply) is ResearchModelReply and positive(reply.input_tokens)
+                    and type(reply.output_tokens) is int and reply.output_tokens >= 0,
+                    "unknown native transport usage")
+            row = dict(role=role, input=reply.input_tokens, output=reply.output_tokens,
+                       prompt_sha256=hashlib.sha256(rendered).hexdigest(),
+                       response_sha256=hashlib.sha256(reply.text.encode()).hexdigest())
+            self.pending[call_id] = (row, reply.finish_reason)
+            return reply
+
+        return dispatch
+
+    def observe(self, arm, call_id, inp, out, finish):
+        require(arm in self.by_arm and self.pending.get(call_id) is not None,
+                "unmatched native observation")
+        row, expected_finish = self.pending[call_id]
+        require((inp, out, finish) == (row["input"], row["output"], expected_finish),
+                "native observer meter differs from transport")
+        self.by_arm[arm].append((call_id, row))
+        del self.pending[call_id]
+
+    def export(self, case, expected, policy, arm, frozen, native, views):
+        """Export a native outcome; never turn a partial result into abstention."""
+        from .v8_ranked_pair import Arm, FrozenPool
+
+        require(not self.pending and arm in self.by_arm, "unsettled native transport")
+        require(type(frozen) is FrozenPool and frozen.contract.query.request_id == case
+                and type(native) is Arm and native.first_packet_sha256 == frozen.fingerprint,
+                "generation differs from frozen request")
+        for pin in (expected, policy, frozen.fingerprint):
+            check_sha(pin)
+        fields(views, *VIEWS)
+        entries = self.by_arm[arm]
+        if not entries:
+            require(all(v is None for v in views.values()), "terminal has judge views")
+            return host_terminal_row(case, expected, policy, arm, frozen, native, [])
+        reserved = {e.call_id: e.stage for e in native.result.events if e.outcome == "reserved"}
+        require(all(reserved.get(call_id) == self.STAGES[row["role"]]
+                    for call_id, row in entries), "native call does not belong to outcome")
+        calls = [dict(row) for _, row in entries]
+        inp, out = sum(c["input"] for c in calls), sum(c["output"] for c in calls)
+        result = native.result
+        require(result.model_calls <= len(calls) <= result.model_call_reservations
+                and result.known_input_tokens <= inp and result.known_output_tokens <= out,
+                "native accounting differs from dispatch")
+        if result.status == "answered":
+            require(result.model_calls == len(calls) and not result.unknown_model_usage_calls
+                    and (result.known_input_tokens, result.known_output_tokens) == (inp, out)
+                    and native.citations and result.answer, "unsettled successful answer")
+            status = "hypothesis"
+        else:
+            require(result.status == "partial" and all(v is None for v in views.values()),
+                    "unsupported native delivery or judge views")
+            status = "invalid"
+        # Deep copy the small, text-free verdicts so later caller mutations cannot
+        # silently alter the receipt that was just exported.
+        row = dict(case_id=case, calls=calls, proposal_status=status,
+                   views=json.loads(json.dumps(views, allow_nan=False)))
+        packet = frozen.fingerprint
+        row["generation"] = dict(packet_sha256=packet,
+                                 receipt_sha256=_generation_digest(row, expected, policy, arm, packet))
+        return row
+
+
 def read_arm(receipt, expected, policy, limits, cases, judges, answers,
              *, arm, terminal_enabled):
     fields(receipt, "contract_sha256", "policy_sha256", "rows")
@@ -188,7 +304,7 @@ def read_arm(receipt, expected, policy, limits, cases, judges, answers,
     for row in receipt["rows"]:
         terminal = terminal_enabled and type(row) is dict and "terminal" in row
         fields(row, "case_id", "calls", "proposal_status", "views",
-               *(("terminal",) if terminal else ()))
+               *(("terminal",) if terminal else (("generation",) if terminal_enabled else ())))
         key = row["case_id"]
         require(type(key) is str and key in cases and key not in scores,
                 "unexpected or duplicate case")
@@ -197,6 +313,8 @@ def read_arm(receipt, expected, policy, limits, cases, judges, answers,
                                          cases[key][arm + "_packet_sha256"])] += 1
             scores[key] = (False, False)
             continue
+        if terminal_enabled:
+            _validate_generation(row, expected, policy, arm, cases[key][arm + "_packet_sha256"])
         require(type(row["calls"]) is list and row["calls"], "missing generation receipt")
         for call in row["calls"]:
             fields(call, "role", "input", "output", "prompt_sha256", "response_sha256")
