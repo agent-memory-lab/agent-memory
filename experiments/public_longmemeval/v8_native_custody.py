@@ -232,7 +232,7 @@ def read(root, expected_seal, blind, expected, ids_raw):
 
 
 def score_private(root, seal_sha256, blind, blind_sha256, ids_raw, scoring,
-                  scoring_sha256, *, render_judge, judge):
+                  scoring_sha256, *, render_judge, judge, max_judge_calls):
     """Evaluator only: rebind verified private predictions to frozen scoring.
 
     The isolated evaluator supplies the independently pinned renderer and judge.
@@ -245,7 +245,9 @@ def score_private(root, seal_sha256, blind, blind_sha256, ids_raw, scoring,
     seal = read(root, seal_sha256, blind, blind_sha256, ids_raw)
     cases = validate_dispatch(blind, blind_sha256, ids_raw)
     audit.require(callable(render_judge) and callable(judge), "independent judge required")
-    receipts, votes = {}, {}
+    audit.require(type(max_judge_calls) is int and max_judge_calls >= 0,
+                  "explicit judge call cap required")
+    receipts, requests, pending = {}, {}, []
     for arm in ARMS:
         policy = blind[arm + "_sha256"]
         rows = []
@@ -267,15 +269,25 @@ def score_private(root, seal_sha256, blind, blind_sha256, ids_raw, scoring,
                         audit.require(type(rendered) is bytes and bool(rendered),
                                       "judge renderer must return exact request bytes")
                         key = hashlib.sha256(rendered).hexdigest()
-                        if key not in votes:
-                            vote = judge(rendered)
-                            audit.require(vote in ("yes", "no", "unresolved"),
-                                          "invalid independent verdict")
-                            votes[key] = vote
-                        row["views"][view] = dict(input_sha256=key, verdict=votes[key])
-                row["generation"]["receipt_sha256"] = audit._generation_digest(
-                    row, scoring_sha256, policy, arm, packet)
+                        requests.setdefault(key, rendered)
+                        pending.append((row, view, key))
             rows.append(row)
         receipts[arm] = dict(contract_sha256=scoring_sha256, policy_sha256=policy, rows=rows)
+    # Resolve all requests before the first judge call, so an overflow does not
+    # consume a prefix of the caller's authorized budget.
+    audit.require(len(requests) <= max_judge_calls, "judge call cap exceeded")
+    votes = {}
+    for key, rendered in requests.items():
+        vote = judge(rendered)
+        audit.require(vote in ("yes", "no", "unresolved"), "invalid independent verdict")
+        votes[key] = vote
+    for row, view, key in pending:
+        row["views"][view] = dict(input_sha256=key, verdict=votes[key])
+    for arm, receipt in receipts.items():
+        for row in receipt["rows"]:
+            if "generation" in row:
+                packet = cases[row["case_id"]][arm + "_packet_sha256"]
+                row["generation"]["receipt_sha256"] = audit._generation_digest(
+                    row, scoring_sha256, receipt["policy_sha256"], arm, packet)
     return audit.evaluate(scoring, receipts["rag"], receipts["candidate"],
                           expected_sha256=scoring_sha256)

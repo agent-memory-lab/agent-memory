@@ -110,7 +110,7 @@ class NativeCustodyTest(unittest.TestCase):
             digest = custody.freeze(root, self.seal, self.blind, self.pin, self.ids)
             report = custody.score_private(
                 root, digest, self.blind, self.pin, self.ids, self.scoring,
-                audit.digest(self.scoring), render_judge=forbidden, judge=forbidden)
+                audit.digest(self.scoring), render_judge=forbidden, judge=forbidden, max_judge_calls=0)
             self.assertEqual(report["strict"]["n"], 50)
             self.assertEqual(report["supported_correct"]["n"], 44)
             self.assertEqual(report["strict"]["rag"], 0)
@@ -120,7 +120,7 @@ class NativeCustodyTest(unittest.TestCase):
             changed["limits"]["input"] += 1
             with self.assertRaises(ValueError):
                 custody.score_private(root, digest, self.blind, self.pin, self.ids,
-                    changed, audit.digest(changed), render_judge=forbidden, judge=forbidden)
+                    changed, audit.digest(changed), render_judge=forbidden, judge=forbidden, max_judge_calls=0)
 
     @unittest.skipUnless(os.name == "posix", "POSIX private storage")
     def test_independent_judge_receives_sealed_final_answer_and_views(self):
@@ -147,8 +147,15 @@ class NativeCustodyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             custody.reserve(root, self.blind, self.pin, self.ids)
             digest = custody.freeze(root, self.seal, self.blind, self.pin, self.ids)
+            def forbidden(_):
+                raise AssertionError("overflow must block all judge calls")
+            with self.assertRaisesRegex(ValueError, "judge call cap exceeded"):
+                custody.score_private(root, digest, self.blind, self.pin, self.ids,
+                    self.scoring, audit.digest(self.scoring), render_judge=render,
+                    judge=forbidden, max_judge_calls=2)
+            observed.clear()
             result = custody.score_private(root, digest, self.blind, self.pin, self.ids,
-                self.scoring, audit.digest(self.scoring), render_judge=render, judge=lambda _: "yes")
+                self.scoring, audit.digest(self.scoring), render_judge=render, judge=lambda _: "yes", max_judge_calls=3)
         self.assertEqual(observed, [("correctness", "synthetic", []),
             ("full", "synthetic", ["cited", "uncited"]), ("cited", "synthetic", ["cited"])])
         self.assertEqual(result["strict"]["rag"], 1)
