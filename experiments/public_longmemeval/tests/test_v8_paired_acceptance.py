@@ -223,5 +223,100 @@ class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
             audit._validate_terminal(row, pin, policy, "candidate", audit.digest("other packet"))
 
 
+
+class NativeGenerationReceiptTest(unittest.IsolatedAsyncioTestCase):
+    async def test_real_native_pair_export_and_packet_binding(self):
+        from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+        from experiments.public_longmemeval import v8_ranked_pair as pair
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze, count
+
+        frozen = freeze(*data())
+        case = frozen.contract.query.request_id
+        ledger = audit.NativeCallLedger(lambda prompt: "chat-template:" + prompt)
+        actual_reads = []
+
+        async def read(prompt, allowance):
+            actual_reads.append(prompt)
+            rows = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+            body = dict(answer="Oslo", supports=[dict(requirement_id="fact",
+                        evidence_keys=[rows[0]["key"]])], gaps=[])
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        async def plan(prompt, allowance):
+            return ResearchModelReply("[]", count(prompt), 2, "stop")
+
+        async def review(prompt, allowance):
+            row = json.loads(prompt.split("INPUT_JSON=", 1)[1])["proposal"]["supports"][0]
+            body = {"dispositions": [dict(row, state="supported")]}
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        native = await pair.run_pair(
+            frozen, read=ledger.transport("reader", read),
+            plan=ledger.transport("plan", plan), review=ledger.transport("review", review),
+            count=count, observe=ledger.observe)
+        self.assertEqual([native[a].result.status for a in ("rag", "candidate")],
+                         ["answered", "answered"])
+        protocol = dict(schema=audit.TERMINAL_SCHEMA, split="development",
+                        cases=[dict(case_id=case, conversation_id=case, abstain=False,
+                                    rag_packet_sha256=frozen.fingerprint,
+                                    candidate_packet_sha256=frozen.fingerprint)],
+                        limits=dict(calls=5, tokens=4096, input=1024, output=100),
+                        **{key: audit.digest(key) for key in audit.PINS})
+        pin = audit.digest(protocol)
+        views = record(case, 0)["views"]
+        receipts = {}
+        for arm in native:
+            policy = protocol[arm + "_sha256"]
+            row = ledger.export(case, pin, policy, arm, frozen, native[arm], views)
+            receipts[arm] = dict(contract_sha256=pin, policy_sha256=policy, rows=[row])
+        a, b = receipts["rag"], receipts["candidate"]
+        report = audit.evaluate(protocol, a, b, expected_sha256=pin)
+        self.assertEqual((report["strict"]["rag"], report["strict"]["candidate"]), (1, 1))
+        self.assertEqual((report["logical_usage"]["rag"]["calls"],
+                          report["logical_usage"]["candidate"]["calls"]), (1, 3))
+        self.assertEqual([c["role"] for c in b["rows"][0]["calls"]], ["plan", "reader", "review"])
+        reader_call = a["rows"][0]["calls"][0]
+        self.assertEqual(reader_call["prompt_sha256"],
+                         audit.hashlib.sha256(("chat-template:" + actual_reads[0]).encode()).hexdigest())
+
+        bad = copy.deepcopy(b)
+        row = bad["rows"][0]
+        row["generation"]["packet_sha256"] = audit.digest("unrelated packet")
+        row["generation"]["receipt_sha256"] = audit._generation_digest(
+            row, pin, bad["policy_sha256"], "candidate", row["generation"]["packet_sha256"])
+        with self.assertRaisesRegex(ValueError, "generation packet differs"):
+            audit.evaluate(protocol, a, bad, expected_sha256=pin)
+        bad = copy.deepcopy(b)
+        bad["rows"][0]["calls"][0]["output"] += 1
+        with self.assertRaisesRegex(ValueError, "generation receipt binding"):
+            audit.evaluate(protocol, a, bad, expected_sha256=pin)
+        with self.assertRaisesRegex(ValueError, "native call does not belong"):
+            ledger.export(case, pin, a["policy_sha256"], "rag", frozen, native["candidate"], views)
+
+    async def test_unknown_transport_usage_blocks_export(self):
+        from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+        from experiments.public_longmemeval import v8_ranked_pair as pair
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze, count
+
+        frozen = freeze(*data())
+        ledger = audit.NativeCallLedger(lambda prompt: prompt)
+
+        async def unavailable(prompt, allowance):
+            raise RuntimeError("transport failed before usage settlement")
+
+        async def plan(prompt, allowance):
+            return ResearchModelReply("[]", count(prompt), 2, "stop")
+
+        native = await pair.run_pair(
+            frozen, read=ledger.transport("reader", unavailable),
+            plan=ledger.transport("plan", plan), review=ledger.transport("review", unavailable),
+            count=count, observe=ledger.observe)
+        self.assertTrue(ledger.pending)
+        with self.assertRaisesRegex(ValueError, "unsettled native transport"):
+            ledger.export(frozen.contract.query.request_id, audit.digest("contract"),
+                          audit.digest("policy"), "rag", frozen, native["rag"],
+                          dict.fromkeys(audit.VIEWS))
+
+
 if __name__ == "__main__":
     unittest.main()
