@@ -137,24 +137,31 @@ class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
         from experiments.public_longmemeval import v8_ranked_pair as pair
         from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze, count
 
-        frozen = freeze(*data(), first_cap=120)
         def unused(*args):
             raise AssertionError("unexpected dispatch or receipt")
-        arms = await pair.run_pair(frozen, read=unused, plan=unused, review=lambda *_: None,
-                                   count=count, observe=unused)
-        # Both an answerable and an expected-refusal case are counted incorrect.
-        cases = [dict(case_id="a", conversation_id="a", abstain=False),
-                 dict(case_id="b", conversation_id="b", abstain=True)]
+        frozen_by_case, native_by_case, cases = {}, {}, []
+        for i, abstain in (("synthetic-a", False), ("synthetic-b", True)):
+            q, record_data = data()
+            frozen = freeze(dict(q, case_id=i), dict(record_data, case_id=i), first_cap=120)
+            frozen_by_case[i] = frozen
+            cases.append(dict(case_id=i, conversation_id=i, abstain=abstain,
+                              rag_packet_sha256=frozen.fingerprint,
+                              candidate_packet_sha256=frozen.fingerprint))
         protocol = dict(schema=audit.TERMINAL_SCHEMA, split="development", cases=cases,
                         limits=dict(calls=2, tokens=30, input=12, output=3),
                         **{key: audit.digest(key) for key in audit.PINS})
         pin = audit.digest(protocol)
+        for i, frozen in frozen_by_case.items():
+            native_by_case[i] = await pair.run_pair(
+                frozen, read=unused, plan=unused, review=lambda *_: None,
+                count=count, observe=unused)
         receipts = {}
-        for arm, native in arms.items():
+        for arm in ("rag", "candidate"):
             policy = protocol[arm + "_sha256"]
             receipts[arm] = dict(contract_sha256=pin, policy_sha256=policy, rows=[
-                audit.host_terminal_row(case["case_id"], pin, policy, arm, native, [])
-                for case in cases])
+                audit.host_terminal_row(i, pin, policy, arm, frozen_by_case[i],
+                                        native_by_case[i][arm], [])
+                for i in frozen_by_case])
         a, b = receipts["rag"], receipts["candidate"]
         report = audit.evaluate(protocol, a, b, expected_sha256=pin)
         self.assertEqual(report["strict"]["n"], 2)
@@ -175,8 +182,16 @@ class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 audit.evaluate(protocol, bad, b, expected_sha256=pin)
         with self.assertRaises(ValueError):
-            audit.host_terminal_row("a", pin, a["policy_sha256"], "rag", arms["rag"], [1])
-        old = dict(protocol, schema="v8-paired-acceptance/1")
+            audit.host_terminal_row("synthetic-a", pin, a["policy_sha256"], "rag",
+                                    frozen_by_case["synthetic-a"],
+                                    native_by_case["synthetic-a"]["rag"], [1])
+        with self.assertRaises(ValueError):
+            audit.host_terminal_row("synthetic-b", pin, a["policy_sha256"], "rag",
+                                    frozen_by_case["synthetic-a"],
+                                    native_by_case["synthetic-a"]["rag"], [])
+        old_cases = [dict(case_id=c["case_id"], conversation_id=c["conversation_id"],
+                          abstain=c["abstain"]) for c in cases]
+        old = dict(protocol, schema="v8-paired-acceptance/1", cases=old_cases)
         old_pin = audit.digest(old)
         with self.assertRaises(ValueError):
             audit.evaluate(old, dict(a, contract_sha256=old_pin),
@@ -185,20 +200,27 @@ class HostTerminalReceiptTest(unittest.IsolatedAsyncioTestCase):
     async def test_route_terminal_scope_and_binding(self):
         from agent_memory.retrieval.evidence_research_contracts import ResearchResult
         from experiments.public_longmemeval.v8_ranked_pair import Arm
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze
 
-        pin, policy, packet = map(audit.digest, ("contract", "policy", "packet"))
+        q, record_data = data()
+        q = dict(q, question="How many days elapsed between these events?")
+        frozen = freeze(q, record_data)
+        case, packet = q["case_id"], frozen.fingerprint
+        pin, policy = map(audit.digest, ("contract", "policy"))
         native = Arm(ResearchResult("partial", None, "host_day_join_required"), (), packet)
-        row = audit.host_terminal_row("a", pin, policy, "candidate", native, [])
-        self.assertEqual(audit._validate_terminal(row, pin, policy, "candidate"),
+        row = audit.host_terminal_row(case, pin, policy, "candidate", frozen, native, [])
+        self.assertEqual(audit._validate_terminal(row, pin, policy, "candidate", packet),
                          "host_day_join_required")
         for changed in (dict(row, case_id="b"), dict(row, terminal=dict(
                 row["terminal"], receipt_sha256=audit.digest("other")))):
             with self.assertRaises(ValueError):
-                audit._validate_terminal(changed, pin, policy, "candidate")
+                audit._validate_terminal(changed, pin, policy, "candidate", packet)
         with self.assertRaises(ValueError):
-            audit.host_terminal_row("a", pin, policy, "rag", native, [])
+            audit.host_terminal_row(case, pin, policy, "rag", frozen, native, [])
         with self.assertRaises(ValueError):
-            audit._validate_terminal(row, pin, audit.digest("other policy"), "candidate")
+            audit._validate_terminal(row, pin, audit.digest("other policy"), "candidate", packet)
+        with self.assertRaises(ValueError):
+            audit._validate_terminal(row, pin, policy, "candidate", audit.digest("other packet"))
 
 
 if __name__ == "__main__":

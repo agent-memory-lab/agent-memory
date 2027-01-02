@@ -65,7 +65,11 @@ def validate(contract, expected):
     require(type(contract["cases"]) is list, "missing cohort")
     cases = {}
     for row in contract["cases"]:
-        fields(row, "case_id", "conversation_id", "abstain")
+        packet_pins = ("rag_packet_sha256", "candidate_packet_sha256") if (
+            contract["schema"] == TERMINAL_SCHEMA) else ()
+        fields(row, "case_id", "conversation_id", "abstain", *packet_pins)
+        for pin in packet_pins:
+            check_sha(row[pin])
         for key in ("case_id", "conversation_id"):
             value = row[key]
             require(type(value) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value),
@@ -117,7 +121,7 @@ def _terminal_reason(arm, reason):
             "unknown host termination")
 
 
-def host_terminal_row(case, expected, policy, arm, native, observed_calls):
+def host_terminal_row(case, expected, policy, arm, frozen, native, observed_calls):
     """Export a native pre-dispatch failure from a trusted host, not a judge.
 
     The caller must supply its complete observed call ledger. The digest binds
@@ -125,8 +129,11 @@ def host_terminal_row(case, expected, policy, arm, native, observed_calls):
     or prove that an external exporter has not omitted calls.
     """
     from agent_memory.retrieval.evidence_research_contracts import ResearchResult
-    from .v8_ranked_pair import Arm
+    from agent_memory.retrieval.reviewed_qa import decompose_question
+    from .v8_ranked_pair import Arm, FrozenPool
 
+    require(type(frozen) is FrozenPool and frozen.contract.query.request_id == case,
+            "terminal case differs from frozen request")
     require(type(native) is Arm and type(observed_calls) is list
             and not observed_calls, "not a native zero-call termination")
     reason = native.result.reason
@@ -134,6 +141,17 @@ def host_terminal_row(case, expected, policy, arm, native, observed_calls):
     require(native.result == ResearchResult("partial", None, reason)
             and native.citations == (), "not a native pre-dispatch result")
     packet = native.first_packet_sha256
+    require(packet == frozen.fingerprint, "terminal packet differs from frozen request")
+    if reason == "empty_pinned_packet":
+        require(not frozen.initial, "nonempty packet cannot report empty termination")
+    else:
+        require(bool(frozen.initial), "route termination requires a nonempty packet")
+        try:
+            decompose_question(frozen.contract.query, limits=frozen.contract.limits)
+        except ValueError as exc:
+            require(str(exc) == reason, "host route reason differs from frozen request")
+        else:
+            raise ValueError("frozen request has a supported route")
     for pin in (expected, policy, packet):
         check_sha(pin)
     return dict(case_id=case, calls=[], proposal_status="invalid",
@@ -142,7 +160,7 @@ def host_terminal_row(case, expected, policy, arm, native, observed_calls):
                     receipt_sha256=_terminal_digest(case, expected, policy, arm, reason, packet)))
 
 
-def _validate_terminal(row, expected, policy, arm):
+def _validate_terminal(row, expected, policy, arm, expected_packet):
     require(type(row["calls"]) is list and not row["calls"]
             and row["proposal_status"] == "invalid", "invalid host termination state")
     fields(row["views"], *VIEWS)
@@ -152,6 +170,7 @@ def _validate_terminal(row, expected, policy, arm):
     reason, packet = terminal["reason"], terminal["packet_sha256"]
     _terminal_reason(arm, reason)
     check_sha(packet)
+    require(packet == expected_packet, "terminal packet differs from evaluation pin")
     check_sha(terminal["receipt_sha256"])
     require(terminal["receipt_sha256"] ==
             _terminal_digest(row["case_id"], expected, policy, arm, reason, packet),
@@ -174,7 +193,8 @@ def read_arm(receipt, expected, policy, limits, cases, judges, answers,
         require(type(key) is str and key in cases and key not in scores,
                 "unexpected or duplicate case")
         if terminal:
-            terminals[_validate_terminal(row, expected, policy, arm)] += 1
+            terminals[_validate_terminal(row, expected, policy, arm,
+                                         cases[key][arm + "_packet_sha256"])] += 1
             scores[key] = (False, False)
             continue
         require(type(row["calls"]) is list and row["calls"], "missing generation receipt")
