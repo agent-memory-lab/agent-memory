@@ -120,8 +120,13 @@ class FrozenPool:
     initial: tuple[BlindSession, ...]
     ranking_ms: float
     compact_references: bool = False
+    # Separate policy pin; the historical packet fingerprint remains stable.
+    first_cap: int | None = None
 
     def __post_init__(self):
+        if self.first_cap is not None and (type(self.first_cap) is not int
+                or not 0 < self.first_cap <= self.contract.query.token_budget):
+            raise ValueError("invalid frozen first-cap")
         if (type(self.compact_references) is not bool or type(self.order) is not tuple or not self.order or len(self.order) > DEPTH
                 or any(type(t) is not BlindSession for t in self.order)
                 or len({t.source_id for t in self.order}) != len(self.order)
@@ -163,7 +168,7 @@ def freeze(query, record, *, dense, rerank, count, limits, budget, first_cap,
                                known_at=cutoff, include_current_state=False)
     contract = replace(QueryContract.for_question(memory_query), limits=limits)
     initial = _pack(contract, order, count, first_cap, compact_references=compact_references)
-    return FrozenPool(contract, order, initial, ranking_ms, compact_references)
+    return FrozenPool(contract, order, initial, ranking_ms, compact_references, first_cap)
 
 
 def repack(frozen, *, count, budget, first_cap, compact_references):
@@ -175,7 +180,7 @@ def repack(frozen, *, count, budget, first_cap, compact_references):
     contract = replace(frozen.contract, query=replace(frozen.contract.query, token_budget=budget))
     initial = _pack(contract, frozen.order, count, first_cap,
                     compact_references=compact_references)
-    return FrozenPool(contract, frozen.order, initial, frozen.ranking_ms, compact_references)
+    return FrozenPool(contract, frozen.order, initial, frozen.ranking_ms, compact_references, first_cap)
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,7 @@ class ProjectedNativePair(unittest.IsolatedAsyncioTestCase):
         result = await bridge.run_projected_pair(
             baseline, first_cap=300, read=read, plan=plan, review=review,
             count=count, observe=lambda *r: receipts.append(r))
+        self.assertEqual(result.first_cap, 300)
         self.assertEqual(result.baseline_fingerprint, baseline.fingerprint)
         self.assertNotEqual(result.projected_fingerprint, result.baseline_fingerprint)
         self.assertEqual(len(reader_calls), 2)
@@ -79,8 +80,20 @@ class ProjectedNativePair(unittest.IsolatedAsyncioTestCase):
         original = freeze(*data())
         baseline = pair.repack(original, count=count, budget=1024, first_cap=300,
                                compact_references=True)
-        with self.assertRaisesRegex(ValueError, "drift"):
+        # Different caps can produce an identical packet and legacy fingerprint.
+        changed = pair.repack(baseline, count=count, budget=1024, first_cap=301,
+                              compact_references=True)
+        self.assertEqual(changed.fingerprint, baseline.fingerprint)
+        self.assertNotEqual(changed.first_cap, baseline.first_cap)
+        for cap in (301, 1024, True):
+            with self.subTest(cap=cap), self.assertRaisesRegex(ValueError, "drift"):
+                await bridge.run_projected_pair(
+                    baseline, first_cap=cap, read=read, plan=lambda *_: None,
+                    review=lambda *_: None, count=count, observe=lambda *_: None)
+        legacy = pair.FrozenPool(baseline.contract, baseline.order, baseline.initial,
+                                 baseline.ranking_ms, baseline.compact_references)
+        with self.assertRaisesRegex(ValueError, "missing pin"):
             await bridge.run_projected_pair(
-                baseline, first_cap=1024, read=read, plan=lambda *_: None,
+                legacy, first_cap=300, read=read, plan=lambda *_: None,
                 review=lambda *_: None, count=count, observe=lambda *_: None)
         self.assertEqual(calls, [])

@@ -35,6 +35,7 @@ class ProjectedPairResult:
     baseline_fingerprint: str
     projected_fingerprint: str
     arms: dict
+    first_cap: int
 
 
 async def run_projected_pair(frozen, *, first_cap, read, plan, review, count,
@@ -49,6 +50,8 @@ async def run_projected_pair(frozen, *, first_cap, read, plan, review, count,
             or read is review or not all(callable(fn) for fn in
                                          (read, plan, review, count, observe))):
         raise ValueError("compact frozen baseline and independent IO required")
+    if type(first_cap) is not int or frozen.first_cap != first_cap:
+        raise ValueError("baseline first-cap drift or missing pin")
     total = frozen.contract.query.token_budget
     baseline = pair.repack(frozen, count=count, budget=total,
                            first_cap=first_cap, compact_references=True)
@@ -61,4 +64,4 @@ async def run_projected_pair(frozen, *, first_cap, read, plan, review, count,
                                review=review, count=count_input,
                                observe=observe, active=active)
     return ProjectedPairResult(PROJECTION, baseline.fingerprint,
-                               projected.fingerprint, arms)
+                               projected.fingerprint, arms, first_cap)
