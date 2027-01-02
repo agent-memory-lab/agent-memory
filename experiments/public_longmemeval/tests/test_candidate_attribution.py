@@ -78,6 +78,27 @@ class AttributionContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             diag.blind_joint_shadow("orchid hotel", windows, ranked, {"a": ranked["a"]}, budget=budget, limit=2)
 
+    def test_rank_ablation_separates_rank_preservation_from_coverage(self):
+        from agent_memory.retrieval.packing import token_estimate
+        windows = {wid: {"text": body, "session_id": wid} for wid, body in
+                   (("a", "orchid"), ("b", "orchid"), ("c", "hotel"), ("d", "orchid hotel"))}
+        ranked = {wid: [(0, len(windows[wid]["text"]))] for wid in ("a", "b", "c")}
+        ranked["d"] = [(0, 3)]
+        budget = 2 * token_estimate("orchid")
+        old = diag.blind_joint_shadow("orchid hotel", windows, ranked, ranked, budget=budget, limit=2)
+        report = diag.blind_joint_shadow("orchid hotel", windows, ranked, ranked,
+                                         budget=budget, limit=2, rank_ablation=True)
+        self.assertEqual({k: report[k] for k in old}, old)
+        self.assertEqual(set(report["full"]["delivery"]["window_spans"]), {"a", "c"})
+        for arm in ("rank", "rank_guarded"):
+            self.assertEqual(set(report[arm]["delivery"]["window_spans"]), {"a", "b"})
+            self.assertEqual(report[arm]["delivery"]["estimated_content_tokens"], budget)
+        self.assertIsNone(report["rank"]["solver_exact"])
+        self.assertEqual(report["rank"]["lexical_anchors_covered"], 1)
+        self.assertEqual(report["full"]["lexical_anchors_covered"], 2)
+        with self.assertRaises(ValueError):
+            diag.blind_joint_shadow("orchid hotel", windows, ranked, ranked, rank_ablation="yes")
+
     def test_conservative_attribution(self):
         self.assertEqual(diag.classify(0,0,0,10), "absent_from_packing_input_windows")
         self.assertEqual(diag.classify(3,5,3,10), "packing_input_windows_insufficient_for_full_turn")

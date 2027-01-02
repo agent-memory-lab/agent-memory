@@ -149,7 +149,7 @@ def classify(c, u, d, size):
 
 
 
-def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT):
+def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.TOKEN_BUDGET, limit=dev.ITEM_LIMIT, rank_ablation=False):
     """Compare a ranked prefix with the full *observed whole* candidate pool.
 
     This is a label-free shadow on immutable public case DBs, not an authorized
@@ -164,6 +164,8 @@ def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.T
         raise ValueError("unverified shadow candidate identity")
     if type(budget) is not int or not 1 <= budget <= dev.TOKEN_BUDGET or type(limit) is not int or not 1 <= limit <= dev.ITEM_LIMIT:
         raise ValueError("invalid shadow budget")
+    if type(rank_ablation) is not bool:
+        raise ValueError("invalid rank ablation mode")
     pool = [wid for wid, spans in ranked.items()
             if (0, len(windows[wid]["text"])) in map(tuple, spans)]
     if len(pool) > 256:
@@ -172,24 +174,28 @@ def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.T
     costs = {wid: token_estimate(windows[wid]["text"]) for wid in pool}
     hits = {wid: set(anchors).intersection(lexical_terms(windows[wid]["text"])) for wid in pool}
 
-    def choose(eligible):
-        # Pin the first feasible ranked full candidate in both arms. Reserve
-        # its cost before searching; then fill spare room in the same ranking.
+    def choose(eligible, *, protected=1, use_joint=True):
+        # The existing arms protect one feasible ranked window. The optional
+        # ablation protects two or skips coverage optimization altogether.
         chosen = []
         remaining = budget
-        first = next((wid for wid in eligible if costs[wid] <= remaining), None)
-        if first is not None:
-            chosen.append(first)
-            remaining -= costs[first]
-        required = tuple(a for a in anchors if first is None or a not in hits[first])
-        candidates = tuple(
-            JointCandidate(wid, i, costs[wid], tuple(a for a in required if a in hits[wid]), rank=i)
-            for i, wid in enumerate(eligible)
-            if wid != first and any(a in hits[wid] for a in required)
-        )
-        result = select_joint(candidates, required, budget=remaining, item_limit=limit-len(chosen))
-        chosen.extend(result.keys)
-        remaining -= result.cost
+        for wid in eligible:
+            if len(chosen) == min(protected, limit):
+                break
+            if costs[wid] <= remaining:
+                chosen.append(wid)
+                remaining -= costs[wid]
+        result = None
+        if use_joint:
+            required = tuple(a for a in anchors if not any(a in hits[wid] for wid in chosen))
+            candidates = tuple(
+                JointCandidate(wid, i, costs[wid], tuple(a for a in required if a in hits[wid]), rank=i)
+                for i, wid in enumerate(eligible)
+                if wid not in chosen and any(a in hits[wid] for a in required)
+            )
+            result = select_joint(candidates, required, budget=remaining, item_limit=limit-len(chosen))
+            chosen.extend(result.keys)
+            remaining -= result.cost
         for wid in eligible:
             if len(chosen) == limit:
                 break
@@ -201,13 +207,19 @@ def blind_joint_shadow(question, windows, ranked, packing_input, *, budget=dev.T
                                          for wid in chosen], windows, token_estimate)
         if delivered["estimated_content_tokens"] > budget or len(chosen) > limit:
             raise ValueError("shadow selection exceeds budget")
-        return {"delivery": delivered, "pool_size": len(eligible), "solver_exact": result.exact,
+        return {"delivery": delivered, "pool_size": len(eligible), "solver_exact": None if result is None else result.exact,
                 "lexical_anchors_covered": sum(any(a in hits[wid] for wid in chosen) for a in anchors)}
 
-    return {"prefix": choose(pool[:limit]), "full": choose(pool)}
+    arms = {"prefix": choose(pool[:limit]), "full": choose(pool)}
+    if rank_ablation:
+        arms["rank"] = choose(pool, protected=0, use_joint=False)
+        arms["rank_guarded"] = choose(pool, protected=2)
+    return arms
 
 
-async def retrieve_case(question, windows, db, *, packing_version="v2", joint_shadow=False):
+async def retrieve_case(question, windows, db, *, packing_version="v2", joint_shadow=False, rank_ablation=False):
+    if rank_ablation and not joint_shadow:
+        raise ValueError("rank ablation requires joint shadow")
     from agent_memory.composition import build_local_kernel
     from agent_memory.domain import MemoryEvent, MemoryQuery, MemoryScope
     from agent_memory.retrieval.packing import token_estimate
@@ -243,13 +255,15 @@ async def retrieve_case(question, windows, db, *, packing_version="v2", joint_sh
             "delivered_exact": delivery["window_spans"]}, "ingest_seconds": ingest,
             "instrumented_retrieval_seconds": elapsed, "rerank_rounds": len(recorder.rounds)}
         if joint_shadow:
-            result["joint_shadow"] = blind_joint_shadow(question, windows, ranked, bound)
+            result["joint_shadow"] = blind_joint_shadow(question, windows, ranked, bound, rank_ablation=rank_ablation)
         return result
     finally:
         await kernel.close()
 
 
-async def retrieve(prepared, output, *, window_mode="turn-aligned", joint_shadow=False):
+async def retrieve(prepared, output, *, window_mode="turn-aligned", joint_shadow=False, rank_ablation=False):
+    if type(rank_ablation) is not bool or (rank_ablation and not joint_shadow):
+        raise ValueError("rank ablation requires joint shadow")
     protocol = protocol_for_mode(window_mode)
     from .core import core_identity
     from .public_retrieval import sha, DATASET_SHA256, DATASET_REVISION
@@ -267,11 +281,11 @@ async def retrieve(prepared, output, *, window_mode="turn-aligned", joint_shadow
             if set(q) != {"case_id", "question", "question_date"}:
                 raise ValueError("unexpected query fields")
             windows = dev.make_windows(corpus.pop(cid), window_mode=window_mode)
-            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3", joint_shadow=joint_shadow)
+            row = await retrieve_case(q["question"], windows, Path(tmp)/f"case-{i}.sqlite3", joint_shadow=joint_shadow, rank_ablation=rank_ablation)
             rows.append({"case_id": cid, **row})
             print(json.dumps({"completed_cases": i+1}), flush=True)
     dev.write_new(output, {"protocol": protocol, "split": "development", "cases": 50,
-        "window_mode": window_mode, "joint_shadow": joint_shadow, "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
+        "window_mode": window_mode, "joint_shadow": joint_shadow, "rank_ablation": rank_ablation, "dataset_revision": DATASET_REVISION, "dataset_sha256": DATASET_SHA256,
         "prepared_manifest_sha256": manifest, "core_identity": identity, "runner_sha256": sha(Path(__file__)),
         "estimated_content_token_cap": dev.TOKEN_BUDGET, "item_limit": dev.ITEM_LIMIT,
         "window_token_cap": dev.CHUNK_BUDGET, "model_calls": 0, "model_tokens": 0, "model_api_cost_usd": 0,
@@ -323,6 +337,10 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
     shadow_enabled = run.get("joint_shadow", False)
     if type(shadow_enabled) is not bool:
         raise ValueError("invalid joint shadow mode")
+    rank_ablation = run.get("rank_ablation", False)
+    if type(rank_ablation) is not bool or (rank_ablation and not shadow_enabled):
+        raise ValueError("invalid rank ablation mode")
+    arms = ("prefix", "full", "rank", "rank_guarded") if rank_ablation else ("prefix", "full")
     rows = {row["case_id"]: row for row in run["rows"]}
     if len(rows) != len(run["rows"]) or set(rows) != selected:
         raise ValueError("incomplete cohort")
@@ -374,7 +392,7 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
         if shadow_enabled:
             from agent_memory.retrieval.packing import token_estimate
             shadow = row["joint_shadow"]
-            if set(shadow) != {"prefix", "full"}:
+            if set(shadow) != set(arms):
                 raise ValueError("invalid shadow arms")
             summary["joint_shadow"] = {}
             for arm, entry in shadow.items():
@@ -424,13 +442,18 @@ def score(prepared, results, data, output, *, whole_window_oracle=False):
                     "improved_vs_native": sum(r["joint_shadow"][arm]["full_turns"] > r["attribution"].get("delivered_full", 0) for r in values),
                     "regressed_vs_native": sum(r["joint_shadow"][arm]["full_turns"] < r["attribution"].get("delivered_full", 0) for r in values),
                     "estimated_content_tokens": sum(r["joint_shadow"][arm]["estimated_content_tokens"] for r in values),
-                    "exact_solver_cases": sum(r["joint_shadow"][arm]["solver_exact"] for r in values),
-                } for arm in ("prefix", "full")}
+                    "exact_solver_cases": None if arm == "rank" else sum(r["joint_shadow"][arm]["solver_exact"] is True for r in values),
+                } for arm in arms}
             report["joint_shadow"]["full_vs_prefix"] = {
                 "improved": sum(r["joint_shadow"]["full"]["full_turns"] > r["joint_shadow"]["prefix"]["full_turns"] for r in values),
                 "regressed": sum(r["joint_shadow"]["full"]["full_turns"] < r["joint_shadow"]["prefix"]["full_turns"] for r in values)}
+            if rank_ablation:
+                for arm in ("full", "rank_guarded"):
+                    report["joint_shadow"][f"{arm}_vs_rank"] = {
+                        "improved": sum(r["joint_shadow"][arm]["full_turns"] > r["joint_shadow"]["rank"]["full_turns"] for r in values),
+                        "regressed": sum(r["joint_shadow"][arm]["full_turns"] < r["joint_shadow"]["rank"]["full_turns"] for r in values)}
         return report
-    dev.write_new(output, {**expected, "rankings_sha256": sha(results), "excluded": dict(excluded),
+    dev.write_new(output, {**expected, "rank_ablation": rank_ablation, "rankings_sha256": sha(results), "excluded": dict(excluded),
         "aggregate": aggregate(summaries), "by_type": {t: aggregate([x for x in summaries if x["question_type"]==t])
             for t in sorted({x["question_type"] for x in summaries})}, "per_case": summaries,
         "limitations": ["Packing input is an optimistic whole-window upper bound, not exact candidate text.",
@@ -453,9 +476,10 @@ def main():
         else:
             a.add_argument("--window-mode", choices=dev.WINDOW_MODES, default="turn-aligned")
             a.add_argument("--joint-shadow", action="store_true")
+            a.add_argument("--rank-ablation", action="store_true")
     args = p.parse_args()
     if args.command == "retrieve":
-        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode, joint_shadow=args.joint_shadow))
+        asyncio.run(retrieve(args.prepared, args.output, window_mode=args.window_mode, joint_shadow=args.joint_shadow, rank_ablation=args.rank_ablation))
     else:
         score(args.prepared, args.results, args.data, args.output, whole_window_oracle=args.whole_window_oracle)
 
