@@ -431,7 +431,10 @@
     "tests/test_v8_sqlite_semantic.py": "7be15cdc942608fd64382ff88c16860e0e7697a0",
     "tests/test_v8_verified_days.py": "38b2a95100567e8e253f7ad9e36e4059837cc819",
     "tests/test_v8_wave_budget_integration.py": "d4e01c8839971d0577682731d297b52a66d45750",
-    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e"
+    "tests/test_v8_whole_event_recall.py": "a61cd745aa68880c82b3249d976c5c406c22320e",
+    "experiments/public_longmemeval/v8_window_semantic.py": "53e95e02a6efd9d362aa69f3401392e9b12b5892",
+    "experiments/public_longmemeval/tests/test_v8_window_semantic.py": "d439c9b2c8e0207566fedfe77115e98b63a1b22c",
+    ".github/workflows/v8-window-semantic.yml": "e2c3620fafb24c4699261035d64291bb7d09e557"
   },
   "sha256": "347141e21a6c0d544f0227b898a5ff999349b2379c4bb27977152221b20943f6",
   "document_hashes": {
@@ -466,13 +469,13 @@
     "docs/design/v8.0.0/phase-02-candidate-depth.md": "9b3333a16a5fc3c4b5483349b22da8beac0453d7ae89b3c25de41d28845a02a8",
     "docs/design/v8.0.0/phase-02-preflight.json": "3f8cb57c0e7466edc18f776e214e74fa91281a78181003c5d1ebb14bcfe50d82",
     "docs/design/v8.0.0/phase-02-window-replay.md": "2f75774dbe30e83cb55659955a85b835b29bc73d02016adf84272d877bfe30a5",
-    "docs/design/v8.0.0/plan.md": "4a3daf4ad910baf5b5aefe1520694f28e4f40010844726bb447fb6ab880ff91b",
+    "docs/design/v8.0.0/plan.md": "a419f6a3f974e2abc79ef13a94edf31d917e4f851110ae75830ad2bca889a3f4",
     "docs/design/v8.0.0/r11_sqlite_history_probe.py": "dc3ebf846c46ada4ff394bae6a00f3a2189464643c622566667b43cb866b2e4a",
     "docs/design/v8.0.0/requirements.md": "0e691e698b99abdbecad1683cb07ebdddf7f2ea110841842ff1995b980bff1b1",
     "docs/design/v8.0.0/runtime-r10-validation.md": "85541ce6681d5f2e828b878bfa196b5f712e7da4a58910f8311f053d9983a6e6",
     "docs/design/v8.0.0/runtime-r11-validation.md": "cd3c30ea7770d0b50d02d7f178f031b727031128e1ea27fbe142ed4c4fe9a9ea",
     "docs/design/v8.0.0/sqlite-semantic-n03.md": "60a1b6e61314356a4942864eee4edd6d9843523b0390f218e9983d1f245f6c46",
-    "docs/design/v8.0.0/task.md": "b90395b89967ed2a479c39434d09538c04f68ffe0cb298b25b8a2eb79e56fa07",
+    "docs/design/v8.0.0/task.md": "12ff097397e4be6e3ae23e3ff7c336e398aeeb0cafedce2e13defbedf50e3128",
     "docs/design/v8.0.0/validation.md": "42c0464b7420657290843b01fbfcc9112e0e0ec48580926f03fe75a434f8a5aa",
     "docs/design/v8.0.0/wave-budget-research.json": "a3848c1f95170b6797f4f35d138f344f9c145a4e7f1976c09ae6c4ced6643396",
     "docs/design/v8.0.0/wave-budget-tests.txt": "7ae0af24ba7cef1140587d73aae6eb4cb0b36c76889457b22d199330bf1b6999",
