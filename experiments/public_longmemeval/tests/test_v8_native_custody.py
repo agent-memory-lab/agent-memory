@@ -161,3 +161,61 @@ class NativeCustodyTest(unittest.TestCase):
         self.assertEqual(result["strict"]["rag"], 1)
         self.assertEqual(result["supported_correct"]["rag"], 1)
         self.assertNotIn("synthetic", json.dumps(result))
+
+
+class NativeCaptureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_transport_to_blind_capture(self):
+        # Synthetic question/evidence and labels; development ID allowlist only.
+        from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+        from experiments.public_longmemeval import v8_ranked_pair as pair
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze, count
+
+        ids_raw = (Path(custody.__file__).parent / "protocol" /
+                   "development.case-ids.json").read_bytes()
+        ids = sorted(custody.development_ids(ids_raw))
+        case = ids[-1]
+        q, records = data()
+        frozen = freeze(dict(q, case_id=case), dict(records, case_id=case))
+        scoring = dict(schema=audit.TERMINAL_SCHEMA, split="development",
+                       limits=dict(calls=200, tokens=100000, input=1024, output=100),
+                       **{k: audit.digest(k) for k in audit.PINS},
+                       cases=[dict(case_id=k, conversation_id=k, abstain=i < 6,
+                                   **{a + "_packet_sha256": frozen.fingerprint if k == case
+                                      else audit.digest([k, a]) for a in custody.ARMS})
+                              for i, k in enumerate(ids)])
+        blind = custody.dispatch_contract(scoring, audit.digest(scoring), ids_raw)
+        pin = audit.digest(blind)
+        cases = custody.validate_dispatch(blind, pin, ids_raw)
+        ledger = audit.NativeCallLedger(lambda prompt: "chat-template:" + prompt)
+
+        async def read(prompt, allowance):
+            rows = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+            body = dict(answer="Oslo", supports=[dict(requirement_id="fact",
+                        evidence_keys=[rows[0]["key"]])], gaps=[])
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        async def plan(prompt, allowance):
+            return ResearchModelReply("[]", count(prompt), 2, "stop")
+
+        async def review(prompt, allowance):
+            row = json.loads(prompt.split("INPUT_JSON=", 1)[1])["proposal"]["supports"][0]
+            return ResearchModelReply(json.dumps({"dispositions": [dict(row, state="supported")]}),
+                                      count(prompt), 25, "stop")
+
+        native = await pair.run_pair(
+            frozen, read=ledger.transport("reader", read),
+            plan=ledger.transport("plan", plan), review=ledger.transport("review", review),
+            count=count, observe=ledger.observe)
+        for arm, expected_calls in (("rag", 1), ("candidate", 3)):
+            item = custody.capture_native(blind, pin, ids_raw, arm, frozen, native[arm], ledger)
+            self.assertEqual(item["answer"], "Oslo")
+            self.assertEqual(len(item["evidence"]), 2)
+            self.assertEqual(len(item["receipt"]["calls"]), expected_calls)
+            self.assertEqual(item["receipt"]["views"], dict.fromkeys(audit.VIEWS))
+            self.assertEqual(len(custody._private_row(item, blind, pin, arm, cases)), 1)
+            bad = copy.deepcopy(item)
+            bad["evidence"][0]["text"] = "altered"
+            with self.assertRaisesRegex(ValueError, "evidence text binding"):
+                custody._private_row(bad, blind, pin, arm, cases)
+        with self.assertRaisesRegex(ValueError, "native call does not belong"):
+            custody.capture_native(blind, pin, ids_raw, "rag", frozen, native["candidate"], ledger)
