@@ -81,5 +81,5 @@ async def run_projected_pair(frozen, *, first_cap, read, plan, review, count,
     arms = await pair.run_pair(projected, read=transport, plan=plan,
                                review=review, count=count_input,
                                observe=observe, active=active)
-    return ProjectedPairResult(PROJECTION, baseline.fingerprint,
+    return ProjectedPairResult(PROJECTION, frozen.fingerprint,
                                projected.fingerprint, arms, first_cap)

@@ -441,7 +441,7 @@
     "experiments/public_longmemeval/v8_window_reader_projection.py": "3bd1cddcc175013b3e0bf0de83c952ec9f8b6ed1",
     "experiments/public_longmemeval/tests/test_v8_window_reader_projection.py": "200a51e49282a1f94dda61c75e55226dc9326645",
     ".github/workflows/v8-window-reader-projection.yml": "4b903b9f9655e0609a7006b2dba42675f85d7eb4",
-    "experiments/public_longmemeval/v8_projected_pair.py": "f5c07485532ced5a99614e05627ee5ca649526b2",
+    "experiments/public_longmemeval/v8_projected_pair.py": "78b9bc1bff33ddb0fe88ead817faa04a16529821",
     "experiments/public_longmemeval/tests/test_v8_projected_pair.py": "49df2629ef58aa4f8e624f611f88356931c9124d"
   },
   "sha256": "347141e21a6c0d544f0227b898a5ff999349b2379c4bb27977152221b20943f6",
