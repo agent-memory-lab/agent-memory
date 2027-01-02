@@ -317,6 +317,70 @@ class NativeGenerationReceiptTest(unittest.IsolatedAsyncioTestCase):
                           audit.digest("policy"), "rag", frozen, native["rag"],
                           dict.fromkeys(audit.VIEWS))
 
+    async def test_projected_pair_freeze_before_dispatch_and_export_actual_packet(self):
+        from experiments.public_longmemeval import v8_projected_pair as bridge
+        from experiments.public_longmemeval import v8_ranked_pair as pair
+        from experiments.public_longmemeval.tests.test_v8_ranked_pair import data, freeze
+        from experiments.public_longmemeval.tests.test_v8_projected_pair import count
+        from agent_memory.retrieval.evidence_research_reader import ResearchModelReply
+
+        baseline = pair.repack(freeze(*data()), count=count, budget=1024, first_cap=300,
+                               compact_references=True)
+        projected = bridge.prepare_projected_pool(baseline, first_cap=300, count=count)
+        self.assertNotEqual(baseline.fingerprint, projected.fingerprint)
+        case = projected.contract.query.request_id
+        ledger = audit.NativeCallLedger(lambda prompt: "chat-template:" + prompt)
+        actual_reads = []
+
+        async def read(prompt, allowance):
+            actual_reads.append(prompt)
+            rows = json.loads(prompt.split("INPUT_JSON=", 1)[1])["evidence"]
+            self.assertTrue(all("text_sha256" not in row for row in rows))
+            body = dict(answer="Oslo", supports=[dict(requirement_id="fact",
+                        evidence_keys=[rows[0]["key"]])], gaps=[])
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        async def plan(prompt, allowance):
+            return ResearchModelReply("[]", count(prompt), 2, "stop")
+
+        async def review(prompt, allowance):
+            row = json.loads(prompt.split("INPUT_JSON=", 1)[1])["proposal"]["supports"][0]
+            body = {"dispositions": [dict(row, state="supported")]}
+            return ResearchModelReply(json.dumps(body), count(prompt), 25, "stop")
+
+        protocol = dict(schema=audit.TERMINAL_SCHEMA, split="development",
+                        cases=[dict(case_id=case, conversation_id=case, abstain=False,
+                                    rag_packet_sha256=projected.fingerprint,
+                                    candidate_packet_sha256=projected.fingerprint)],
+                        limits=dict(calls=5, tokens=4096, input=1024, output=100),
+                        **{key: audit.digest(key) for key in audit.PINS})
+        pin = audit.digest(protocol)
+        args = dict(first_cap=300, read=ledger.transport("reader", read),
+                    plan=ledger.transport("plan", plan), review=ledger.transport("review", review),
+                    count=count, observe=ledger.observe)
+        with self.assertRaisesRegex(ValueError, "projected packet pin drift"):
+            await bridge.run_projected_pair(baseline, **args,
+                                            expected_projected_fingerprint=baseline.fingerprint)
+        self.assertFalse(ledger.seen)
+        result = await bridge.run_projected_pair(baseline, **args,
+                                                expected_projected_fingerprint=projected.fingerprint)
+        self.assertEqual(result.projected_fingerprint, projected.fingerprint)
+        views = record(case, 0)["views"]
+        receipts = {}
+        for arm, native in result.arms.items():
+            policy = protocol[arm + "_sha256"]
+            with self.assertRaisesRegex(ValueError, "generation differs"):
+                ledger.export(case, pin, policy, arm, baseline, native, views)
+            row = ledger.export(case, pin, policy, arm, projected, native, views)
+            reader_call = next(c for c in row["calls"] if c["role"] == "reader")
+            self.assertEqual(reader_call["prompt_sha256"],
+                             audit.hashlib.sha256(("chat-template:" + actual_reads[0]).encode()).hexdigest())
+            receipts[arm] = dict(contract_sha256=pin, policy_sha256=policy, rows=[row])
+        report = audit.evaluate(protocol, receipts["rag"], receipts["candidate"],
+                                expected_sha256=pin)
+        self.assertEqual((report["strict"]["rag"], report["strict"]["candidate"]), (1, 1))
+        self.assertFalse(report["formal_gate"])
+
 
 if __name__ == "__main__":
     unittest.main()
